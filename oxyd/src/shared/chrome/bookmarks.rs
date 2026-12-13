@@ -34,6 +34,7 @@ fn allowed(url: &str) -> bool {
 impl Bar {
     pub fn new(star: LabelButton) -> Option<Self> {
         let panel = panel_create(None)?;
+        panel.set_background_color(super::theme::palette().toolbar);
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
             between_child_spacing: 4,
@@ -84,11 +85,9 @@ pub(super) fn refresh(url: &str) {
         let bar = &ui.bookmarks;
         let saved = bar.entries.iter().any(|(_, link)| link == url);
         let icon = if !saved {
-            include_bytes!("../../../resources/icons/star.png").as_slice()
-        } else if PREFS.with_borrow(|p| p.cool) {
-            include_bytes!("../../../resources/icons/blue.png").as_slice()
+            crate::shared::icons::bookmark_outline()
         } else {
-            include_bytes!("../../../resources/icons/saved.png").as_slice()
+            crate::shared::icons::bookmark_saved(PREFS.with_borrow(|p| p.cool))
         };
         if let Some(mut image) = image_create() {
             image.add_png(2.0, Some(icon));
@@ -215,12 +214,21 @@ fn add_link(panel: &Panel, index: Option<usize>, label: &str, tooltip: &str) {
     } else {
         label
     })));
+    let palette = super::theme::palette();
+    button.set_enabled_text_colors(palette.text);
+    for (state, color) in [
+        (ButtonState::HOVERED, palette.accent),
+        (ButtonState::PRESSED, palette.accent),
+        (ButtonState::DISABLED, palette.text_muted),
+    ] {
+        button.set_text_color(state, color);
+    }
     button.set_minimum_size(Some(&Size {
         width: 28,
-        height: 26,
+        height: super::theme::BOOKMARK_HEIGHT,
     }));
     button.set_maximum_size(Some(&Size {
-        width: 195,
+        width: super::theme::BOOKMARK_MAX_WIDTH,
         height: 28,
     }));
     button.set_ink_drop_enabled(1);

@@ -1,5 +1,7 @@
 # Build-Ausgaben (CEF-Bundle ~1,6 GB)
 /target/
+# Heruntergeladene CEF-Distribution (~1,5 GB)
+/.cef/
 # Persönliche Screenshots aus der Entwicklung
 /shots/
 /dist/

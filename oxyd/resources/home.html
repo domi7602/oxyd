@@ -4,25 +4,42 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Oxyd</title>
 <style>
-  :root { color-scheme:dark; --accent:#eda677; --glow:192 111 64 }
+  /* Dunkel ist der Default (kein Flag in #...). Heller Modus per #light. */
+  :root {
+    color-scheme:dark;
+    --accent:#eda677; --glow:192 111 64;
+    --bg:#101114; --bg-top:#1b1e23;
+    --field:#ffffff0a; --field-border:#ffffff20; --field-focus:#ffffff0e;
+    --text:#f2f2f3; --muted:#a4a8b1;
+  }
+  :root.light {
+    color-scheme:light;
+    --accent:#b4572f; --glow:180 87 47;
+    --bg:#f3f4f6; --bg-top:#ffffff;
+    --field:#00000008; --field-border:#0000001f; --field-focus:#0000000d;
+    --text:#1c1e22; --muted:#5d6470;
+  }
   :root.cool { --accent:#97c5eb; --glow:70 138 194 }
+  :root.light.cool { --accent:#1f6fb2; --glow:31 111 178 }
   :root.tor { --accent:#c29aff; --glow:148 90 225 }
+  :root.light.tor { --accent:#6b3fa0; --glow:107 63 160 }
   * { box-sizing:border-box }
   body {
     margin:0; height:100dvh; display:grid; place-items:center;
     background:radial-gradient(ellipse 75% 65% at 50% 108%,rgb(var(--glow) / .095),transparent),
-               radial-gradient(ellipse at 50% 0%,#1b1e23,transparent 70%),#101114;
+               radial-gradient(ellipse at 50% 0%,var(--bg-top),transparent 70%),var(--bg);
+    transition:background-color .2s ease;
   }
   form {
     width:min(580px,86vw); display:flex; align-items:center; gap:14px;
     padding:8px 10px 8px 20px; border-radius:28px; margin-bottom:7vh;
-    background:#ffffff0a; border:1px solid #ffffff20;
+    background:var(--field); border:1px solid var(--field-border);
     box-shadow:0 12px 40px #0002; transition:border-color .18s,background .18s;
   }
-  form:focus-within { border-color:rgb(var(--glow) / .65); background:#ffffff0e }
+  form:focus-within { border-color:rgb(var(--glow) / .65); background:var(--field-focus) }
   svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
-  form>svg { color:#a4a8b1 }
-  input { flex:1; min-width:0; border:none; background:none; outline:none; color:#f2f2f3; font:16px system-ui; caret-color:var(--accent) }
+  form>svg { color:var(--muted) }
+  input { flex:1; min-width:0; border:none; background:none; outline:none; color:var(--text); font:16px system-ui; caret-color:var(--accent) }
   button { width:36px; height:36px; display:grid; place-items:center; border:0; border-radius:50%; cursor:pointer; color:var(--accent); background:rgb(var(--glow) / .14) }
   button:hover { background:rgb(var(--glow) / .28) }
   :root.blank form { display:none }
@@ -37,6 +54,9 @@
   let prefs;
   function applyPreferences() {
     prefs = new URLSearchParams(location.hash.slice(1));
+    const light = prefs.has('light');
+    document.documentElement.classList.toggle('light', light);
+    document.documentElement.classList.toggle('dark', !light);
     document.documentElement.classList.toggle('tor', prefs.has('tor'));
     document.documentElement.classList.toggle('cool', prefs.has('cool'));
     document.documentElement.classList.toggle('blank', prefs.has('blank'));

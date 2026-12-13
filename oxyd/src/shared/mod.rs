@@ -4,10 +4,12 @@ use cef::*;
 
 pub mod adblock;
 pub mod chrome;
+pub mod icons;
 pub mod resources;
 pub mod session;
 pub mod simple_app;
 pub mod simple_handler;
+pub mod theme;
 
 #[cfg(target_os = "macos")]
 pub type Library = library_loader::LibraryLoader;
@@ -110,7 +112,11 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         no_sandbox: !cfg!(feature = "sandbox") as _,
         root_cache_path: CefString::from(cache_dir.as_str()),
         cache_path: CefString::from(profile_path.as_str()),
-        background_color: 0xffff_ffff,
+        background_color: if headless_requested(cmd_line) {
+            0xffff_ffff
+        } else {
+            theme::palette().window
+        },
         windowless_rendering_enabled: headless_requested(cmd_line) as _,
         ..Default::default()
     };

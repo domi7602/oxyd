@@ -271,7 +271,13 @@ wrap_browser_process_handler! {
             let settings = BrowserSettings {
                 windowless_frame_rate: if headless { 30 } else { 0 },
                 // Opaque fallback for pages without an explicit canvas color.
-                background_color: 0xffff_ffff,
+                // Headless bleibt weiss (Agenten-Screenshots), Desktop folgt
+                // dem Theme.
+                background_color: if headless {
+                    0xffff_ffff
+                } else {
+                    super::theme::palette().window
+                },
                 ..Default::default()
             };
 
