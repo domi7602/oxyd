@@ -38,7 +38,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: CEF zwischenspeichern
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: .cef
           key: cef-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
