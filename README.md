@@ -90,7 +90,10 @@ oxyd-cli extract
 Rolle mit optionalem Namen. Standardwartezeit 5 Sekunden. Bei mehreren
 Treffern den Selektor eingrenzen. `extract` liefert URL, Titel, bis zu
 20.000 Zeichen Text und bis zu 100 HTTP(S)-Links aus dem ersten Hauptbereich
-oder Artikel, ersatzweise aus dem Seitenkörper.
+oder Artikel, ersatzweise aus dem Seitenkörper. Mit `--json` gibt `extract`
+ein versioniertes Schema (`oxyd.extract.v1`) aus: zusätzlich `retrieved_at`,
+`lang`, die Überschriftenliste (`headings`) und Quellenmetadaten (`meta`) mit
+Canonical-URL, Beschreibung, Open-Graph-Angaben und Veröffentlichungsdatum.
 
 ## Fenster und private Sitzungen (Linux)
 

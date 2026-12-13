@@ -1490,7 +1490,7 @@ Seite
   oxyd-cli shot <datei.png>      [--full]
   oxyd-cli eval <javascript>
   oxyd-cli snapshot [--role <rolle>] [--name <exakt>]
-  oxyd-cli extract [--max-chars N]
+  oxyd-cli extract [--max-chars N] [--json]
   oxyd-cli wait --selector <css> [--timeout-ms 5000]
 
 Eingabe

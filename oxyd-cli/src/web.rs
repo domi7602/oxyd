@@ -135,16 +135,60 @@ pub(super) fn run(
             .unwrap_or_else(|| "20000".into())
             .parse::<u32>()
             .map_err(|_| "Ungültiges Textlimit")?;
+        let json_mode = take_flag(&mut args, "--json");
         if !args.is_empty() {
-            return Err("Nutzung: extract [--max-chars N]".into());
+            return Err("Nutzung: extract [--max-chars N] [--json]".into());
         }
-        let result=cdp.eval(&format!(r#"(() => {{
+        let mut result = cdp.eval(&format!(
+            r#"(() => {{
             const root=document.querySelector('main,[role=main],article') || document.body;
             const text=root.innerText;
-            return {{url:location.href,title:document.title,text:text.slice(0,{max}),truncated:text.length>{max},
-                links:Array.from(root.querySelectorAll('a[href]')).filter(a=>a.getClientRects().length && /^https?:$/.test(a.protocol)).slice(0,100).map(a=>({{name:a.innerText.trim()||a.getAttribute('aria-label'),url:a.href}}))}};
-        }})()"#))?;
-        println!("{result}");
+            const metaOf=(attr,key)=>{{
+                const el=Array.from(document.querySelectorAll('meta'))
+                    .find(m=>(m.getAttribute(attr)||'').toLowerCase()===key);
+                if(!el) return null;
+                const content=el.getAttribute('content');
+                return content==null?null:content;
+            }};
+            const canon=document.querySelector('link[rel~="canonical"]');
+            const links=Array.from(root.querySelectorAll('a[href]'))
+                .filter(a=>a.getClientRects().length && /^https?:$/.test(a.protocol))
+                .slice(0,100)
+                .map(a=>({{name:a.innerText.trim()||a.getAttribute('aria-label'),url:a.href}}));
+            const headings=Array.from(root.querySelectorAll('h1,h2,h3,h4,h5,h6'))
+                .filter(h=>h.getClientRects().length)
+                .slice(0,200)
+                .map(h=>({{level:Number(h.tagName.slice(1)),text:h.innerText.trim()}}));
+            return {{
+                url:location.href,title:document.title,retrieved_at:new Date().toISOString(),
+                lang:document.documentElement.lang||null,
+                text:text.slice(0,{max}),truncated:text.length>{max},
+                headings,links,
+                meta:{{
+                    description:metaOf('name','description'),author:metaOf('name','author'),
+                    og_title:metaOf('property','og:title'),
+                    og_description:metaOf('property','og:description'),
+                    og_url:metaOf('property','og:url'),
+                    published:metaOf('property','article:published_time'),
+                    canonical:canon?canon.href:null
+                }}
+            }};
+        }})()"#
+        ))?;
+        let obj = result
+            .as_object_mut()
+            .ok_or("Extrahierung: kein Objekt zurückgekommen")?;
+        if json_mode {
+            obj.insert("schema".into(), json!("oxyd.extract.v1"));
+            println!("{result}");
+        } else {
+            let legacy: serde_json::Map<String, Value> =
+                ["url", "title", "text", "truncated", "links"]
+                    .iter()
+                    .filter_map(|key| obj.remove(*key).map(|value| ((*key).to_string(), value)))
+                    .collect();
+            println!("{}", Value::Object(legacy));
+        }
         return Ok(());
     }
     let role = take_opt(&mut args, "--role");
