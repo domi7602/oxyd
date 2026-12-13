@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version ohne v, z. B. 0.1.0'
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+  CEF_PATH: ${{ github.workspace }}/.cef
+
+jobs:
+  deb:
+    name: Debian-Paket bauen
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Systempakete
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake dpkg-dev \
+            libgtk-3-dev libnss3 libnspr4 libasound2t64 libgbm1 \
+            libxkbcommon0 libx11-xcb1 libxcomposite1 libxdamage1 libxrandr2 \
+            libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 \
+            libexpat1 libpci3
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: CEF zwischenspeichern
+        uses: actions/cache@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Version bestimmen
+        id: version
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            V="${{ inputs.version }}"
+            T="v$V"
+          else
+            V="${GITHUB_REF_NAME#v}"
+            T="$GITHUB_REF_NAME"
+          fi
+          echo "version=$V" >>"$GITHUB_OUTPUT"
+          echo "tag=$T" >>"$GITHUB_OUTPUT"
+          echo "Baue $V ($T)"
+
+      - name: Bauen
+        run: |
+          cargo build --release -p oxyd -p oxyd-cli
+
+      - name: Paket bauen
+        run: |
+          cef=$(find .cef -maxdepth 4 -name libcef.so -printf '%h\n' | head -1)
+          echo "CEF: $cef"
+          scripts/package.sh \
+            --cef "$cef" \
+            --bin target/release/oxyd \
+            --cli target/release/oxyd-cli \
+            --version "${{ steps.version.outputs.version }}" \
+            --out dist
+          cd dist && sha256sum *.deb > SHA256SUMS
+
+      - name: Release veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="${{ steps.version.outputs.tag }}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/* --clobber
+          else
+            gh release create "$tag" dist/* \
+              --title "Oxyd ${{ steps.version.outputs.version }}" \
+              --generate-notes \
+              --target "$GITHUB_SHA"
+          fi

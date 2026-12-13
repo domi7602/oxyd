@@ -2,5 +2,6 @@
 /target/
 # Persönliche Screenshots aus der Entwicklung
 /shots/
+/dist/
 __pycache__/
 *.pyc

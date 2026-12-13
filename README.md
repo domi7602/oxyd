@@ -14,6 +14,21 @@ Status: Alltagstauglich auf Ubuntu/GNOME (Wayland und X11), aber jung.
 
 ---
 
+## Installieren (Ubuntu amd64)
+
+Fertige Pakete liegen unter [Releases](https://github.com/domi7602/oxyd/releases):
+
+```sh
+sudo apt install ./oxyd_<version>_amd64.deb
+oxyd
+```
+
+Das Paket installiert nach `/usr/lib/oxyd`, setzt das setuid-Bit für den
+Sandbox-Helfer und legt einen Menüeintrag an. Deinstallieren mit
+`sudo apt remove oxyd`; das Profil unter `~/.local/share/oxyd` bleibt erhalten.
+Der Tor-Modus sucht `tor` im PATH oder unter `~/.local/share/oxyd/runtime`
+(`Recommends: tor`).
+
 ## Setup
 
 ```sh
