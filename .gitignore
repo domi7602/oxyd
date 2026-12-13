@@ -1,0 +1,6 @@
+# Build-Ausgaben (CEF-Bundle ~1,6 GB)
+/target/
+# Persönliche Screenshots aus der Entwicklung
+/shots/
+__pycache__/
+*.pyc

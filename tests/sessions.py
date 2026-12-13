@@ -1,0 +1,138 @@
+"""Local integration test for the built Linux bundle and release CLI."""
+from contextlib import ExitStack
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import tempfile
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+CLI = ROOT / 'target/release/oxyd-cli'
+
+
+class Site(BaseHTTPRequestHandler):
+    hits = 0
+
+    def do_GET(self):
+        Site.hits += 1
+        self.send_response(200)
+        self.send_header('Content-Type', 'text/html')
+        self.end_headers()
+        self.wfile.write(b'<title>Local test</title>unproxied')
+
+    def log_message(self, *_):
+        pass
+
+
+def free_port():
+    with socket.socket() as sock:
+        sock.bind(('127.0.0.1', 0))
+        return str(sock.getsockname()[1])
+
+
+def main():
+    with ExitStack() as stack:
+        tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
+        site = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Site))
+        threading.Thread(target=site.serve_forever, daemon=True).start()
+        stack.callback(site.shutdown)
+        url = f'http://127.0.0.1:{site.server_port}/'
+        env = dict(os.environ, HOME=str(tmp), XDG_RUNTIME_DIR=str(tmp),
+                   OXYD_TOR_RUNTIME=str(tmp))
+        # Stand-in for the Tor process. No connection to the public Tor network.
+        stub = tmp / 'tor'
+        stub.write_text((Path(__file__).with_name('socks_fixture.py')).read_text())
+        stub.chmod(0o700)
+
+        def cli(port, *args, fail=False):
+            proc = subprocess.run([CLI, '--port', port, *args], env=env, cwd=ROOT,
+                                  text=True, capture_output=True, timeout=40)
+            assert (proc.returncode != 0) == fail, (args, proc.stdout, proc.stderr)
+            return proc.stdout.strip()
+
+        def start(*args):
+            port = free_port()
+            cli(port, 'up', *args)
+            stack.callback(cli, port, 'down')
+            return port
+
+        normal = start('--profile', 'test', '--url', url)
+        private = start('--private', '--url', url)
+        tor = start('--tor')
+        cli(normal, 'eval', 'localStorage.k="normal";document.cookie="a=normal"')
+        for port in (normal, private):
+            cli(port, 'goto', 'http://example.onion/', fail=True)
+        assert not (tmp / 'seen').exists() or 'example.onion' not in (tmp / 'seen').read_text()
+        assert cli(private, 'eval', 'document.cookie || localStorage.k || "empty"') == 'empty'
+        cli(private, 'eval', 'localStorage.k="private";document.cookie="a=private"')
+        assert cli(normal, 'eval', 'document.cookie+":"+localStorage.k') == 'a=normal:normal'
+        cli(private, 'down')
+        cli(private, 'up', '--private', '--url', url)
+        assert cli(private, 'eval', 'document.cookie || localStorage.k || "empty"') == 'empty'
+
+        for target in ('http://example.onion/', 'http://oxyd-test.invalid/', url):
+            cli(tor, 'goto', target)
+            assert cli(tor, 'read') == 'proxied'
+        assert 'example.onion' in (tmp / 'seen').read_text()
+        assert 'oxyd-test.invalid' in (tmp / 'seen').read_text()
+        assert cli(tor, 'eval', 'Intl.DateTimeFormat().resolvedOptions().timeZone') == 'UTC'
+        assert cli(tor, 'eval', '!!document.createElement("canvas").getContext("webgl")') == 'false'
+        assert cli(tor, 'eval', '''(() => {
+            const c = document.createElement('canvas');
+            c.getContext('2d').fillRect(0,0,20,20);
+            try { return c.toDataURL().length > 10; } catch { return false; }
+        })()''') == 'false'
+        # STUN is UDP. A direct WebRTC request would bypass the SOCKS proxy.
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stun:
+            stun.bind(('127.0.0.1', 0))
+            stun.settimeout(.3)
+            result = cli(tor, 'eval', '''(async () => {
+                const pc = new RTCPeerConnection({iceServers:[{urls:"stun:127.0.0.1:PORT"}]});
+                const candidates = [];
+                pc.onicecandidate = e => { if (e.candidate) candidates.push(e.candidate.type); };
+                pc.createDataChannel("test");
+                await pc.setLocalDescription(await pc.createOffer());
+                await new Promise(resolve => setTimeout(resolve, 1200));
+                pc.close();
+                return candidates.length;
+            })()'''.replace('PORT', str(stun.getsockname()[1])))
+            assert result == '0', result
+            try:
+                stun.recv(128)
+            except TimeoutError:
+                pass
+            else:
+                raise AssertionError('WebRTC contacted STUN directly')
+        assert '100%' in cli(tor, 'tor', 'status')
+        (tmp / 'stop').touch()
+        for _ in range(50):
+            if 'gesperrt' in cli(tor, 'tor', 'status'):
+                break
+            time.sleep(.1)
+        else:
+            raise AssertionError('Proxy failure not detected')
+        hits = Site.hits
+        cli(tor, 'goto', url + 'offline', fail=True)
+        assert Site.hits == hits
+        cli(tor, 'down')
+        # Simulate the CEF process dying. Its supervisor must clean up.
+        pid_file = tmp / '.cache/oxyd/instances' / private / 'daemon/browser.pid'
+        parent = pid_file.read_text().strip()
+        children = Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
+        assert len(children) == 1
+        os.kill(int(children[0]), signal.SIGKILL)
+        for _ in range(50):
+            if not list(tmp.glob('oxyd-*')):
+                break
+            time.sleep(.1)
+        cli(private, 'down')
+        assert not list(tmp.glob('oxyd-*')), 'Temporary profile left behind'
+        print('OK: private storage, restart, onion policy, SOCKS routing, proxy failure, WebRTC, crash cleanup')
+
+
+if __name__ == '__main__':
+    main()

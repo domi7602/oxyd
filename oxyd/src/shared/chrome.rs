@@ -1,0 +1,1097 @@
+//! One compact toolbar shared by all desktop tabs. CEF Views run on the UI thread.
+mod bookmarks;
+mod recovery;
+use cef::*;
+use std::cell::RefCell;
+use std::path::PathBuf;
+
+const NEW: i32 = 1;
+const CLOSE: i32 = 2;
+const NEXT: i32 = 3;
+const ADDRESS: i32 = 4;
+const EXTENSIONS: i32 = 5;
+const SHOW_HOME: i32 = 6;
+const SEARCH: i32 = 7;
+const COOL: i32 = 8;
+const GOOGLE: i32 = 9;
+const DUCK: i32 = 10;
+const BOOKMARK: i32 = 11;
+const SHOW_BOOKMARKS: i32 = 12;
+const WINDOW: i32 = 13;
+const PRIVATE: i32 = 14;
+const TOR: i32 = 15;
+const MODE: i32 = 16;
+const REOPEN: i32 = 17;
+const HISTORY: i32 = 18;
+const DOWNLOADS: i32 = 19;
+const PRINT: i32 = 20;
+const PASSWORDS: i32 = 21;
+const AUTOFILL: i32 = 22;
+const SLEEP: i32 = 23;
+const DIAGNOSE: i32 = 24;
+const PERFORMANCE: i32 = 25;
+const RESTORE: i32 = 26;
+const BLOCKER_INFO: i32 = 27;
+const BLOCKER_SITE: i32 = 28;
+const FIRST_TAB: i32 = 100;
+
+#[derive(Default, Clone, Copy)]
+struct Preferences {
+    hide_home: bool,
+    hide_bookmarks: bool,
+    blank: bool,
+    cool: bool,
+    google: bool,
+}
+
+impl Preferences {
+    fn path() -> Option<PathBuf> {
+        if let Some(dir) = super::session::root() {
+            return Some(dir.join("private.conf"));
+        }
+        let home = std::env::var_os("HOME")?;
+        let profile = std::env::var("OXYD_PROFILE").unwrap_or_else(|_| "default".into());
+        Some(
+            PathBuf::from(home)
+                .join(".config/oxyd")
+                .join(format!("{profile}.conf")),
+        )
+    }
+
+    fn load() -> Self {
+        let data = Self::path()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        let has = |key| data.lines().any(|line| line == key);
+        Self {
+            hide_bookmarks: has("hide_bookmarks"),
+            hide_home: has("hide_home"),
+            blank: has("blank"),
+            cool: has("cool"),
+            google: has("google"),
+        }
+    }
+
+    fn save(self) -> std::io::Result<()> {
+        let Some(path) = Self::path() else {
+            return Ok(());
+        };
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let data = [
+            (self.hide_bookmarks, "hide_bookmarks"),
+            (self.hide_home, "hide_home"),
+            (self.blank, "blank"),
+            (self.cool, "cool"),
+            (self.google, "google"),
+        ]
+        .into_iter()
+        .filter_map(|(on, key)| on.then_some(key))
+        .collect::<Vec<_>>()
+        .join("\n");
+        std::fs::write(path, data)
+    }
+}
+
+thread_local! {
+    static PREFS: RefCell<Preferences> = RefCell::new(Preferences::load());
+    static HOME: String = super::html_data_url(include_str!("../../resources/home.html"));
+    static WINDOW_CLOSE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static WINDOWS: RefCell<std::collections::BTreeMap<i32, Ui>> = const { RefCell::new(std::collections::BTreeMap::new()) };
+    static CURRENT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+    static NEXT_ID: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
+}
+
+// UI commands follow focus, but asynchronous CEF callbacks must be routed
+// to their originating window, even while another window is in front.
+struct WindowState;
+static UI: WindowState = WindowState;
+
+impl WindowState {
+    fn with_borrow<R>(&self, f: impl FnOnce(Option<&Ui>) -> R) -> R {
+        WINDOWS.with_borrow(|all| f(all.get(&CURRENT.get())))
+    }
+    fn with_borrow_mut<R>(&self, f: impl FnOnce(Option<&mut Ui>) -> R) -> R {
+        WINDOWS.with_borrow_mut(|all| f(all.get_mut(&CURRENT.get())))
+    }
+}
+
+pub fn activate(window: &Window) {
+    CURRENT.set(window.id());
+}
+
+pub fn in_window<R>(id: i32, f: impl FnOnce() -> R) -> R {
+    let old = CURRENT.replace(id);
+    let result = f();
+    CURRENT.set(old);
+    result
+}
+
+pub fn for_browser<R>(id: i32, f: impl FnOnce() -> R) -> R {
+    let key = WINDOWS.with_borrow(|all| {
+        all.iter().find_map(|(&key, ui)| {
+            ui.tabs
+                .iter()
+                .any(|t| t.view.browser().is_some_and(|b| b.identifier() == id))
+                .then_some(key)
+        })
+    });
+    in_window(key.unwrap_or(0), f)
+}
+
+pub fn home_url() -> String {
+    let prefs = PREFS.with_borrow(|p| *p);
+    HOME.with(|base| {
+        let mut url = base.clone();
+        let flags = [
+            (super::session::tor(), "tor"),
+            (prefs.blank, "blank"),
+            (prefs.cool, "cool"),
+            (prefs.google, "google"),
+        ];
+        for (on, key) in flags {
+            if on {
+                url.push(if url.len() == base.len() { '#' } else { '&' });
+                url.push_str(key);
+            }
+        }
+        url
+    })
+}
+
+fn is_home(url: &str) -> bool {
+    HOME.with(|base| url.split('#').next() == Some(base.as_str()))
+}
+
+struct Tab {
+    view: BrowserView,
+    title: String,
+    url: String,
+    sleeping: bool,
+}
+
+struct Ui {
+    bookmarks: bookmarks::Bar,
+    address: Textfield,
+    home: LabelButton,
+    layout: BoxLayout,
+    tabs: Vec<Tab>,
+    current: usize,
+    closed: Vec<String>,
+}
+
+fn active() -> Option<BrowserView> {
+    UI.with_borrow(|state| {
+        let ui = state?;
+        Some(ui.tabs.get(ui.current)?.view.clone())
+    })
+}
+
+fn current_url(view: &BrowserView) -> String {
+    view.browser()
+        .and_then(|b| b.main_frame())
+        .map(|f| CefString::from(&f.url()).to_string())
+        .unwrap_or_default()
+}
+
+fn address() -> Option<Textfield> {
+    UI.with_borrow(|state| state.as_ref().map(|ui| ui.address.clone()))
+}
+
+fn display_url(url: &str) {
+    bookmarks::refresh(url);
+    if let Some(bar) = address() {
+        bar.set_text(Some(&CefString::from(if is_home(url) { "" } else { url })));
+    }
+}
+
+pub fn update_address(browser: &Browser, url: &str) {
+    if let Some((i, _, _)) = tab_position(browser.identifier()) {
+        UI.with_borrow_mut(|ui| ui.unwrap().tabs[i].url = url.to_owned());
+        recovery::checkpoint();
+    }
+    if active()
+        .and_then(|v| v.browser())
+        .is_some_and(|b| b.identifier() == browser.identifier())
+    {
+        display_url(url);
+    }
+}
+
+// Return false for a background tab so it cannot change the window title.
+pub fn update_title(browser: &Browser, title: &str) -> bool {
+    UI.with_borrow_mut(|state| {
+        let Some(ui) = state else {
+            return true;
+        };
+        for (i, tab) in ui.tabs.iter_mut().enumerate() {
+            if tab
+                .view
+                .browser()
+                .is_some_and(|b| b.identifier() == browser.identifier())
+            {
+                tab.title = title.to_string();
+                return i == ui.current;
+            }
+        }
+        true
+    })
+}
+
+fn lifecycle(view: &BrowserView, state: &str) -> bool {
+    let Some(host) = view.browser().and_then(|b| b.host()) else {
+        return false;
+    };
+    let Some(mut params) = dictionary_value_create() else {
+        return false;
+    };
+    params.set_string(
+        Some(&CefString::from("state")),
+        Some(&CefString::from(state)),
+    );
+    host.execute_dev_tools_method(
+        0,
+        Some(&CefString::from("Page.setWebLifecycleState")),
+        Some(&mut params),
+    ) != 0
+}
+
+fn sleep_background() {
+    let views = UI.with_borrow(|ui| {
+        let Some(ui) = ui else { return vec![] };
+        ui.tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                *i != ui.current
+                    && !t.sleeping
+                    && !is_home(&t.url)
+                    && t.view.browser().is_some_and(|b| b.is_loading() == 0)
+            })
+            .map(|(i, t)| (i, t.view.clone()))
+            .collect::<Vec<_>>()
+    });
+    for (i, view) in views {
+        if lifecycle(&view, "frozen") {
+            UI.with_borrow_mut(|ui| ui.unwrap().tabs[i].sleeping = true);
+        }
+    }
+}
+
+fn switch(index: usize) {
+    let Some((old, view, title)) = UI.with_borrow_mut(|state| {
+        let ui = state?;
+        let tab = ui.tabs.get(index)?;
+        let old = ui.tabs[ui.current].view.clone();
+        ui.current = index;
+        Some((old, tab.view.clone(), tab.title.clone()))
+    }) else {
+        return;
+    };
+    if UI.with_borrow_mut(|ui| std::mem::take(&mut ui.unwrap().tabs[index].sleeping)) {
+        lifecycle(&view, "active");
+    }
+    old.set_visible(0);
+    view.set_visible(1);
+    if let Some(window) = view.window() {
+        window.set_title(Some(&CefString::from(title.as_str())));
+        window.layout();
+    }
+    display_url(&current_url(&view));
+    view.request_focus();
+    recovery::checkpoint();
+}
+
+fn new_tab(url: &str) {
+    let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) else {
+        return;
+    };
+    let mut delegate = super::simple_app::SimpleBrowserViewDelegate::new(RuntimeStyle::ALLOY);
+    let Some(view) = browser_view_create(
+        host.client().as_mut(),
+        Some(&CefString::from(url)),
+        Some(&BrowserSettings {
+            background_color: 0xffff_ffff,
+            ..Default::default()
+        }),
+        None,
+        host.request_context().as_mut(),
+        Some(&mut delegate),
+    ) else {
+        return;
+    };
+    if attach_tab(&view) && is_home(url) {
+        focus_address();
+    }
+}
+
+// Keep the original BrowserView: OAuth popups rely on their opener and session.
+pub fn attach_tab(view: &BrowserView) -> bool {
+    let Some(window) = active().and_then(|v| v.window()) else {
+        return false;
+    };
+    let Some(layout) = UI.with_borrow(|state| state.as_ref().map(|ui| ui.layout.clone())) else {
+        return false;
+    };
+    view.set_prefer_accelerators(1);
+    let index = UI.with_borrow_mut(|state| {
+        let ui = state.unwrap();
+        ui.tabs.push(Tab {
+            view: view.clone(),
+            title: "Oxyd".into(),
+            url: String::new(),
+            sleeping: false,
+        });
+        ui.tabs.len() - 1
+    });
+    let mut child = View::from(view);
+    window.add_child_view(Some(&mut child));
+    layout.set_flex_for_view(Some(&mut child), 1);
+    switch(index);
+    true
+}
+
+fn close_tab() {
+    if let Some(host) = active()
+        .and_then(|view| view.browser())
+        .and_then(|b| b.host())
+    {
+        host.close_browser(0);
+    }
+}
+
+// CEF's default close action destroys the top-level window. Defer removing
+// just this view until DoClose has returned and the handler lock is released.
+wrap_task! {
+    struct RemoveTab { id: i32, }
+    impl Task {
+        fn execute(&self) {
+            for_browser(self.id, || remove_tab(self.id));
+        }
+    }
+}
+
+fn tab_position(id: i32) -> Option<(usize, usize, usize)> {
+    UI.with_borrow(|state| {
+        let ui = state?;
+        let index = ui
+            .tabs
+            .iter()
+            .position(|tab| tab.view.browser().is_some_and(|b| b.identifier() == id))?;
+        Some((index, ui.current, ui.tabs.len()))
+    })
+}
+
+pub fn handle_close(id: i32) -> bool {
+    if WINDOW_CLOSE.with(|pending| pending.get() == Some(id)) {
+        WINDOW_CLOSE.with(|pending| pending.set(None));
+        return false;
+    }
+    if !tab_position(id).is_some_and(|(_, _, len)| len > 1) {
+        return false;
+    }
+    post_task(ThreadId::UI, Some(&mut RemoveTab::new(id))) != 0
+}
+
+fn remove_tab(id: i32) {
+    let Some((index, current, len)) = tab_position(id) else {
+        return;
+    };
+    if len == 1 {
+        if let Some(window) = active().and_then(|v| v.window()) {
+            window.close();
+        }
+        return;
+    }
+    if current == index {
+        switch(if index + 1 < len {
+            index + 1
+        } else {
+            index - 1
+        });
+    }
+    let view = UI.with_borrow_mut(|state| {
+        let ui = state.unwrap();
+        let tab = ui.tabs.remove(index);
+        if matches!(
+            tab.url.split_once(':'),
+            Some(("http" | "https" | "file", _))
+        ) {
+            if ui.closed.len() == 25 {
+                ui.closed.remove(0);
+            }
+            ui.closed.push(tab.url);
+        }
+        if ui.current > index {
+            ui.current -= 1;
+        }
+        tab.view
+    });
+    recovery::checkpoint();
+    if let Some(window) = view.window() {
+        window.remove_child_view(Some(&mut View::from(&view)));
+        window.layout();
+    }
+}
+
+pub fn can_close() -> i32 {
+    let views = UI.with_borrow(|state| {
+        state
+            .as_ref()
+            .map(|ui| ui.tabs.iter().map(|t| t.view.clone()).collect::<Vec<_>>())
+            .unwrap_or_default()
+    });
+    for view in views {
+        let Some(browser) = view.browser() else {
+            continue;
+        };
+        if let Some(host) = browser.host() {
+            WINDOW_CLOSE.with(|pending| pending.set(Some(browser.identifier())));
+            if host.try_close_browser() == 0 {
+                return 0;
+            }
+            WINDOW_CLOSE.with(|pending| pending.set(None));
+        }
+    }
+    1
+}
+
+pub fn clear(id: i32) {
+    let old = WINDOWS.with_borrow_mut(|all| all.remove(&id));
+    drop(old);
+    recovery::checkpoint();
+}
+
+fn focus_address() {
+    if let Some(bar) = address() {
+        bar.request_focus();
+        bar.select_all(0);
+    }
+}
+
+pub fn command(id: i32) {
+    match id {
+        WINDOW => {
+            if let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) {
+                super::simple_app::new_window(&host);
+            }
+        }
+        PRIVATE => super::session::open(false, None),
+        TOR => super::session::open(true, None),
+        NEW => new_tab(&home_url()),
+        CLOSE => close_tab(),
+        REOPEN => {
+            if let Some(url) = UI.with_borrow_mut(|ui| ui?.closed.pop()) {
+                new_tab(&url);
+            } else if recovery::count() > 0 {
+                recovery::restore();
+            }
+        }
+        RESTORE => recovery::restore(),
+        SLEEP => sleep_background(),
+        NEXT => {
+            let i = UI.with_borrow(|s| s.as_ref().map(|ui| (ui.current + 1) % ui.tabs.len()));
+            if let Some(i) = i {
+                switch(i);
+            }
+        }
+        ADDRESS => focus_address(),
+        BOOKMARK => bookmarks::toggle(),
+        PRINT => {
+            if let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) {
+                host.print();
+            }
+        }
+        BLOCKER_SITE => {
+            let Some(view) = active() else { return };
+            let url = current_url(&view);
+            let Some(host) = super::adblock::host_of(&url) else { return };
+            super::adblock::toggle_site(&host);
+            // Network rules only apply to requests made after the change.
+            navigate(&view, &url);
+        }
+        DIAGNOSE if super::session::tor() => new_tab("https://check.torproject.org/"),
+        EXTENSIONS | HISTORY | DOWNLOADS | PASSWORDS | AUTOFILL | PERFORMANCE => {
+            if super::session::private() {
+                return;
+            }
+            if let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) {
+                let url = match id {
+                    HISTORY => "chrome://history/",
+                    DOWNLOADS => "chrome://downloads/",
+                    PASSWORDS => "chrome://password-manager/passwords",
+                    AUTOFILL => "chrome://settings/autofill",
+                    PERFORMANCE => "chrome://settings/performance",
+                    _ => "chrome://extensions/",
+                };
+                super::simple_app::manager(&host, url);
+            }
+        }
+        FIRST_TAB.. => switch((id - FIRST_TAB) as usize),
+        _ => {
+            let prefs = PREFS.with_borrow_mut(|p| {
+                match id {
+                    SHOW_BOOKMARKS => p.hide_bookmarks = !p.hide_bookmarks,
+                    SHOW_HOME => p.hide_home = !p.hide_home,
+                    SEARCH => p.blank = !p.blank,
+                    COOL => p.cool = !p.cool,
+                    GOOGLE | DUCK => p.google = id == GOOGLE,
+                    _ => {}
+                }
+                *p
+            });
+            if let Err(e) = prefs.save() {
+                eprintln!("Oxyd: Einstellungen: {e}");
+            }
+            bookmarks::sync_preferences();
+            if id == SHOW_BOOKMARKS {
+                return;
+            }
+            if let Some((home, views)) = UI.with_borrow(|s| {
+                s.as_ref().map(|ui| {
+                    (
+                        ui.home.clone(),
+                        ui.tabs.iter().map(|t| t.view.clone()).collect::<Vec<_>>(),
+                    )
+                })
+            }) {
+                home.set_visible((!prefs.hide_home) as i32);
+                if let Some(w) = home.window() {
+                    w.layout();
+                }
+                for view in views {
+                    if is_home(&current_url(&view)) {
+                        navigate(&view, &home_url());
+                    }
+                }
+            }
+        }
+    }
+}
+
+wrap_menu_model_delegate! {
+    struct MenuActions;
+    impl MenuModelDelegate {
+        fn execute_command(&self, _model: Option<&mut MenuModel>, id: i32, _flags: EventFlags) {
+            command(id);
+        }
+    }
+}
+
+fn menu(button: &Button, tabs: bool) {
+    let Some(window) = button.window() else {
+        return;
+    };
+    let Some(mut model) = menu_model_create(Some(&mut MenuActions::new())) else {
+        return;
+    };
+    if tabs {
+        UI.with_borrow(|s| {
+            if let Some(ui) = s {
+                for (i, tab) in ui.tabs.iter().enumerate() {
+                    let id = FIRST_TAB + i as i32;
+                    let title = tab
+                        .title
+                        .chars()
+                        .take(50)
+                        .collect::<String>()
+                        .replace('&', "&&");
+                    let title = if tab.sleeping {
+                        format!("❄  {title}")
+                    } else {
+                        title
+                    };
+                    model.add_radio_item(id, Some(&CefString::from(title.as_str())), 1);
+                    model.set_checked(id, (i == ui.current) as i32);
+                }
+            }
+        });
+        model.add_separator();
+        model.add_item(NEW, Some(&CefString::from("Neuer Tab    Strg+T")));
+        model.add_item(CLOSE, Some(&CefString::from("Tab schließen    Strg+W")));
+        model.add_item(
+            REOPEN,
+            Some(&CefString::from("Tab wieder öffnen    Strg+Umschalt+T")),
+        );
+        model.set_enabled(
+            REOPEN,
+            (UI.with_borrow(|ui| ui.is_some_and(|u| !u.closed.is_empty())) || recovery::count() > 0)
+                as i32,
+        );
+        model.add_item(
+            SLEEP,
+            Some(&CefString::from(
+                "Hintergrundtabs pausieren    Strg+Umschalt+Y",
+            )),
+        );
+        model.set_enabled(
+            SLEEP,
+            UI.with_borrow(|ui| ui.is_some_and(|u| u.tabs.len() > 1)) as i32,
+        );
+    } else {
+        let p = PREFS.with_borrow(|p| *p);
+        if super::session::private() {
+            model.add_item(
+                MODE,
+                Some(&CefString::from(super::session::status().as_str())),
+            );
+            model.set_enabled(MODE, 0);
+        } else {
+            if recovery::count() > 0 {
+                model.add_item(
+                    RESTORE,
+                    Some(&CefString::from(
+                        format!("Sitzung wiederherstellen ({} Tabs)", recovery::count()).as_str(),
+                    )),
+                );
+            }
+            model.add_item(WINDOW, Some(&CefString::from("Neues Fenster    Strg+N")));
+        }
+        model.add_item(
+            PRIVATE,
+            Some(&CefString::from("Privates Fenster    Strg+Umschalt+N")),
+        );
+        model.add_item(
+            TOR,
+            Some(&CefString::from(if super::session::tor() {
+                "Neue Tor-Identität in neuem Fenster"
+            } else {
+                "Privat mit Tor (Beta)    Alt+Umschalt+N"
+            })),
+        );
+        if !super::session::private() {
+            model.add_separator();
+            for (id, label) in [
+                (HISTORY, "Verlauf    Strg+H"),
+                (DOWNLOADS, "Downloads    Strg+J"),
+                (PASSWORDS, "Passwörter"),
+                (AUTOFILL, "Adressen und Autofill"),
+                (PERFORMANCE, "Leistung"),
+                (EXTENSIONS, "Erweiterungen"),
+            ] {
+                model.add_item(id, Some(&CefString::from(label)));
+            }
+        } else if super::session::tor() {
+            model.add_item(DIAGNOSE, Some(&CefString::from("Tor-Verbindung prüfen")));
+        }
+        if super::adblock::enabled() {
+            let status = if super::adblock::ready() {
+                format!("Werbung: {} blockiert", super::adblock::blocked_count())
+            } else {
+                "Werbeblocker wird geladen …".to_string()
+            };
+            model.add_item(BLOCKER_INFO, Some(&CefString::from(status.as_str())));
+            model.set_enabled(BLOCKER_INFO, 0);
+            if let Some(host) = active()
+                .map(|view| current_url(&view))
+                .and_then(|url| super::adblock::host_of(&url))
+            {
+                let on = !super::adblock::site_allowed(&host);
+                model.add_check_item(BLOCKER_SITE, Some(&CefString::from("Werbeblocker auf dieser Seite")));
+                model.set_checked(BLOCKER_SITE, on as i32);
+            }
+        }
+        for (i, text) in super::simple_handler::download_progress()
+            .iter()
+            .enumerate()
+        {
+            let item = 50 + i as i32;
+            model.add_item(item, Some(&CefString::from(text.as_str())));
+            model.set_enabled(item, 0);
+        }
+        model.add_item(PRINT, Some(&CefString::from("Drucken    Strg+P")));
+        model.add_separator();
+        for (id, label, on) in [
+            (SHOW_BOOKMARKS, "Lesezeichenleiste", !p.hide_bookmarks),
+            (SHOW_HOME, "Startseiten-Button", !p.hide_home),
+            (SEARCH, "Suchfeld auf der Startseite", !p.blank),
+            (COOL, "Blaue Akzente", p.cool),
+        ] {
+            model.add_check_item(id, Some(&CefString::from(label)));
+            model.set_checked(id, on as i32);
+        }
+        model.add_separator();
+        for (id, label, on) in [
+            (DUCK, "Suche: DuckDuckGo", !p.google),
+            (GOOGLE, "Suche: Google", p.google),
+        ] {
+            model.add_radio_item(id, Some(&CefString::from(label)), 1);
+            model.set_checked(id, on as i32);
+        }
+    }
+    for (kind, color) in [
+        (MenuColorType::TEXT, 0xffeeeef2),
+        (MenuColorType::TEXT_HOVERED, 0xffffffff),
+        (MenuColorType::BACKGROUND, 0xff222429),
+        (MenuColorType::BACKGROUND_HOVERED, 0xff40434b),
+    ] {
+        model.set_color_at(-1, kind, color);
+    }
+    let r = button.bounds_in_screen();
+    window.show_menu(
+        Some(&mut model),
+        Some(&Point {
+            x: r.x + r.width,
+            y: r.y + r.height + 4,
+        }),
+        MenuAnchorPosition::TOPRIGHT,
+    );
+}
+fn navigate(browser_view: &BrowserView, url: &str) {
+    if !super::session::tor() && super::session::onion(url) {
+        super::session::open(true, Some(url));
+        return;
+    }
+    if let Some(browser) = browser_view.browser() {
+        if let Some(frame) = browser.main_frame() {
+            frame.load_url(Some(&CefString::from(url)));
+        }
+    }
+}
+
+fn resolve_input(input: &str, home_url: &str) -> String {
+    let value = input.trim();
+    if value.is_empty()
+        || value.eq_ignore_ascii_case("home")
+        || value.eq_ignore_ascii_case("oxyd://home")
+        || value.eq_ignore_ascii_case("oxyd:home")
+    {
+        return home_url.to_string();
+    }
+
+    let lower = value.to_ascii_lowercase();
+    if lower.starts_with("oxyd:") {
+        return home_url.to_string();
+    }
+    let has_scheme = [
+        "http://",
+        "https://",
+        "file://",
+        "about:",
+        "data:",
+        "chrome:",
+        "view-source:",
+        "devtools:",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix));
+    if has_scheme {
+        return value.to_string();
+    }
+
+    let local = lower.starts_with("localhost")
+        || lower.starts_with("127.0.0.1")
+        || lower.starts_with("[::1]");
+    if local {
+        return format!("http://{value}");
+    }
+
+    if lower.contains(".onion") && !value.contains("://") {
+        return format!("http://{value}");
+    }
+    if !value.contains(' ') && (value.contains('.') || value.contains(':')) {
+        return format!("https://{value}");
+    }
+
+    format!(
+        "{}{}",
+        PREFS.with_borrow(|p| if p.google {
+            "https://www.google.com/search?q="
+        } else {
+            "https://duckduckgo.com/?q="
+        }),
+        percent_encode(value)
+    )
+}
+
+fn percent_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char)
+            }
+            _ => out.push_str(&format!("%{byte:02X}")),
+        }
+    }
+    out
+}
+
+wrap_task! {
+    struct SelectAllAddress {
+        textfield: Textfield,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            // Nur, wenn der Fokus wirklich noch in der Adressleiste liegt.
+            if self.textfield.has_focus() != 0 {
+                self.textfield.select_all(0);
+            }
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct AddressBarDelegate {}
+
+    impl ViewDelegate {
+        fn on_focus(&self, view: Option<&mut View>) {
+            // Der Klick setzt den Cursor NACH dem Focus-Event. Deshalb das
+            // Selektieren kurz verzoegern, sonst kollabiert die Auswahl
+            // wieder -- wie in einem echten Browser soll Tippen die alte
+            // URL ersetzen.
+            if let Some(textfield) = view.and_then(|v| v.as_textfield()) {
+                let mut task = SelectAllAddress::new(textfield.clone());
+                post_delayed_task(ThreadId::UI, Some(&mut task), 10);
+            }
+        }
+    }
+
+    impl TextfieldDelegate {
+        fn on_key_event(
+            &self,
+            textfield: Option<&mut Textfield>,
+            event: Option<&KeyEvent>,
+        ) -> i32 {
+            let (Some(textfield), Some(event)) = (textfield, event) else {
+                return 0;
+            };
+            if event.windows_key_code != 13 {
+                return 0;
+            }
+            let is_down = event.type_ == KeyEventType::RAWKEYDOWN
+                || event.type_ == KeyEventType::KEYDOWN;
+            if !is_down {
+                return 0;
+            }
+            let text = CefString::from(&textfield.text()).to_string();
+            let url = resolve_input(&text, &home_url());
+            let Some(view) = active() else { return 0 };
+            navigate(&view, &url);
+            // Fokus zurueck in die Seite: beim naechsten Klick in die
+            // Adressleiste greift on_focus wieder und markiert alles.
+            view.request_focus();
+            // Enter konsumieren, damit der Textfield nichts anderes tut.
+            1
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Action {
+    Back,
+    Forward,
+    Reload,
+    Home,
+    Bookmark,
+    New,
+    Tabs,
+    Menu,
+}
+
+wrap_button_delegate! {
+    struct ToolbarButton { action: Action, }
+    impl ViewDelegate {
+        // Keep the light icons legible when GTK uses a light theme.
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(0xff242424);
+            }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let Some(view) = active() else { return };
+            let Some(browser) = view.browser() else { return };
+            match self.action {
+                Action::Back => browser.go_back(),
+                Action::Forward => browser.go_forward(),
+                Action::Reload => browser.reload(),
+                Action::Home => navigate(&view, &home_url()),
+                Action::Bookmark => command(BOOKMARK),
+                Action::New => command(NEW),
+                Action::Tabs | Action::Menu => {
+                    if let Some(button) = button { menu(button, matches!(self.action, Action::Tabs)); }
+                }
+            }
+        }
+    }
+}
+
+fn add_button(panel: &Panel, action: Action, tooltip: &str, bytes: &[u8]) -> Option<LabelButton> {
+    let mut delegate = ToolbarButton::new(action);
+    let button = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
+    let mut image = image_create()?;
+    image.add_png(2.0, Some(bytes));
+    button.set_image(ButtonState::NORMAL, Some(&mut image));
+    button.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    button.set_minimum_size(Some(&Size {
+        width: 34,
+        height: 36,
+    }));
+    button.set_tooltip_text(Some(&CefString::from(tooltip)));
+    button.set_accessible_name(Some(&CefString::from(tooltip)));
+    button.set_ink_drop_enabled(1);
+    panel.add_child_view(Some(&mut View::from(&button)));
+    Some(button)
+}
+
+wrap_task! {
+    struct UpdateTorBadge { button: LabelButton, }
+    impl Task {
+        fn execute(&self) {
+            if self.button.is_valid() == 0 || self.button.is_attached() == 0 { return; }
+            let status = super::session::status();
+            let label = if status.contains("gesperrt") {
+                "Tor · offline".to_string()
+            } else if status.contains("100%") {
+                "Tor".to_string()
+            } else {
+                let progress = status.split_whitespace().last().filter(|s| s.ends_with('%')).unwrap_or("…");
+                format!("Tor {progress}")
+            };
+            if CefString::from(&self.button.text()).to_string() != label {
+                self.button.set_text(Some(&CefString::from(label.as_str())));
+                if let Some(window) = self.button.window() { window.layout(); }
+            }
+            self.button.set_tooltip_text(Some(&CefString::from(status.as_str())));
+            post_delayed_task(ThreadId::UI, Some(&mut UpdateTorBadge::new(self.button.clone())), 1000);
+        }
+    }
+}
+
+fn toolbar() -> Option<(Panel, Textfield, LabelButton, LabelButton)> {
+    let panel = panel_create(None)?;
+    let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 3,
+        inside_border_insets: Insets {
+            top: 5,
+            left: 8,
+            bottom: 5,
+            right: 8,
+        },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        ..Default::default()
+    }))?;
+    macro_rules! icon {
+        ($action:ident,$label:literal,$name:literal) => {
+            add_button(
+                &panel,
+                Action::$action,
+                $label,
+                include_bytes!(concat!("../../resources/icons/", $name, ".png")),
+            )?
+        };
+    }
+    icon!(Back, "Zurück", "back");
+    icon!(Forward, "Vorwärts", "forward");
+    icon!(Reload, "Neu laden", "reload");
+    let home = icon!(Home, "Startseite", "home");
+    home.set_visible(PREFS.with_borrow(|p| (!p.hide_home) as i32));
+    let address = textfield_create(Some(&mut AddressBarDelegate::new()))?;
+    address.set_accessible_name(Some(&CefString::from("Adresse oder Suche")));
+    let mut field = View::from(&address);
+    panel.add_child_view(Some(&mut field));
+    layout.set_flex_for_view(Some(&mut field), 1);
+    if super::session::private() {
+        let label = if super::session::tor() {
+            "Tor"
+        } else {
+            "Privat"
+        };
+        let mut delegate = ToolbarButton::new(Action::Menu);
+        let badge = label_button_create(Some(&mut delegate), Some(&CefString::from(label)))?;
+        badge.set_enabled_text_colors(if super::session::tor() {
+            0xffb693fa
+        } else {
+            0xff88aacc
+        });
+        if super::session::tor() {
+            post_delayed_task(
+                ThreadId::UI,
+                Some(&mut UpdateTorBadge::new(badge.clone())),
+                300,
+            );
+        }
+        badge.set_focusable(0);
+        panel.add_child_view(Some(&mut View::from(&badge)));
+    }
+    let star = icon!(Bookmark, "Lesezeichen (Strg+D)", "star");
+    icon!(New, "Neuer Tab (Strg+T)", "new");
+    icon!(Tabs, "Tabs (Strg+Tab)", "tabs");
+    icon!(Menu, "Anpassen und Erweiterungen", "menu");
+    Some((panel, address, home, star))
+}
+
+pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
+    let Some(layout) = window.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..Default::default()
+    })) else {
+        return;
+    };
+    let Some((bar, address, home, star)) = toolbar() else {
+        return;
+    };
+
+    let Some(bookmarks) = bookmarks::Bar::new(star) else {
+        return;
+    };
+    let mut row = View::from(&bookmarks.panel);
+    view.set_prefer_accelerators(1);
+    let id = NEXT_ID.get();
+    if id == 1 {
+        recovery::load();
+    }
+    NEXT_ID.set(id + 1);
+    window.set_id(id);
+    activate(window);
+    WINDOWS.with_borrow_mut(|all| {
+        all.insert(
+            id,
+            Ui {
+                bookmarks,
+                address,
+                home,
+                layout: layout.clone(),
+                tabs: vec![Tab {
+                    view: view.clone(),
+                    title: "Oxyd".into(),
+                    url: String::new(),
+                    sleeping: false,
+                }],
+                current: 0,
+                closed: Vec::new(),
+            },
+        )
+    });
+    display_url(start);
+    window.add_child_view(Some(&mut View::from(&bar)));
+    window.add_child_view(Some(&mut row));
+    let mut content = View::from(view);
+    window.add_child_view(Some(&mut content));
+    layout.set_flex_for_view(Some(&mut content), 1);
+    window.layout();
+    if !super::session::private() {
+        window.set_accelerator(WINDOW, b'N'.into(), 0, 1, 0, 1);
+    }
+    window.set_accelerator(REOPEN, b'T'.into(), 1, 1, 0, 1);
+    window.set_accelerator(SLEEP, b'Y'.into(), 1, 1, 0, 1);
+    window.set_accelerator(PRIVATE, b'N'.into(), 1, 1, 0, 1);
+    window.set_accelerator(TOR, b'N'.into(), 1, 0, 1, 1);
+    window.set_accelerator(SHOW_BOOKMARKS, b'B'.into(), 1, 1, 0, 1);
+    for (id, key) in [
+        (PRINT, b'P'),
+        (HISTORY, b'H'),
+        (DOWNLOADS, b'J'),
+        (BOOKMARK, b'D'),
+        (NEW, b'T'),
+        (CLOSE, b'W'),
+        (NEXT, 9),
+        (ADDRESS, b'L'),
+    ] {
+        window.set_accelerator(id, key.into(), 0, 1, 0, 1);
+    }
+}

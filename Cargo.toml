@@ -1,0 +1,7 @@
+[workspace]
+resolver = "2"
+members = ["oxyd", "oxyd-cli"]
+
+[workspace.package]
+edition = "2024"
+publish = false

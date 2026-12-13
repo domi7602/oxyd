@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Oxyd</title>
+<style>
+  :root { color-scheme:dark; --accent:#eda677; --glow:192 111 64 }
+  :root.cool { --accent:#97c5eb; --glow:70 138 194 }
+  :root.tor { --accent:#c29aff; --glow:148 90 225 }
+  * { box-sizing:border-box }
+  body {
+    margin:0; height:100dvh; display:grid; place-items:center;
+    background:radial-gradient(ellipse 75% 65% at 50% 108%,rgb(var(--glow) / .095),transparent),
+               radial-gradient(ellipse at 50% 0%,#1b1e23,transparent 70%),#101114;
+  }
+  form {
+    width:min(580px,86vw); display:flex; align-items:center; gap:14px;
+    padding:8px 10px 8px 20px; border-radius:28px; margin-bottom:7vh;
+    background:#ffffff0a; border:1px solid #ffffff20;
+    box-shadow:0 12px 40px #0002; transition:border-color .18s,background .18s;
+  }
+  form:focus-within { border-color:rgb(var(--glow) / .65); background:#ffffff0e }
+  svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
+  form>svg { color:#a4a8b1 }
+  input { flex:1; min-width:0; border:none; background:none; outline:none; color:#f2f2f3; font:16px system-ui; caret-color:var(--accent) }
+  button { width:36px; height:36px; display:grid; place-items:center; border:0; border-radius:50%; cursor:pointer; color:var(--accent); background:rgb(var(--glow) / .14) }
+  button:hover { background:rgb(var(--glow) / .28) }
+  :root.blank form { display:none }
+</style>
+<form autocomplete="off" role="search">
+  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
+  <input id="q" aria-label="Suche oder Adresse" spellcheck="false">
+  <button aria-label="Öffnen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
+</form>
+<script>
+  const input = document.getElementById('q');
+  let prefs;
+  function applyPreferences() {
+    prefs = new URLSearchParams(location.hash.slice(1));
+    document.documentElement.classList.toggle('tor', prefs.has('tor'));
+    document.documentElement.classList.toggle('cool', prefs.has('cool'));
+    document.documentElement.classList.toggle('blank', prefs.has('blank'));
+  }
+  window.addEventListener('hashchange', applyPreferences);
+  applyPreferences();
+  document.querySelector('form').onsubmit = event => {
+    event.preventDefault();
+    const value = input.value.trim();
+    if (!value) return;
+    if (/^https?:\/\//i.test(value)) location.href = value;
+    else if (/\.onion/i.test(value)) location.href = 'http://' + value;
+    else if (/^(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(value)) location.href = 'http://' + value;
+    else if (/^[^\s/]+\.[^\s]+$/.test(value)) location.href = 'https://' + value;
+    else location.href = (prefs.has('google') ? 'https://www.google.com/search?q=' : 'https://duckduckgo.com/?q=') + encodeURIComponent(value);
+  };
+  document.onkeydown = event => {
+    if (event.key === '/' && document.activeElement !== input) {
+      event.preventDefault();
+      input.focus();
+    }
+  };
+</script>
+</html>

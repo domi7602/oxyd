@@ -1,0 +1,10 @@
+[package]
+name = "oxyd-cli"
+edition = "2024"
+publish = false
+description = "CDP-Kommandozeile fuer den oxyd-Browser (Agenten-Steuerung)"
+
+[dependencies]
+serde_json = "1"
+base64 = "0.23"
+tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }

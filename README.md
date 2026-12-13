@@ -1,0 +1,297 @@
+# Oxyd
+
+Ein eigener Browser für Linux: Rust, CEF und Chromium 158.
+
+- **Werbeblocker eingebaut** – Brave's `adblock-rust` im Browserprozess, keine Erweiterung
+- **Private Fenster** mit eigenem Prozess und temporärem Profil
+- **Tor-Modus** ohne Systemdienst, inklusive Snowflake-Brücke
+- **Agenten-Steuerung** über das DevTools-Protokoll, headless per Default
+- Keine Telemetrie, keine Cloud, kein Branding auf der Startseite
+
+Status: Alltagstauglich auf Ubuntu/GNOME (Wayland und X11), aber jung.
+
+---
+
+## Setup
+
+```sh
+# CEF-Binaries (einmalig, ~250 MB): im cef-rs-Klon
+cargo run -p export-cef-dir -- --force ~/.local/share/cef
+
+# Ab hier immer:
+export CEF_PATH="$HOME/.local/share/cef"
+export LD_LIBRARY_PATH="$LD_LIBRARY_PATH:$CEF_PATH"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+# Bauen + bündeln
+cargo run --bin bundle-cef-app -- oxyd -o target/bundle --release
+./target/bundle/oxyd.exe
+```
+
+## Profile und Headless-Webanwendungen
+
+Ein benanntes Profil speichert Local Storage und dauerhafte Cookies unter
+`~/.local/share/oxyd/profiles/<name>`. Ohne Profil bleibt der Webspeicher
+flüchtig. Pro CLI-Daemon ist ein Profil aktiv; zum Wechsel erst `down`.
+Profilnamen: 1–64 ASCII-Buchstaben, Ziffern, Bindestrich oder Unterstrich.
+
+Für eine manuelle Anmeldung das Bundle im Desktop-Terminal starten:
+
+```sh
+OXYD_PROFILE=privat ./target/bundle/oxyd.exe --url=https://mail.google.com/
+```
+
+Fenster nach der Anmeldung vollständig schließen, dann im Projektordner:
+
+```sh
+export PATH="$PWD/target/release:$PATH"
+oxyd-cli up --profile privat --url https://mail.google.com/
+oxyd-cli status
+oxyd-cli snapshot
+oxyd-cli extract --max-chars 4000
+oxyd-cli down
+```
+
+Ob der Anbieter die Anmeldung akzeptiert und beibehält, entscheidet der
+Dienst. Ein Profil gewährt dem Agenten Zugriff auf alle darin angemeldeten
+Konten. Es erzwingt keinen Nur-Lese-Modus.
+
+### Navigation ohne Koordinaten
+
+`snapshot` gibt Rollen und zugängliche Namen als JSON aus. Beispiele für
+eine Suchseite (Rolle und exakten Namen aus dem Snapshot übernehmen):
+
+```sh
+oxyd-cli snapshot --role textbox
+oxyd-cli fill --role textbox --name Suche "Rust Browser" --enter
+oxyd-cli wait --selector 'main a' --timeout-ms 10000
+oxyd-cli click --role button --name "Mehr anzeigen"
+oxyd-cli extract
+```
+
+`wait`, `click` und `fill` erwarten einen eindeutigen Treffer per CSS oder
+Rolle mit optionalem Namen. Standardwartezeit 5 Sekunden. Bei mehreren
+Treffern den Selektor eingrenzen. `extract` liefert URL, Titel, bis zu
+20.000 Zeichen Text und bis zu 100 HTTP(S)-Links aus dem ersten Hauptbereich
+oder Artikel, ersatzweise aus dem Seitenkörper.
+
+## Fenster und private Sitzungen (Linux)
+
+| Modus | Desktop | Headless-Beispiel |
+| --- | --- | --- |
+| Standard | Strg+N | `oxyd-cli up --port 9222` |
+| Privat | Strg+Umschalt+N | `oxyd-cli up --private --port 9223` |
+| Privat mit Tor (experimentell) | Alt+Umschalt+N | `oxyd-cli up --tor --port 9224` |
+
+Die Fenster lassen sich auch über **…** öffnen. Normale Fenster teilen sich
+das Profil. Jede private Sitzung erhält einen eigenen Prozess, temporäre
+Einstellungen, Lesezeichen und Webspeicher. Erweiterungen sind dort deaktiviert;
+der eingebaute Werbeblocker arbeitet auch dort, im Tor-Modus nicht.
+`--profile` lässt sich nicht mit `--private` oder `--tor` kombinieren.
+Die Sitzungsdaten werden beim Schließen und bei einem Absturz des Browserkindes
+gelöscht. Das gilt nicht für explizit gespeicherte Dateien oder bei gewaltsamem
+Abbruch des überwachenden Prozesses. Die CLI verwaltet pro Port einen Daemon;
+bei Folgekommandos denselben Port angeben:
+
+```sh
+oxyd-cli tor status --port 9224
+oxyd-cli list --port 9223
+oxyd-cli down --port 9224
+oxyd-cli down --port 9223
+```
+
+**Tor:** Oxyd startet pro Sitzung einen Tor-Client mit eigenem Datenverzeichnis
+und dynamischem Loopback-SOCKS5-Port. Es sucht `tor` zuerst in
+`~/.local/share/oxyd/runtime` (alternativ `OXYD_TOR_RUNTIME`), dann im PATH.
+Liegt dort auch `snowflake-client`, verwendet Tor die Snowflake-Brücke aus
+`oxyd/resources/snowflake.conf`. Die Statusanzeige nennt dann Snowflake. Der
+separate Brückenprozess nutzt WebRTC für die Verbindung zum Tor-Netz. Die
+WebRTC-Sperre für Webseiten bleibt aktiv. Für einen Test ohne Brücke:
+`OXYD_TOR_TRANSPORT=direct oxyd-cli up --tor` (weiterhin über Tor).
+Der lokale Build verwendet Tor 0.4.9.11, Snowflake 2.10.1 und libevent aus Ubuntu-Paketen,
+die der lokale Updater aktualisiert. Der Desktopdialog
+für `.onion` benötigt `zenity`. Außerhalb des Tor-Modus werden Onion-Navigationen
+blockiert. Die Eingabe in der Adressleiste bietet ein privates Tor-Fenster an.
+
+Die Prozentanzeige stammt vom Tor-Bootstrap. 100 % bedeutet abgeschlossenen
+Aufbau, keine fortlaufende Verbindungsprüfung. Bei beendetem Tor-Prozess ist
+die Sitzung gesperrt; für einen neuen Versuch das Tor-Fenster neu öffnen.
+Ein Browserstart allein bestätigt keinen Tor-Zugang. Live-Prüfung nach dem Aufbau:
+
+```sh
+oxyd-cli goto https://check.torproject.org/api/ip --port 9224
+oxyd-cli eval 'JSON.parse(document.body.innerText).IsTor' --port 9224
+```
+
+Für einen separaten Live-Test: `python3 tests/tor_live.py`. Der Test startet
+eine temporäre Tor-Sitzung, wartet bis zu fünf Minuten auf den Verbindungsaufbau
+und prüft `IsTor` beim Tor Project. Nur bei positivem Ergebnis ruft er die
+Onion-Seiten des Tor Projects und der New York Times auf. Er meldet für jede
+Seite den Zielhost, den HTTP-Status und die Textlänge. Die Erreichbarkeit
+einzelner Onion-Dienste kann unabhängig von Oxyd schwanken.
+
+CEF verwendet einen festen SOCKS5-Proxy ohne direkten Fallback, schränkt
+Namensauflösung und WebRTC ein und deaktiviert QUIC. Das sind Einstellungen
+des Browsers, keine systemweite Firewall und kein vollständiger Tor-Browser-
+Fingerprintschutz. Der lokale Test `python3 tests/sessions.py` benötigt Bundle
+und Release-CLI. Er prüft mit einem lokalen SOCKS-Testserver unter anderem
+Hostnamen, Loopback, UDP/STUN und Proxy-Ausfall, nicht das öffentliche Tor-Netz.
+
+## Alltag und Wiederherstellung
+
+| Aktion | Tastenkürzel |
+| --- | --- |
+| Tab wieder öffnen / nach Absturz Sitzung wiederherstellen | Strg+Umschalt+T |
+| Inaktive Tabs pausieren | Strg+Umschalt+Y |
+| Verlauf durchsuchen | Strg+H |
+| Downloads | Strg+J |
+| Drucken | Strg+P |
+
+Das Tab-Menü enthält die Pausenfunktion. Beim Wechsel in einen pausierten Tab
+setzt Chromium die Seite fort, ohne sie neu zu laden. Das stoppt Seitentimer,
+garantiert aber keine Speicherfreigabe. Die letzten 25 geschlossenen URLs
+bleiben pro Fenster im Arbeitsspeicher. Normale, benannte Desktop-Profile
+speichern offene HTTP(S)-URLs mit Fensterzuordnung und Tab-Auswahl in
+`~/.config/oxyd/<profil>.session.json` (0600). Beim normalen Beenden wird
+die Datei entfernt. Nach einem Absturz steht im **…**-Menü die Wiederherstellung
+bereit. Die URLs können Suchparameter enthalten. Formulare, Datei-URLs, private
+Fenster und Tor-Sitzungen werden nicht in die Sitzungsdatei übernommen.
+
+**…** öffnet Chromiums Passwortmanager, Autofill und Leistungseinstellungen im
+normalen Profil. Für benannte Linux-Desktop-Profile fordert Oxyd GNOME Libsecret
+an. Die Verfügbarkeit des Schlüsselbunds und die Unterstützung von Formularen
+hängen von Chromium/CEF und der Desktop-Sitzung ab. Der Desktop fragt nach dem
+Speicherort von Downloads. Im Menü erscheint beim Öffnen der aktuelle Fortschritt.
+PDFs werden im Browser geöffnet, Strg+P ruft den Druckdialog auf.
+
+Im Tor-Modus setzt Oxyd die Prozesszeitzone auf UTC und schränkt WebGL und
+das Auslesen von Canvas ein. Das kann einzelne Webseiten beeinträchtigen.
+**Neue Tor-Identität** öffnet einen getrennten Tor-Prozess mit leerem Profil;
+das bisherige Fenster bleibt geöffnet. Eine andere Exit-IP ist nicht garantiert.
+**Tor-Verbindung prüfen** öffnet die offizielle Prüfseite im Tor-Fenster.
+
+## Lokale Laufzeit-Updates (Ubuntu amd64)
+
+`python3 scripts/update.py` prüft verfügbare Versionen; `--apply` installiert
+Updates im Benutzerkonto. Der systemd-Benutzertimer `oxyd-update.timer` ruft
+diesen Befehl täglich auf. Status: `systemctl --user list-timers oxyd-update.timer`.
+Protokoll: `journalctl --user -u oxyd-update.service`. Abschalten mit
+`systemctl --user disable --now oxyd-update.timer`. Der Service verwendet den
+lokalen Projektpfad; bei Umzug `WorkingDirectory` anpassen.
+
+Tor, Snowflake und libevent kommen aus dem lokalen APT-Paketindex (SHA256).
+CEF wird über HTTPS aus dem offiziellen Spotify-Buildindex geladen und mit
+dessen Größen- und SHA1-Angabe verglichen. Nur stabile Patches derselben
+Hauptversion werden automatisch aktiviert. Vor der Umschaltung laufen
+`python3 tests/sessions.py` und `bash tests/desktop.sh` mit der neuen Laufzeit
+(Xvfb, Openbox und xdotool erforderlich). Das bisherige Bundle und der
+Sandbox-Helfer bleiben erhalten. Die Umschaltung per `target/bundle/cef-current`
+gilt ab dem nächsten Start. Zum Zurücksetzen den Symlink entfernen. Ein neu
+gebautes `oxyd.exe` verwendet bis zum nächsten erfolgreichen Update-Test
+wieder das Basis-Bundle. Für neue Chromium-Hauptversionen ist ein passender
+CEF/Rust-Build nötig.
+
+## Werbung und Tracker (eingebaut)
+
+Oxyd filtert Werbung und Tracker im Browserprozess, bevor eine Anfrage das
+Netz erreicht. Die Engine ist **adblock-rust** von Brave (MPL-2.0), dieselbe
+Bibliothek, die in Brave hinter den Shields läuft. Es ist keine Erweiterung:
+kein Manifest, keine MV2-/MV3-Grenzen, kein zusätzlicher Prozess, kein Fork.
+
+Geladen werden EasyList, EasyPrivacy, die uBlock-Badware-Liste und die
+Peter-Lowe-Liste aus `~/.local/share/oxyd/filters/`. Jede weitere `.txt`-Datei
+dort wird als zusätzliche Filterliste gelesen, eigene Regeln also einfach
+hineinschreiben. Die mitgelieferte Grundliste (`oxyd/resources/bootstrap-filters.txt`)
+greift sofort, auch bevor die vollen Listen einmal geladen wurden.
+
+**…** zeigt oben `Werbung: N blockiert` und darunter den Schalter
+**Werbeblocker auf dieser Seite**. Ein Klick lädt die Seite neu und merkt sich
+den Host in `filters/allow.txt`.
+
+Aktiv in normalen **und** privaten Fenstern. Im Tor-Modus bleibt der Blocker
+aus: zusätzliche Filtermuster würden nur eine weitere Erkennungsfläche bieten.
+Private Sitzungen lesen die Listen, schreiben aber keine Sitzungsdaten.
+Komplett abschalten: `OXYD_NO_ADBLOCK=1 oxyd.exe`.
+
+Kosmetische Filter (leere Werbeplätze ausblenden) laufen über einen kurzen
+DevTools-Austausch mit dem Renderer: Oxyd holt Klassen- und ID-Namen der Seite,
+fragt die Engine und injiziert ein Stylesheet.
+
+Grenzen gegenüber dem großen uBlock Origin: keine Scriptlets, keine
+`$redirect`-Regeln (Platzhalterbilder), keine dynamische Filter-UI pro Seite.
+Das sind Funktionen, die eine Erweiterung mit eigenem Prozess brauchen.
+Netzwerk- und kosmetische Filter der Listen wirken vollständig. Aktualisierung
+über `python3 scripts/update.py --apply` beziehungsweise den täglichen Timer;
+ein laufender Browser behält seine geladenen Regeln bis zum Neustart.
+
+Ein echtes Manifest-V2-uBlock-Origin lädt Chromium 158 nicht mehr – weder per
+`--load-extension` noch über Feature-Flags. Brave kann das nur, weil Brave
+einen eigenen Chromium-Fork pflegt und die Erweiterungen selbst hostet.
+
+Tests: `bash tests/adblock.sh` startet einen lokalen Werbeserver und belegt,
+dass die Werbeanfrage den Server nie erreicht, das Kontrollbild aber schon –
+inklusive Seiten-Ausnahme. `cargo test -p oxyd --test engine` prüft die
+ausgelieferten Listen gegen bekannte Tracker (ohne Netzzugriff).
+
+## Eigene UI
+
+Ein normaler Start (`./target/bundle/oxyd.exe`) öffnet das eigene Fenster:
+
+- Zurück, Vorwärts, Neu laden, Startseite, Adressleiste und kompaktes Tab-Menü.
+- Strg+T öffnet einen Tab, Strg+Tab wechselt, Strg+W schließt und Strg+L fokussiert die Adresse.
+- Stern oder Strg+D schaltet das Lesezeichen um, Strg+Umschalt+B die Lesezeichenleiste.
+- **…** enthält Startseiten- und Sucheinstellungen, im Standardmodus auch die Erweiterungen.
+- Links mit `target=_blank` und Webseiten-Pop-ups öffnen sich als Tabs mit Adressleiste.
+
+Die CLI zeigt die UI auf Wunsch auf einem virtuellen Display:
+`oxyd-cli up --xvfb` (dann z.B. per `ffmpeg -f x11grab` screenshotbar).
+Auf dem echten Desktop öffnet die CLI bewusst nichts.
+
+## Agenten-Steuerung (das Killer-Feature)
+
+Der Browser hat eine eingebaute CDP-Steuerleitung. **Default: aus.**
+Aktiviert wird sie über `OXYD_AGENT_PORT=<port>` oder `--agent-port=<port>`
+(nur im Browser-Prozess, nicht in Renderern).
+
+**Headless ist der Default:** CEF läuft im windowless/OSR-Modus, komplett ohne
+X-Server und ohne Fenster. Er kann nicht ins Panel docken und keinen Fokus
+stehlen — auch nicht kurz. Screenshots kommen per CDP direkt aus dem Renderer.
+
+```sh
+export PATH="$HOME/.cargo/bin:$PATH"
+cargo build -p oxyd-cli --release
+
+target/release/oxyd-cli up                       # headless, Startseite, CDP :9222
+target/release/oxyd-cli up --url https://example.com
+target/release/oxyd-cli status
+target/release/oxyd-cli new https://example.com
+target/release/oxyd-cli read                     # innerText -> stdout
+target/release/oxyd-cli read --selector '#mw-content-text'
+target/release/oxyd-cli shot shots/page.png
+target/release/oxyd-cli click --selector 'button'
+target/release/oxyd-cli type 'hallo welt' --enter
+target/release/oxyd-cli eval 'document.title'
+target/release/oxyd-cli goto https://de.wikipedia.org
+target/release/oxyd-cli close
+target/release/oxyd-cli down
+```
+
+- `up` startet headless (OSR, kein X, kein Fenster). Das aktuelle
+  Desktop-Display lehnt die CLI ab.
+- Fenster gibt es nur auf einem virtuellen Display: `up --xvfb` (Xvfb `:99`,
+  unsichtbar). `--size 1280x800x24` setzt den Screen.
+- Der aktuelle Tab wird in `~/.cache/oxyd/cli-state.json` gemerkt; mit
+  `--page <id|titel>` wählt man gezielt einen anderen.
+- Logs + PIDs: `~/.cache/oxyd/daemon/`.
+
+Manuell headless starten (ohne CLI):
+
+```sh
+cd target/bundle
+env -u DISPLAY OXYD_HEADLESS=1 OXYD_AGENT_PORT=9222 OXYD_VIEWPORT=1280x800 \
+  LD_LIBRARY_PATH="$PWD" ./oxyd.exe --url=about:blank
+```
+
+## Lizenz
+
+MIT – siehe [LICENSE](LICENSE).

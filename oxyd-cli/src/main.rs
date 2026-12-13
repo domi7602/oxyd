@@ -1,0 +1,1513 @@
+//! oxyd-cli -- CDP-Kommandozeile fuer den oxyd-Browser.
+//!
+//! Der Browser hoert standardmaessig auf 127.0.0.1:9222 (via OXYD_AGENT_PORT
+//! beim Start). Dieses Tool kapselt die DevTools-Protokoll-Websocket-
+//! Verbindung in einfache Shell-Befehle: Tabs oeffnen, navigieren, lesen,
+//! klicken, tippen, Screenshots. Damit kann ein Agent den Browser ohne
+//! zusaetzliche Browser-Use-Werkzeuge bedienen.
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use base64::Engine as _;
+use serde_json::{Value, json};
+use tungstenite::Message;
+use tungstenite::stream::MaybeTlsStream;
+
+mod web;
+
+static INSTANCE_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+const DEFAULT_PORT: u16 = 9222;
+const DEFAULT_DISPLAY: &str = ":99";
+const DEFAULT_SCREEN: &str = "1280x800x24";
+const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
+const READ_POLL: Duration = Duration::from_millis(500);
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("oxyd-cli: {err}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Globale Flags duerfen vor oder nach dem Befehl stehen.
+    let mut port = std::env::var("OXYD_AGENT_PORT")
+        .ok()
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
+    if let Some(v) = take_opt(&mut args, "--port") {
+        port = v.parse().map_err(|_| format!("ungueltiger Port: {v}"))?;
+    }
+    if port == 0 {
+        return Err("Port 0 ist ungültig".into());
+    }
+    let _ = INSTANCE_PORT.set(port);
+    let page = take_opt(&mut args, "--page");
+
+    let Some(cmd) = (!args.is_empty()).then(|| args.remove(0)) else {
+        print_help();
+        return Ok(());
+    };
+
+    match cmd.as_str() {
+        "up" => cmd_up(args, port),
+        "tor" if args == ["status"] => {
+            if !cdp_ready(port)
+                || !read_pid(&daemon_dir().join("browser.pid")).is_some_and(process_alive)
+            {
+                return Err(format!("Kein laufender Daemon auf Port {port}"));
+            }
+            println!(
+                "{}",
+                std::fs::read_to_string(daemon_dir().join("tor-status"))
+                    .map_err(|_| "Keine Tor-Sitzung auf diesem Port")?
+            );
+            Ok(())
+        }
+        "down" => cmd_down(port),
+        "status" => cmd_status(port),
+        "list" => cmd_list(port),
+        "new" => cmd_new(args, port),
+        "goto" => cmd_goto(args, port, page),
+        "read" => cmd_read(args, port, page),
+        "html" => cmd_html(args, port, page),
+        "shot" => cmd_shot(args, port, page),
+        "type" => cmd_type(args, port, page),
+        "snapshot" | "wait" | "fill" | "click" | "extract" => web::run(&cmd, args, port, page),
+        "eval" => cmd_eval(args, port, page),
+        "close" => cmd_close(port, page),
+        "help" | "--help" | "-h" => {
+            print_help();
+            Ok(())
+        }
+        other => Err(format!("unbekannter Befehl: {other} (oxyd-cli help)")),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Argument-Helfer
+// ---------------------------------------------------------------------------
+
+/// Nimmt "--name wert" oder "--name=wert" aus den Argumenten.
+fn take_opt(args: &mut Vec<String>, name: &str) -> Option<String> {
+    let prefix = format!("{name}=");
+    if let Some(i) = args.iter().position(|a| a.starts_with(&prefix)) {
+        let value = args.remove(i)[prefix.len()..].to_string();
+        return Some(value);
+    }
+    if let Some(i) = args.iter().position(|a| a == name) {
+        args.remove(i);
+        if i < args.len() {
+            return Some(args.remove(i));
+        }
+    }
+    None
+}
+
+fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
+    if let Some(i) = args.iter().position(|a| a == name) {
+        args.remove(i);
+        true
+    } else {
+        false
+    }
+}
+
+fn positional(args: &[String]) -> String {
+    args.join(" ")
+}
+
+// ---------------------------------------------------------------------------
+// HTTP (localhost, fuer /json/*)
+// ---------------------------------------------------------------------------
+
+fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
+    let addr = format!("127.0.0.1:{port}")
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())?
+        .next()
+        .ok_or("keine Adresse")?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
+        format!(
+            "CDP auf 127.0.0.1:{port} nicht erreichbar ({e}) -- laeuft der Browser? oxyd-cli up"
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+
+    let request =
+        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("HTTP-Schreiben fehlgeschlagen: {e}"))?;
+
+    // Der DevTools-HTTP-Server schickt Content-Length und laesst die
+    // Verbindung offen (ignoriert "Connection: close") -- also nicht bis EOF
+    // lesen, sondern den Kopf scannen und den Body exakt abholen.
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            break pos;
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err("HTTP-Verbindung ohne vollstaendigen Kopf geschlossen".into()),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) => return Err(format!("HTTP-Lesen fehlgeschlagen: {e}")),
+        }
+    };
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_lowercase();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or("ungueltiger HTTP-Status")?;
+
+    let mut body = buf[header_end + 4..].to_vec();
+    let content_length = head.lines().find_map(|line| {
+        line.strip_prefix("content-length:")
+            .and_then(|v| v.trim().parse::<usize>().ok())
+    });
+
+    if let Some(len) = content_length {
+        body.truncate(len);
+        if body.len() < len {
+            let mut rest = vec![0u8; len - body.len()];
+            stream
+                .read_exact(&mut rest)
+                .map_err(|e| format!("HTTP-Lesen fehlgeschlagen: {e}"))?;
+            body.extend_from_slice(&rest);
+        }
+    } else {
+        let _ = stream.read_to_end(&mut body);
+        if head.contains("transfer-encoding: chunked") {
+            body = dechunk(&body)?;
+        }
+    }
+
+    Ok((status, body))
+}
+
+fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn dechunk(mut data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    loop {
+        let line_end = find_subslice(data, b"\r\n").ok_or("kaputter Chunked-Body")?;
+        let size_str = std::str::from_utf8(&data[..line_end]).map_err(|_| "kaputter Chunk-Kopf")?;
+        let size =
+            usize::from_str_radix(size_str.trim(), 16).map_err(|_| "kaputte Chunk-Groesse")?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size {
+            return Err("abgeschnittener Chunked-Body".into());
+        }
+        out.extend_from_slice(&data[..size]);
+        data = &data[size + 2..];
+    }
+    Ok(out)
+}
+
+fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn normalize_url(input: &str) -> String {
+    let t = input.trim();
+    if t.is_empty() {
+        return "about:blank".into();
+    }
+    let lower = t.to_ascii_lowercase();
+    let has_scheme = lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("file://")
+        || lower.starts_with("about:")
+        || lower.starts_with("data:")
+        || lower.starts_with("chrome:")
+        || lower.starts_with("chrome-extension://")
+        || lower.starts_with("view-source:")
+        || lower.starts_with("devtools:");
+    if has_scheme {
+        return t.to_string();
+    }
+    if lower
+        .split(['/', ':', '?', '#'])
+        .next()
+        .is_some_and(|s| s.trim_end_matches('.').ends_with(".onion"))
+    {
+        return format!("http://{t}");
+    }
+    if lower.starts_with("localhost")
+        || lower.starts_with("127.0.0.1")
+        || lower.starts_with("[::1]")
+        || lower.starts_with("0.0.0.0")
+    {
+        return format!("http://{t}");
+    }
+    format!("https://{t}")
+}
+
+// ---------------------------------------------------------------------------
+// Targets + State
+// ---------------------------------------------------------------------------
+
+fn cache_dir() -> PathBuf {
+    let base = std::env::var("HOME")
+        .map(|h| PathBuf::from(h).join(".cache/oxyd"))
+        .unwrap_or_else(|_| PathBuf::from("/tmp/oxyd-cache"));
+    match INSTANCE_PORT.get().copied().unwrap_or(DEFAULT_PORT) {
+        DEFAULT_PORT => base,
+        port => base.join("instances").join(port.to_string()),
+    }
+}
+
+fn daemon_dir() -> PathBuf {
+    cache_dir().join("daemon")
+}
+
+fn state_path() -> PathBuf {
+    cache_dir().join("cli-state.json")
+}
+
+fn load_state_page() -> Option<String> {
+    let raw = std::fs::read_to_string(state_path()).ok()?;
+    let v: Value = serde_json::from_str(&raw).ok()?;
+    v.get("page")?.as_str().map(|s| s.to_string())
+}
+
+fn save_state_page(id: &str) {
+    let _ = std::fs::create_dir_all(cache_dir());
+    let _ = std::fs::write(state_path(), json!({ "page": id }).to_string());
+}
+
+fn clear_state() {
+    let _ = std::fs::remove_file(state_path());
+}
+
+fn page_targets(port: u16) -> Result<Vec<Value>, String> {
+    let (status, body) = http(port, "GET", "/json/list")?;
+    if status != 200 {
+        return Err(format!("GET /json/list -> HTTP {status}"));
+    }
+    let parsed: Value = serde_json::from_slice(&body).map_err(|e| format!("JSON-Fehler: {e}"))?;
+    let targets = parsed
+        .as_array()
+        .ok_or("unerwartete /json/list-Antwort")?
+        .iter()
+        .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+        .cloned()
+        .collect();
+    Ok(targets)
+}
+
+fn pick_target(port: u16, explicit: Option<&str>) -> Result<Value, String> {
+    let pages = page_targets(port).map_err(|e| format!("{e} (Browser starten: oxyd-cli up)"))?;
+    if pages.is_empty() {
+        return Err("kein offener Tab -- erst einen oeffnen: oxyd-cli new <url>".into());
+    }
+    if let Some(q) = explicit {
+        return pages
+            .into_iter()
+            .find(|t| {
+                let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                id.starts_with(q) || title.contains(q)
+            })
+            .ok_or_else(|| format!("kein Tab passt zu --page {q}"));
+    }
+    if let Some(saved) = load_state_page() {
+        if let Some(t) = pages
+            .iter()
+            .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(saved.as_str()))
+        {
+            return Ok(t.clone());
+        }
+    }
+    Ok(pages.last().unwrap().clone())
+}
+
+// ---------------------------------------------------------------------------
+// CDP-Websocket
+// ---------------------------------------------------------------------------
+
+struct Cdp {
+    ws: tungstenite::WebSocket<MaybeTlsStream<TcpStream>>,
+    next_id: u64,
+    events: Vec<Value>,
+}
+
+impl Cdp {
+    fn connect(target: &Value) -> Result<Self, String> {
+        let url = target
+            .get("webSocketDebuggerUrl")
+            .and_then(|v| v.as_str())
+            .ok_or("Target hat keine webSocketDebuggerUrl")?;
+        let (mut ws, _resp) = tungstenite::connect(url)
+            .map_err(|e| format!("WebSocket-Verbindung fehlgeschlagen: {e}"))?;
+        if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
+            let _ = stream.set_read_timeout(Some(READ_POLL));
+        }
+        Ok(Self {
+            ws,
+            next_id: 1,
+            events: Vec::new(),
+        })
+    }
+
+    fn send_raw(&mut self, value: &Value) -> Result<(), String> {
+        let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        self.ws
+            .send(Message::Text(text.into()))
+            .map_err(|e| format!("WebSocket-Send fehlgeschlagen: {e}"))
+    }
+
+    /// Liest eine Nachricht. Ok(None) bedeutet: Timeout, weiter warten.
+    fn read_message(&mut self) -> Result<Option<Value>, String> {
+        loop {
+            match self.ws.read() {
+                Ok(Message::Text(text)) => {
+                    return serde_json::from_str(text.as_str())
+                        .map(Some)
+                        .map_err(|e| format!("kaputtes CDP-JSON: {e}"));
+                }
+                Ok(Message::Binary(bytes)) => {
+                    return serde_json::from_slice(&bytes)
+                        .map(Some)
+                        .map_err(|e| format!("kaputtes CDP-JSON: {e}"));
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = self.ws.send(Message::Pong(payload));
+                }
+                Ok(Message::Pong(_)) => {}
+                Ok(Message::Close(_)) => return Err("CDP-Verbindung wurde geschlossen".into()),
+                Ok(_) => {}
+                Err(tungstenite::Error::Io(e))
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    return Ok(None);
+                }
+                Err(e) => return Err(format!("WebSocket-Lesen fehlgeschlagen: {e}")),
+            }
+        }
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.send_raw(&json!({ "id": id, "method": method, "params": params }))?;
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if Instant::now() > deadline {
+                return Err(format!("CDP {method}: Timeout"));
+            }
+            let Some(msg) = self.read_message()? else {
+                continue;
+            };
+            if msg.get("id").and_then(|v| v.as_u64()) == Some(id) {
+                if let Some(err) = msg.get("error") {
+                    let text = err
+                        .get("message")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("unbekannter Fehler");
+                    return Err(format!("CDP {method}: {text}"));
+                }
+                return Ok(msg.get("result").cloned().unwrap_or(Value::Null));
+            }
+            if msg.get("method").is_some() {
+                self.events.push(msg);
+            }
+        }
+    }
+
+    fn wait_event(&mut self, method: &str, timeout: Duration) -> Result<Option<Value>, String> {
+        let matches = |e: &Value| e.get("method").and_then(|v| v.as_str()) == Some(method);
+        if let Some(pos) = self.events.iter().position(&matches) {
+            let evt = self.events.remove(pos);
+            return Ok(Some(evt.get("params").cloned().unwrap_or(Value::Null)));
+        }
+
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            let Some(msg) = self.read_message()? else {
+                continue;
+            };
+            if matches(&msg) {
+                return Ok(Some(msg.get("params").cloned().unwrap_or(Value::Null)));
+            }
+            if msg.get("method").is_some() {
+                self.events.push(msg);
+            }
+        }
+        Ok(None)
+    }
+
+    fn eval(&mut self, expression: &str) -> Result<Value, String> {
+        let result = self.request(
+            "Runtime.evaluate",
+            json!({
+                "expression": expression,
+                "returnByValue": true,
+                "awaitPromise": true,
+            }),
+        )?;
+        if let Some(exc) = result.get("exceptionDetails") {
+            let text = exc
+                .get("exception")
+                .and_then(|e| e.get("description"))
+                .and_then(|d| d.as_str())
+                .or_else(|| exc.get("text").and_then(|t| t.as_str()))
+                .unwrap_or("unbekannter JS-Fehler");
+            return Err(format!("JS-Fehler: {text}"));
+        }
+        Ok(result
+            .get("result")
+            .and_then(|r| r.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+}
+
+fn js_str(input: &str) -> String {
+    serde_json::to_string(input).unwrap_or_else(|_| "\"\"".into())
+}
+
+// ---------------------------------------------------------------------------
+// Befehle: Status / Tabs
+// ---------------------------------------------------------------------------
+
+/// Wartet, bis der zuletzt geoeffnete Tab die Startseite geladen hat.
+/// Wichtig: direkt nach dem Start ist der Tab noch about:blank und
+/// readyState dort schon "complete" -- erst nach dem Navigations-Commit
+/// macht das Warten Sinn. Best effort, Timeout ist ok.
+fn wait_for_start_page(port: u16, start_url: &str, timeout: Duration) {
+    if start_url == "about:blank" {
+        return;
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if let Ok(pages) = page_targets(port)
+            && let Some(target) = pages.last()
+            && let Ok(mut cdp) = Cdp::connect(target)
+            && let Ok(raw) = cdp.eval("JSON.stringify({s: document.readyState, u: location.href})")
+            && let Some(probe) = raw
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            let ready = probe.get("s").and_then(|s| s.as_str()) == Some("complete");
+            let navigated = probe
+                .get("u")
+                .and_then(|u| u.as_str())
+                .map(|u| u != "about:blank")
+                .unwrap_or(false);
+            if ready && navigated {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+fn display_url(url: &str) -> String {
+    if url.starts_with("data:text/html;base64,") {
+        "oxyd://home".to_string()
+    } else {
+        shorten(url, 100)
+    }
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        let mut out: String = text.chars().take(max).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn cmd_status(port: u16) -> Result<(), String> {
+    match http(port, "GET", "/json/version") {
+        Ok((200, body)) => {
+            let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+            println!("CDP  : 127.0.0.1:{port} (laeuft)");
+            if let Ok(mode) = std::fs::read_to_string(daemon_dir().join("mode.txt")) {
+                println!("Modus: {}", mode.trim());
+            }
+            if let Some(browser) = v.get("Browser").and_then(|b| b.as_str()) {
+                println!("Engine: {browser}");
+            }
+            match page_targets(port) {
+                Ok(pages) => {
+                    println!("Tabs : {}", pages.len());
+                    for t in pages {
+                        let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+                        let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
+                        let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                        println!(
+                            "  {}  {} -- {}",
+                            &id[..id.len().min(8)],
+                            shorten(title, 60),
+                            display_url(url)
+                        );
+                    }
+                }
+                Err(e) => println!("Tabs : ? ({e})"),
+            }
+        }
+        Ok((status, _)) => return Err(format!("/json/version -> HTTP {status}")),
+        Err(_) => {
+            println!("CDP  : 127.0.0.1:{port} (nicht erreichbar)");
+            println!("Tipp : oxyd-cli up");
+        }
+    }
+    Ok(())
+}
+
+fn cmd_list(port: u16) -> Result<(), String> {
+    let pages = page_targets(port).map_err(|e| format!("{e} (Browser starten: oxyd-cli up)"))?;
+    if pages.is_empty() {
+        println!("keine Tabs offen");
+        return Ok(());
+    }
+    let current = load_state_page();
+    for t in &pages {
+        let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+        let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let url = t.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        let marker = if current.as_deref() == Some(id) {
+            "*"
+        } else {
+            " "
+        };
+        println!(
+            "{marker} {}  {} -- {}",
+            &id[..id.len().min(8)],
+            shorten(title, 60),
+            display_url(url)
+        );
+    }
+    Ok(())
+}
+
+fn cmd_new(args: Vec<String>, port: u16) -> Result<(), String> {
+    let input = args.first().cloned().ok_or("Nutzung: oxyd-cli new <url>")?;
+    let url = normalize_url(&input);
+
+    // CEF ignoriert ?url= beim Anlegen; Tab blank oeffnen und selbst
+    // navigieren ist zuverlaessig (Chromium wuerde die URL direkt laden).
+    let (status, body) = http(port, "PUT", "/json/new")?;
+    if status != 200 {
+        return Err(format!("/json/new -> HTTP {status}"));
+    }
+    let target: Value = serde_json::from_slice(&body).map_err(|e| format!("JSON-Fehler: {e}"))?;
+    let id = target
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or("Antwort ohne Target-ID")?
+        .to_string();
+
+    save_state_page(&id);
+    eprintln!("neuer Tab: {id}");
+
+    match Cdp::connect(&target) {
+        Ok(mut cdp) => match navigate_and_wait(&mut cdp, &url) {
+            Ok((final_url, title)) => {
+                println!("{final_url}");
+                eprintln!("titel: {title}");
+            }
+            Err(err) => {
+                println!("{url}");
+                return Err(format!(
+                    "Tab geoeffnet, aber Navigation fehlgeschlagen: {err}"
+                ));
+            }
+        },
+        Err(err) => {
+            println!("{url}");
+            return Err(format!(
+                "Tab geoeffnet, aber CDP-Verbindung fehlgeschlagen: {err}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_close(port: u16, page: Option<String>) -> Result<(), String> {
+    let target = pick_target(port, page.as_deref())?;
+    let id = target
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or("Target ohne ID")?
+        .to_string();
+    let (status, _) = http(port, "GET", &format!("/json/close/{}", url_encode(&id)))?;
+    if status != 200 {
+        return Err(format!("/json/close -> HTTP {status}"));
+    }
+    if load_state_page().as_deref() == Some(id.as_str()) {
+        clear_state();
+    }
+
+    // CEF braucht einen Moment, bis das geschlossene Target aus der Liste
+    // verschwindet -- kurz nachfassen, damit Folgekommandos nicht ins Leere
+    // greifen.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let still_there = page_targets(port)
+            .map(|pages| {
+                pages
+                    .iter()
+                    .any(|t| t.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+            })
+            .unwrap_or(false);
+        if !still_there {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    println!("Tab geschlossen: {}", &id[..id.len().min(8)]);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Befehle: Navigation / Lesen / Screenshot
+// ---------------------------------------------------------------------------
+
+/// Navigiert den verbundenen Tab und wartet auf das load-Event.
+/// Liefert (finale URL, Titel) -- nach Redirects.
+fn navigate_and_wait(cdp: &mut Cdp, url: &str) -> Result<(String, String), String> {
+    cdp.request("Page.enable", json!({}))?;
+    let result = cdp.request("Page.navigate", json!({ "url": url }))?;
+    if let Some(err) = result.get("errorText").and_then(|v| v.as_str()) {
+        return Err(format!("Navigation fehlgeschlagen: {err}"));
+    }
+
+    match cdp.wait_event("Page.loadEventFired", LOAD_TIMEOUT)? {
+        Some(_) => {}
+        None => {
+            let state = cdp.eval("document.readyState").unwrap_or(Value::Null);
+            if state.as_str() != Some("complete") {
+                eprintln!(
+                    "warnung: kein load-Event nach {}s (readyState: {})",
+                    LOAD_TIMEOUT.as_secs(),
+                    state
+                );
+            }
+        }
+    }
+
+    let info = cdp.eval("JSON.stringify({url: location.href, title: document.title})")?;
+    let info: Value = info
+        .as_str()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(Value::Null);
+    let final_url = info
+        .get("url")
+        .and_then(|v| v.as_str())
+        .unwrap_or(url)
+        .to_string();
+    let title = info
+        .get("title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    Ok((final_url, title))
+}
+
+fn cmd_goto(args: Vec<String>, port: u16, page: Option<String>) -> Result<(), String> {
+    let input = positional(&args);
+    if input.trim().is_empty() {
+        return Err("Nutzung: oxyd-cli goto <url>".into());
+    }
+    let url = normalize_url(&input);
+
+    let target = pick_target(port, page.as_deref())?;
+    let id = target
+        .get("id")
+        .and_then(|v| v.as_str())
+        .ok_or("Target ohne ID")?
+        .to_string();
+
+    let mut cdp = Cdp::connect(&target)?;
+    let (final_url, title) = navigate_and_wait(&mut cdp, &url)?;
+    save_state_page(&id);
+    println!("{final_url}");
+    eprintln!("titel: {title}");
+    Ok(())
+}
+
+fn cmd_read(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<(), String> {
+    let selector = take_opt(&mut args, "--selector");
+    let max_chars: usize = take_opt(&mut args, "--max-chars")
+        .map(|v| {
+            v.parse()
+                .map_err(|_| format!("ungueltige --max-chars: {v}"))
+        })
+        .transpose()?
+        .unwrap_or(20_000);
+
+    let target = pick_target(port, page.as_deref())?;
+    let mut cdp = Cdp::connect(&target)?;
+
+    let expression = match &selector {
+        Some(sel) => format!(
+            "(() => {{ const el = document.querySelector({}); return el ? el.innerText : null; }})()",
+            js_str(sel)
+        ),
+        None => "document.body ? document.body.innerText : ''".to_string(),
+    };
+    let value = cdp.eval(&expression)?;
+    if value.is_null() {
+        return Err(format!(
+            "Selector nicht gefunden: {}",
+            selector.unwrap_or_default()
+        ));
+    }
+    let text = value.as_str().unwrap_or("").to_string();
+
+    // Metadaten auf stderr, Inhalt auf stdout (gut fuer Pipes).
+    let info = cdp
+        .eval("JSON.stringify({url: location.href, title: document.title})")
+        .unwrap_or(Value::Null);
+    if let Some(info) = info
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        let title = info.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let url = info.get("url").and_then(|v| v.as_str()).unwrap_or("");
+        eprintln!("{title} -- {}", display_url(url));
+    }
+
+    if max_chars > 0 && text.chars().count() > max_chars {
+        let truncated: String = text.chars().take(max_chars).collect();
+        println!("{truncated}");
+        eprintln!("gekuerzt auf {max_chars} Zeichen (--max-chars 0 fuer alles)");
+    } else {
+        println!("{text}");
+    }
+    Ok(())
+}
+
+fn cmd_html(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<(), String> {
+    let selector = take_opt(&mut args, "--selector");
+    let max_chars: usize = take_opt(&mut args, "--max-chars")
+        .map(|v| {
+            v.parse()
+                .map_err(|_| format!("ungueltige --max-chars: {v}"))
+        })
+        .transpose()?
+        .unwrap_or(50_000);
+
+    let target = pick_target(port, page.as_deref())?;
+    let mut cdp = Cdp::connect(&target)?;
+
+    let expression = match &selector {
+        Some(sel) => format!(
+            "(() => {{ const el = document.querySelector({}); return el ? el.outerHTML : null; }})()",
+            js_str(sel)
+        ),
+        None => "document.documentElement.outerHTML".to_string(),
+    };
+    let value = cdp.eval(&expression)?;
+    if value.is_null() {
+        return Err(format!(
+            "Selector nicht gefunden: {}",
+            selector.unwrap_or_default()
+        ));
+    }
+    let html = value.as_str().unwrap_or("").to_string();
+    if max_chars > 0 && html.chars().count() > max_chars {
+        let truncated: String = html.chars().take(max_chars).collect();
+        println!("{truncated}");
+        eprintln!("gekuerzt auf {max_chars} Zeichen (--max-chars 0 fuer alles)");
+    } else {
+        println!("{html}");
+    }
+    Ok(())
+}
+
+fn cmd_shot(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<(), String> {
+    let full = take_flag(&mut args, "--full");
+    let path = args
+        .first()
+        .cloned()
+        .ok_or("Nutzung: oxyd-cli shot <datei.png> [--full]")?;
+
+    let target = pick_target(port, page.as_deref())?;
+    let mut cdp = Cdp::connect(&target)?;
+
+    let result = cdp.request(
+        "Page.captureScreenshot",
+        json!({ "format": "png", "captureBeyondViewport": full }),
+    )?;
+    let b64 = result
+        .get("data")
+        .and_then(|v| v.as_str())
+        .ok_or("Screenshot ohne Daten")?;
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|e| format!("PNG-Decode fehlgeschlagen: {e}"))?;
+
+    let path = PathBuf::from(&path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {parent:?}: {e}"))?;
+        }
+    }
+    std::fs::write(&path, &png).map_err(|e| format!("schreiben {path:?}: {e}"))?;
+    println!("{}", path.display());
+    eprintln!("screenshot: {} ({} Bytes)", path.display(), png.len());
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Befehle: Eingabe / JS
+// ---------------------------------------------------------------------------
+
+fn cmd_type(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<(), String> {
+    let enter = take_flag(&mut args, "--enter");
+    let text = positional(&args);
+    if text.is_empty() {
+        return Err("Nutzung: oxyd-cli type <text> [--enter]".into());
+    }
+
+    let target = pick_target(port, page.as_deref())?;
+    let mut cdp = Cdp::connect(&target)?;
+
+    insert(&mut cdp, &text, enter)?;
+    println!("getippt");
+    Ok(())
+}
+
+fn insert(cdp: &mut Cdp, text: &str, enter: bool) -> Result<(), String> {
+    cdp.request("Input.insertText", json!({ "text": text }))?;
+    if enter {
+        for event_type in ["keyDown", "keyUp"] {
+            cdp.request(
+                "Input.dispatchKeyEvent",
+                json!({
+                    "type": event_type,
+                    "key": "Enter",
+                    "text": if event_type == "keyDown" { "\r" } else { "" },
+                    "code": "Enter",
+                    "windowsVirtualKeyCode": 13,
+                    "nativeVirtualKeyCode": 13,
+                }),
+            )?;
+        }
+    }
+
+    Ok(())
+}
+
+fn click(cdp: &mut Cdp, x: f64, y: f64) -> Result<(), String> {
+    cdp.request(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseMoved", "x": x, "y": y }),
+    )?;
+    cdp.request(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mousePressed", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+    )?;
+    cdp.request(
+        "Input.dispatchMouseEvent",
+        json!({ "type": "mouseReleased", "x": x, "y": y, "button": "left", "clickCount": 1 }),
+    )?;
+    println!("geklickt: ({x}, {y})");
+    Ok(())
+}
+
+fn cmd_eval(args: Vec<String>, port: u16, page: Option<String>) -> Result<(), String> {
+    let expression = positional(&args);
+    if expression.trim().is_empty() {
+        return Err("Nutzung: oxyd-cli eval <javascript>".into());
+    }
+
+    let target = pick_target(port, page.as_deref())?;
+    let mut cdp = Cdp::connect(&target)?;
+    let value = cdp.eval(&expression)?;
+
+    match value {
+        Value::String(s) => println!("{s}"),
+        Value::Null => println!("null"),
+        other => println!(
+            "{}",
+            serde_json::to_string_pretty(&other).unwrap_or_else(|_| other.to_string())
+        ),
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Daemon: up / down
+// ---------------------------------------------------------------------------
+
+fn find_bundle() -> Option<PathBuf> {
+    if let Ok(path) = std::env::var("OXYD_BUNDLE") {
+        let path = PathBuf::from(path);
+        if path.join("oxyd.exe").is_file() {
+            return Some(path);
+        }
+    }
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("target/bundle"));
+        candidates.push(cwd.clone());
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.to_path_buf());
+            candidates.push(dir.join("bundle"));
+            if let Some(target) = dir.parent() {
+                candidates.push(target.join("bundle"));
+            }
+        }
+    }
+    candidates
+        .into_iter()
+        .find(|p| p.join("oxyd.exe").is_file())
+}
+
+fn display_number(display: &str) -> Option<u32> {
+    display
+        .trim_start_matches(':')
+        .split('.')
+        .next()
+        .and_then(|n| n.parse().ok())
+}
+
+fn display_ready(display: &str) -> bool {
+    let Some(num) = display_number(display) else {
+        return false;
+    };
+    std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{num}")).is_ok()
+}
+
+fn cdp_ready(port: u16) -> bool {
+    matches!(http(port, "GET", "/json/version"), Ok((200, _)))
+}
+
+fn read_pid(path: &Path) -> Option<u32> {
+    std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn process_alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        return !stat
+            .rsplit_once(") ")
+            .is_some_and(|(_, fields)| fields.starts_with("Z "));
+    }
+    Command::new("kill")
+        .arg("-0")
+        .arg(pid.to_string())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+fn terminate(pid: u32) {
+    if !process_alive(pid) {
+        return;
+    }
+    let _ = Command::new("kill")
+        .arg("-TERM")
+        .arg(pid.to_string())
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !process_alive(pid) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg(pid.to_string())
+        .status();
+}
+
+fn spawn_detached(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    envs: &[(&str, String)],
+    env_remove: &[&str],
+    log_path: &Path,
+) -> Result<u32, String> {
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log_path)
+        .map_err(|e| format!("Log oeffnen {log_path:?}: {e}"))?;
+    let log_err = log.try_clone().map_err(|e| e.to_string())?;
+
+    // setsid loest den Prozess von unserer Session, damit er den CLI-Exit
+    // ueberlebt. Fehlt setsid, starten wir direkt (klappt hier auch meist).
+    let mut cmd = if Command::new("setsid").arg("--help").output().is_ok() {
+        let mut c = Command::new("setsid");
+        c.arg(program);
+        c
+    } else {
+        Command::new(program)
+    };
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    if let Some(cwd) = cwd {
+        cmd.current_dir(cwd);
+    }
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    for key in env_remove {
+        cmd.env_remove(key);
+    }
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("{program} starten fehlgeschlagen: {e}"))?;
+    Ok(child.id())
+}
+
+fn viewport_from_size(size: &str) -> String {
+    let mut parts = size.split(['x', 'X']);
+    let width = parts
+        .next()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1280);
+    let height = parts
+        .next()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(800);
+    format!("{width}x{height}")
+}
+
+enum UpMode {
+    /// Echt headless: CEF windowless/OSR, kein X-Server, kein Fenster.
+    Headless { viewport: String },
+    /// Sichtbares Fenster (Desktop oder Xvfb).
+    Windowed {
+        display: String,
+        desc: String,
+        xvfb: bool,
+    },
+}
+
+fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
+    let tor = take_flag(&mut args, "--tor");
+    let private = take_flag(&mut args, "--private") || tor;
+    let wants_profile = args.iter().any(|a| a == "--profile");
+    let profile = take_opt(&mut args, "--profile");
+    if wants_profile && profile.is_none() {
+        return Err("--profile benötigt einen Namen".into());
+    }
+    if private && profile.is_some() {
+        return Err("Private Sitzungen erlauben kein --profile".into());
+    }
+    if let Some(name) = &profile {
+        if name.is_empty()
+            || name.len() > 64
+            || !name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return Err("Profil: 1-64 Zeichen (a-z, A-Z, 0-9, _ oder -)".into());
+        }
+    }
+    // Ohne --url zeigt oxyd seine eigene Startseite (oxyd://home).
+    let url = take_opt(&mut args, "--url").map(|u| normalize_url(&u));
+    let size = take_opt(&mut args, "--size").unwrap_or_else(|| DEFAULT_SCREEN.into());
+    let display_opt = take_opt(&mut args, "--display");
+    let _ = take_flag(&mut args, "--headless");
+    let force_xvfb = take_flag(&mut args, "--xvfb");
+    let bundle = take_opt(&mut args, "--bundle")
+        .map(PathBuf::from)
+        .or_else(find_bundle)
+        .ok_or("Bundle nicht gefunden (target/bundle/oxyd.exe) -- erst bauen/bundeln")?;
+
+    if !args.is_empty() {
+        return Err(format!("Unbekannte up-Argumente: {args:?}"));
+    }
+    std::fs::create_dir_all(daemon_dir()).map_err(|e| e.to_string())?;
+
+    if cdp_ready(port) {
+        if profile.is_some()
+            || private
+            || std::fs::read_to_string(daemon_dir().join("mode.txt"))
+                .is_ok_and(|s| s.contains("Profil: Privat"))
+        {
+            return Err("Port belegt. Vor Profilwechsel: oxyd-cli down".into());
+        }
+        println!("laeuft bereits: CDP auf 127.0.0.1:{port}");
+        return Ok(());
+    }
+
+    if read_pid(&daemon_dir().join("browser.pid")).is_some_and(process_alive) {
+        return Err("Oxyd-Daemon läuft bereits. Vor Profilwechsel: oxyd-cli down".into());
+    }
+    // Default ist echt headless (kein X, kein Fenster). Ein Fenster gibt es
+    // nur im Xvfb-Modus -- der ist unsichtbar und hat keinen WM. Auf dem
+    // Desktop-Display oeffnet die CLI bewusst nichts.
+    let mode = if force_xvfb || display_opt.is_some() {
+        let display = display_opt.unwrap_or_else(|| DEFAULT_DISPLAY.into());
+        let current = std::env::var("DISPLAY").ok().filter(|d| !d.is_empty());
+        if current.as_deref() == Some(display.as_str()) {
+            return Err(format!(
+                "{display} ist der aktuelle Desktop-Display -- die CLI oeffnet dort keine Fenster. \
+                 Nutze headless (Default) oder einen anderen Xvfb-Display."
+            ));
+        }
+        UpMode::Windowed {
+            display,
+            desc: size.clone(),
+            xvfb: true,
+        }
+    } else {
+        UpMode::Headless {
+            viewport: viewport_from_size(&size),
+        }
+    };
+
+    let ld_path = match std::env::var("LD_LIBRARY_PATH") {
+        Ok(existing) if !existing.is_empty() => format!("{}:{}", bundle.display(), existing),
+        _ => bundle.display().to_string(),
+    };
+    let mut envs: Vec<(&str, String)> = vec![
+        ("LD_LIBRARY_PATH", ld_path),
+        ("OXYD_AGENT_PORT", port.to_string()),
+    ];
+    let mut env_remove = vec!["OXYD_SESSION_DIR", "OXYD_TOR_PORT"];
+    let tor_status = daemon_dir().join("tor-status");
+    let _ = std::fs::remove_file(&tor_status);
+    if tor {
+        envs.push(("OXYD_TOR_STATUS", tor_status.display().to_string()));
+    } else {
+        env_remove.push("OXYD_TOR_STATUS");
+    }
+    if let Some(name) = &profile {
+        envs.push(("OXYD_PROFILE", name.clone()));
+    } else {
+        env_remove.push("OXYD_PROFILE");
+    }
+    let mut xvfb_pid: Option<u32> = None;
+    let mode_label;
+    let window_desc;
+
+    match &mode {
+        UpMode::Headless { viewport } => {
+            envs.push(("OXYD_HEADLESS", "1".into()));
+            envs.push(("OXYD_VIEWPORT", viewport.clone()));
+            // Garantiert kein Weg zur Desktop-Session.
+            env_remove.push("DISPLAY");
+            env_remove.push("WAYLAND_DISPLAY");
+            mode_label = format!("headless {viewport}");
+            window_desc = viewport.clone();
+        }
+        UpMode::Windowed {
+            display,
+            desc,
+            xvfb,
+        } => {
+            if !display_ready(display) {
+                if !xvfb {
+                    return Err(format!("Display {display} nicht erreichbar"));
+                }
+                let xvfb_args = vec![display.clone(), "-screen".into(), "0".into(), desc.clone()];
+                let pid = spawn_detached(
+                    "Xvfb",
+                    &xvfb_args,
+                    None,
+                    &[],
+                    &[],
+                    &daemon_dir().join("xvfb.log"),
+                )
+                .map_err(|e| format!("{e} -- ist xvfb installiert?"))?;
+                std::fs::write(daemon_dir().join("xvfb.pid"), pid.to_string()).ok();
+                xvfb_pid = Some(pid);
+
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while Instant::now() < deadline && !display_ready(display) {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if !display_ready(display) {
+                    terminate(pid);
+                    return Err(format!(
+                        "Xvfb ist nicht hochgekommen -- Log: {}",
+                        daemon_dir().join("xvfb.log").display()
+                    ));
+                }
+                eprintln!("Xvfb: {display} ({desc})");
+            } else if *xvfb {
+                eprintln!("Display {display} laeuft bereits");
+            }
+
+            envs.push(("DISPLAY", display.clone()));
+            // Der virtuelle Screen ist X11 -- sonst gewinnt Wayland aus der
+            // Session und das Fenster landet auf dem echten Desktop.
+            env_remove.push("WAYLAND_DISPLAY");
+            mode_label = format!("fenster {display}");
+            window_desc = desc.clone();
+        }
+    }
+
+    let mut browser_args = Vec::new();
+    if tor {
+        browser_args.push("--tor".into());
+    } else if private {
+        browser_args.push("--private".into());
+    }
+    if let Some(url) = &url {
+        browser_args.push(format!("--url={url}"));
+    }
+    if matches!(mode, UpMode::Windowed { .. }) {
+        // Auf Xvfb existiert kein Wayland -- X11 erzwingen.
+        browser_args.push("--ozone-platform=x11".into());
+    } else {
+        browser_args.push("--ozone-platform=headless".into());
+    }
+    let pid = spawn_detached(
+        &bundle.join("oxyd.exe").display().to_string(),
+        &browser_args,
+        Some(&bundle),
+        &envs,
+        &env_remove,
+        &daemon_dir().join(if private {
+            "session.log"
+        } else {
+            "browser.log"
+        }),
+    )?;
+    std::fs::write(daemon_dir().join("browser.pid"), pid.to_string()).ok();
+
+    // Auf CDP warten.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while Instant::now() < deadline && !cdp_ready(port) && process_alive(pid) {
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    if !cdp_ready(port) {
+        terminate(pid);
+        let _ = std::fs::remove_file(daemon_dir().join("browser.pid"));
+        if let Some(xvfb_pid) = xvfb_pid {
+            terminate(xvfb_pid);
+            let _ = std::fs::remove_file(daemon_dir().join("xvfb.pid"));
+        }
+        let logfile = daemon_dir().join(if private {
+            "session.log"
+        } else {
+            "browser.log"
+        });
+        let log = std::fs::read_to_string(&logfile).unwrap_or_default();
+        if private {
+            let _ = std::fs::remove_file(&logfile);
+        }
+        let tail: Vec<&str> = log
+            .lines()
+            .rev()
+            .take(8)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        return Err(format!(
+            "Browser/CDP nicht erreichbar -- Log {}:\n{}",
+            logfile.display(),
+            tail.join("\n")
+        ));
+    }
+
+    // Startseite fertig laden lassen (best effort, max. 10 s).
+    wait_for_start_page(
+        port,
+        url.as_deref().unwrap_or("oxyd://home"),
+        Duration::from_secs(10),
+    );
+
+    std::fs::write(daemon_dir().join("port.txt"), port.to_string()).map_err(|e| e.to_string())?;
+    let name = if tor {
+        "Privat mit Tor"
+    } else if private {
+        "Privat"
+    } else {
+        profile.as_deref().unwrap_or("(temporär)")
+    };
+    let mode_label = format!("{mode_label}, Profil: {name}");
+    if private {
+        println!("Sitzung: {name}");
+        let _ = std::fs::remove_file(daemon_dir().join("session.log"));
+    }
+    std::fs::write(daemon_dir().join("mode.txt"), &mode_label).ok();
+
+    match &mode {
+        UpMode::Headless { .. } => {
+            println!("up: headless (OSR, kein X), CDP auf 127.0.0.1:{port}");
+            println!("    viewport:  {window_desc}");
+        }
+        UpMode::Windowed { display, .. } => {
+            println!("up: Fenster auf {display} (Xvfb, unsichtbar), CDP auf 127.0.0.1:{port}");
+            println!("    fenster:   {window_desc}");
+        }
+    }
+    println!(
+        "    start-url: {}",
+        url.as_deref().unwrap_or("Startseite (oxyd://home)")
+    );
+    Ok(())
+}
+
+fn cmd_down(port: u16) -> Result<(), String> {
+    let dir = daemon_dir();
+    let mut stopped = Vec::new();
+
+    if !read_pid(&dir.join("browser.pid")).is_some_and(process_alive) && cdp_ready(port) {
+        return Err("Kein eigener Oxyd-Daemon für diesen CDP-Port".into());
+    }
+    if let Ok(saved) = std::fs::read_to_string(dir.join("port.txt")) {
+        if saved.trim() != port.to_string() {
+            return Err(format!("Daemon läuft auf Port {saved}; --port angeben"));
+        }
+    }
+    if cdp_ready(port) {
+        // CEF OSR exits its message loop when the last browser closes.
+        if let Ok(pages) = page_targets(port) {
+            for page in pages {
+                if let Some(id) = page["id"].as_str() {
+                    let _ = http(port, "GET", &format!("/json/close/{}", url_encode(id)));
+                }
+            }
+        }
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while cdp_ready(port) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if cdp_ready(port) {
+            let _ = close_browser_via_cdp(port);
+        }
+        stopped.push("Browser (via CDP)".into());
+    }
+    if let Some(pid) = read_pid(&dir.join("browser.pid")) {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while process_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        if process_alive(pid) {
+            terminate(pid);
+            stopped.push(format!("Browser (pid {pid})"));
+        }
+        let _ = std::fs::remove_file(dir.join("browser.pid"));
+    }
+    if let Some(pid) = read_pid(&dir.join("xvfb.pid")) {
+        if process_alive(pid) {
+            terminate(pid);
+            stopped.push(format!("Xvfb (pid {pid})"));
+        }
+        let _ = std::fs::remove_file(dir.join("xvfb.pid"));
+    }
+    let _ = std::fs::remove_file(dir.join("tor-status"));
+    let _ = std::fs::remove_file(dir.join("mode.txt"));
+    let _ = std::fs::remove_file(dir.join("port.txt"));
+    clear_state();
+
+    if stopped.is_empty() {
+        println!("nichts zu stoppen");
+    } else {
+        println!("gestoppt: {}", stopped.join(", "));
+    }
+    Ok(())
+}
+
+fn close_browser_via_cdp(port: u16) -> Result<(), String> {
+    let (_, body) = http(port, "GET", "/json/version")?;
+    let version: Value = serde_json::from_slice(&body).map_err(|e| format!("JSON-Fehler: {e}"))?;
+    let url = version
+        .get("webSocketDebuggerUrl")
+        .and_then(|v| v.as_str())
+        .ok_or("keine webSocketDebuggerUrl")?;
+    let (mut ws, _) = tungstenite::connect(url)
+        .map_err(|e| format!("WebSocket-Verbindung fehlgeschlagen: {e}"))?;
+    let _ = ws.send(Message::Text(
+        r#"{"id":1,"method":"Browser.close"}"#.to_string().into(),
+    ));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if !cdp_ready(port) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Hilfe
+// ---------------------------------------------------------------------------
+
+fn print_help() {
+    println!(
+        r##"oxyd-cli -- Agenten-Steuerung fuer den oxyd-Browser (CDP, 127.0.0.1:9222)
+
+Daemon
+  oxyd-cli up [--profile <name>] [--url <url>] [--size 1280x800]     # headless (OSR, kein X)
+  oxyd-cli up --xvfb [--display :99] [--size 1280x800x24]
+  oxyd-cli up --private | --tor [--port <port>]
+  oxyd-cli tor status [--port <port>]
+  oxyd-cli down
+  oxyd-cli status
+
+Tabs
+  oxyd-cli list
+  oxyd-cli new <url>
+  oxyd-cli close [--page <id>]
+
+Seite
+  oxyd-cli goto <url>            [--page <id>]
+  oxyd-cli read                  [--selector <css>] [--max-chars N]
+  oxyd-cli html                  [--selector <css>] [--max-chars N]
+  oxyd-cli shot <datei.png>      [--full]
+  oxyd-cli eval <javascript>
+  oxyd-cli snapshot [--role <rolle>] [--name <exakt>]
+  oxyd-cli extract [--max-chars N]
+  oxyd-cli wait --selector <css> [--timeout-ms 5000]
+
+Eingabe
+  oxyd-cli type <text> [--enter]
+  oxyd-cli click <x> <y> | --selector <css>
+  oxyd-cli fill --selector <css> <text> [--enter]
+  wait/click/fill: alternativ --role <rolle> [--name <exakt>], --timeout-ms N
+
+Global
+  --port <port>   CDP-Port (Default 9222 oder OXYD_AGENT_PORT)
+  --page <id>     Tab (ID-Prefix oder Titel-Teilstring); Default: letzter Tab
+
+Beispiele
+  oxyd-cli up --url about:blank
+  oxyd-cli new https://de.wikipedia.org/wiki/Rust_(Programmiersprache)
+  oxyd-cli read --selector "#mw-content-text"
+  oxyd-cli shot shots/wiki.png
+"##
+    );
+}
