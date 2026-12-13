@@ -406,12 +406,27 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            browser: Option<&mut Browser>,
+            is_loading: ::std::os::raw::c_int,
+            _can_go_back: ::std::os::raw::c_int,
+            _can_go_forward: ::std::os::raw::c_int,
+        ) {
+            if let Some(browser) = browser {
+                super::chrome::set_loading(browser, is_loading != 0);
+            }
+        }
+
         fn on_load_end(
             &self,
             browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             _http_status_code: i32,
         ) {
+            if let Some(browser) = browser.as_ref() {
+                super::chrome::set_loading(browser, false);
+            }
             super::adblock::inject_cosmetic(browser, frame);
         }
 

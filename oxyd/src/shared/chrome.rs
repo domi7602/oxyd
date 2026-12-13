@@ -1,6 +1,7 @@
 //! One compact toolbar shared by all desktop tabs. CEF Views run on the UI thread.
 mod bookmarks;
 mod recovery;
+use super::theme::{self, Mode};
 use cef::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -147,6 +148,8 @@ pub fn home_url() -> String {
             (prefs.blank, "blank"),
             (prefs.cool, "cool"),
             (prefs.google, "google"),
+            // Hell nur markieren; Dunkel ist der Default ohne Flag.
+            (theme::mode() == Mode::Light, "light"),
         ];
         for (on, key) in flags {
             if on {
@@ -167,13 +170,17 @@ struct Tab {
     title: String,
     url: String,
     sleeping: bool,
+    loading: bool,
 }
 
 struct Ui {
     bookmarks: bookmarks::Bar,
     address: Textfield,
     home: LabelButton,
+    reload: LabelButton,
+    security: LabelButton,
     layout: BoxLayout,
+    tabstrip: Panel,
     tabs: Vec<Tab>,
     current: usize,
     closed: Vec<String>,
@@ -198,6 +205,7 @@ fn address() -> Option<Textfield> {
 }
 
 fn display_url(url: &str) {
+    update_security(url);
     bookmarks::refresh(url);
     if let Some(bar) = address() {
         bar.set_text(Some(&CefString::from(if is_home(url) { "" } else { url })));
@@ -219,7 +227,7 @@ pub fn update_address(browser: &Browser, url: &str) {
 
 // Return false for a background tab so it cannot change the window title.
 pub fn update_title(browser: &Browser, title: &str) -> bool {
-    UI.with_borrow_mut(|state| {
+    let active = UI.with_borrow_mut(|state| {
         let Some(ui) = state else {
             return true;
         };
@@ -234,7 +242,36 @@ pub fn update_title(browser: &Browser, title: &str) -> bool {
             }
         }
         true
-    })
+    });
+    refresh_tabs();
+    active
+}
+
+/// Ladezustand eines Tabs aktualisieren (fuer das Symbol in der Tab-Leiste).
+pub fn set_loading(browser: &Browser, loading: bool) {
+    let id = browser.identifier();
+    UI.with_borrow_mut(|state| {
+        let Some(ui) = state else { return };
+        if let Some(tab) = ui
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.view.browser().is_some_and(|b| b.identifier() == id))
+        {
+            tab.loading = loading;
+        }
+    });
+    refresh_tabs();
+    let active = UI.with_borrow(|state| {
+        state.as_ref().is_some_and(|ui| {
+            ui.tabs
+                .get(ui.current)
+                .and_then(|tab| tab.view.browser())
+                .is_some_and(|browser| browser.identifier() == id)
+        })
+    });
+    if active {
+        set_reload_loading(loading);
+    }
 }
 
 fn lifecycle(view: &BrowserView, state: &str) -> bool {
@@ -278,12 +315,12 @@ fn sleep_background() {
 }
 
 fn switch(index: usize) {
-    let Some((old, view, title)) = UI.with_borrow_mut(|state| {
+    let Some((old, view, title, loading)) = UI.with_borrow_mut(|state| {
         let ui = state?;
         let tab = ui.tabs.get(index)?;
         let old = ui.tabs[ui.current].view.clone();
         ui.current = index;
-        Some((old, tab.view.clone(), tab.title.clone()))
+        Some((old, tab.view.clone(), tab.title.clone(), tab.loading))
     }) else {
         return;
     };
@@ -292,12 +329,14 @@ fn switch(index: usize) {
     }
     old.set_visible(0);
     view.set_visible(1);
+    set_reload_loading(loading);
     if let Some(window) = view.window() {
         window.set_title(Some(&CefString::from(title.as_str())));
         window.layout();
     }
     display_url(&current_url(&view));
     view.request_focus();
+    refresh_tabs();
     recovery::checkpoint();
 }
 
@@ -340,6 +379,7 @@ pub fn attach_tab(view: &BrowserView) -> bool {
             title: "Oxyd".into(),
             url: String::new(),
             sleeping: false,
+            loading: false,
         });
         ui.tabs.len() - 1
     });
@@ -431,6 +471,7 @@ fn remove_tab(id: i32) {
         window.remove_child_view(Some(&mut View::from(&view)));
         window.layout();
     }
+    refresh_tabs();
 }
 
 pub fn can_close() -> i32 {
@@ -718,12 +759,7 @@ fn menu(button: &Button, tabs: bool) {
             model.set_checked(id, on as i32);
         }
     }
-    for (kind, color) in [
-        (MenuColorType::TEXT, 0xffeeeef2),
-        (MenuColorType::TEXT_HOVERED, 0xffffffff),
-        (MenuColorType::BACKGROUND, 0xff222429),
-        (MenuColorType::BACKGROUND_HOVERED, 0xff40434b),
-    ] {
+    for (kind, color) in theme::menu_colors() {
         model.set_color_at(-1, kind, color);
     }
     let r = button.bounds_in_screen();
@@ -892,10 +928,11 @@ enum Action {
 wrap_button_delegate! {
     struct ToolbarButton { action: Action, }
     impl ViewDelegate {
-        // Keep the light icons legible when GTK uses a light theme.
+        // Flaeche aus den Design-Tokens, damit die Icons in beiden Themen
+        // lesbar bleiben.
         fn on_theme_changed(&self, view: Option<&mut View>) {
             if let Some(view) = view {
-                view.set_background_color(0xff242424);
+                view.set_background_color(theme::palette().toolbar);
             }
         }
     }
@@ -906,7 +943,13 @@ wrap_button_delegate! {
             match self.action {
                 Action::Back => browser.go_back(),
                 Action::Forward => browser.go_forward(),
-                Action::Reload => browser.reload(),
+                Action::Reload => {
+                    if browser.is_loading() != 0 {
+                        browser.stop_load();
+                    } else {
+                        browser.reload();
+                    }
+                }
                 Action::Home => navigate(&view, &home_url()),
                 Action::Bookmark => command(BOOKMARK),
                 Action::New => command(NEW),
@@ -925,10 +968,7 @@ fn add_button(panel: &Panel, action: Action, tooltip: &str, bytes: &[u8]) -> Opt
     image.add_png(2.0, Some(bytes));
     button.set_image(ButtonState::NORMAL, Some(&mut image));
     button.set_horizontal_alignment(HorizontalAlignment::CENTER);
-    button.set_minimum_size(Some(&Size {
-        width: 34,
-        height: 36,
-    }));
+    button.set_minimum_size(Some(&theme::TOOLBAR_BUTTON));
     button.set_tooltip_text(Some(&CefString::from(tooltip)));
     button.set_accessible_name(Some(&CefString::from(tooltip)));
     button.set_ink_drop_enabled(1);
@@ -960,36 +1000,236 @@ wrap_task! {
     }
 }
 
-fn toolbar() -> Option<(Panel, Textfield, LabelButton, LabelButton)> {
+// ---------------------------------------------------------------------------
+// Tab-Leiste
+// ---------------------------------------------------------------------------
+
+wrap_button_delegate! {
+    struct TabButton { id: i32, }
+    impl ViewDelegate {}
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            if let Some((index, _, _)) = tab_position(self.id) {
+                switch(index);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct TabClose { id: i32, }
+    impl ViewDelegate {}
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            handle_close(self.id);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct NewTabButton { _unused: u8, }
+    impl ViewDelegate {}
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            command(NEW);
+        }
+    }
+}
+
+// Rein anzeigende Buttons (Schloss, Werbeblocker-Zaehler) ohne Aktion.
+wrap_button_delegate! {
+    struct StatusButton { _unused: u8, }
+    impl ViewDelegate {}
+    impl ButtonDelegate {}
+}
+
+fn tab_label(title: &str, loading: bool, sleeping: bool) -> String {
+    // Das Branding (" — Oxyd") steht nur im Fenstertitel, nicht in der Leiste.
+    let title = title.strip_suffix(" — Oxyd").unwrap_or(title);
+    let base = if title.is_empty() { "Oxyd" } else { title };
+    let mut label = base.chars().take(28).collect::<String>();
+    if label.len() < base.len() {
+        label.push('…');
+    }
+    if sleeping {
+        format!("❄  {label}")
+    } else if loading {
+        format!("↻  {label}")
+    } else {
+        label
+    }
+}
+
+/// Baut die Tab-Leiste aus den Tab-Daten neu auf.
+///
+/// Die Leiste wird bei jeder Aenderung (Tabwechsel, Titel, Ladezustand, Neues
+/// oder Schliessen) neu gebaut. Das ist mit wenigen Dutzend Tabs guenstig
+/// genug und vermeidet Darstellungsfehler durch veraltete Referenzen.
+fn refresh_tabs() {
+    let entries = UI.with_borrow(|state| {
+        let ui = state?;
+        Some(
+            ui.tabs
+                .iter()
+                .map(|tab| {
+                    (
+                        tab.view.browser().map(|b| b.identifier()).unwrap_or(-1),
+                        tab.title.clone(),
+                        tab.loading,
+                        tab.sleeping,
+                    )
+                })
+                .collect::<Vec<_>>(),
+        )
+    });
+    let Some(entries) = entries else {
+        return;
+    };
+    let Some((strip, current)) =
+        UI.with_borrow(|state| state.as_ref().map(|ui| (ui.tabstrip.clone(), ui.current)))
+    else {
+        return;
+    };
+    strip.remove_all_child_views();
+    let palette = theme::palette();
+    for (index, (id, title, loading, sleeping)) in entries.iter().enumerate() {
+        let active = index == current;
+        let Some(panel) = panel_create(None) else {
+            return;
+        };
+        panel.set_background_color(if active {
+            palette.surface
+        } else {
+            palette.toolbar
+        });
+        if panel
+            .set_to_box_layout(Some(&BoxLayoutSettings {
+                horizontal: 1,
+                between_child_spacing: theme::SPACE_XS,
+                inside_border_insets: Insets {
+                    top: 2,
+                    left: theme::SPACE_SM,
+                    bottom: 2,
+                    right: theme::SPACE_XS,
+                },
+                cross_axis_alignment: AxisAlignment::CENTER,
+                ..Default::default()
+            }))
+            .is_none()
+        {
+            return;
+        }
+
+        let label = tab_label(title, *loading, *sleeping);
+        let mut delegate = TabButton::new(*id);
+        let Some(button) =
+            label_button_create(Some(&mut delegate), Some(&CefString::from(label.as_str())))
+        else {
+            return;
+        };
+        button.set_enabled_text_colors(if active {
+            palette.text
+        } else {
+            palette.text_muted
+        });
+        button.set_minimum_size(Some(&Size {
+            width: 0,
+            height: theme::TAB_HEIGHT - 6,
+        }));
+        button.set_maximum_size(Some(&Size {
+            width: theme::TAB_MAX_WIDTH,
+            height: theme::TAB_HEIGHT,
+        }));
+        button.set_tooltip_text(Some(&CefString::from(label.as_str())));
+        button.set_ink_drop_enabled(1);
+        let mut child = View::from(&button);
+        panel.add_child_view(Some(&mut child));
+
+        let mut close = TabClose::new(*id);
+        let Some(x) =
+            label_button_create(Some(&mut close), Some(&CefString::from("×")))
+        else {
+            return;
+        };
+        x.set_enabled_text_colors(palette.text_muted);
+        x.set_minimum_size(Some(&Size {
+            width: theme::TAB_CLOSE,
+            height: theme::TAB_HEIGHT - 6,
+        }));
+        x.set_tooltip_text(Some(&CefString::from("Tab schliessen (Strg+W)")));
+        let mut xview = View::from(&x);
+        panel.add_child_view(Some(&mut xview));
+
+        let mut pview = View::from(&panel);
+        strip.add_child_view(Some(&mut pview));
+    }
+
+    // „+“ am rechten Rand der Leiste.
+    let mut plus = NewTabButton::new(0);
+    let Some(add) = label_button_create(Some(&mut plus), Some(&CefString::from("+"))) else {
+        return;
+    };
+    add.set_enabled_text_colors(palette.text_muted);
+    add.set_minimum_size(Some(&Size {
+        width: theme::TAB_CLOSE,
+        height: theme::TAB_HEIGHT - 4,
+    }));
+    add.set_tooltip_text(Some(&CefString::from("Neuer Tab (Strg+T)")));
+    let mut aview = View::from(&add);
+    strip.add_child_view(Some(&mut aview));
+
+    strip.set_visible((entries.len() > 1) as i32);
+    strip.invalidate_layout();
+    if let Some(window) = strip.window() {
+        window.layout();
+    }
+}
+
+struct Toolbar {
+    panel: Panel,
+    address: Textfield,
+    home: LabelButton,
+    bookmark: LabelButton,
+    reload: LabelButton,
+    security: LabelButton,
+}
+
+fn toolbar() -> Option<Toolbar> {
     let panel = panel_create(None)?;
+    panel.set_background_color(theme::palette().toolbar);
     let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
-        between_child_spacing: 3,
-        inside_border_insets: Insets {
-            top: 5,
-            left: 8,
-            bottom: 5,
-            right: 8,
-        },
+        between_child_spacing: theme::SPACE_SM,
+        inside_border_insets: theme::TOOLBAR_INSETS,
         cross_axis_alignment: AxisAlignment::CENTER,
         ..Default::default()
     }))?;
     macro_rules! icon {
-        ($action:ident,$label:literal,$name:literal) => {
-            add_button(
-                &panel,
-                Action::$action,
-                $label,
-                include_bytes!(concat!("../../resources/icons/", $name, ".png")),
-            )?
+        ($action:ident,$label:literal,$func:ident) => {
+            add_button(&panel, Action::$action, $label, super::icons::$func())?
         };
     }
-    icon!(Back, "Zurück", "back");
-    icon!(Forward, "Vorwärts", "forward");
-    icon!(Reload, "Neu laden", "reload");
-    let home = icon!(Home, "Startseite", "home");
+    icon!(Back, "Zurück", back);
+    icon!(Forward, "Vorwärts", forward);
+    let reload = icon!(Reload, "Neu laden", reload);
+    let home = icon!(Home, "Startseite", home);
     home.set_visible(PREFS.with_borrow(|p| (!p.hide_home) as i32));
+
+    // Sicherheitsindikator vor dem Adressfeld: nur fuer HTTP(S) sichtbar.
+    let security = label_button_create(
+        Some(&mut StatusButton::new(0)),
+        Some(&CefString::from("")),
+    )?;
+    security.set_minimum_size(Some(&theme::TOOLBAR_BUTTON));
+    security.set_focusable(0);
+    set_security_image(&security, "");
+    panel.add_child_view(Some(&mut View::from(&security)));
+    // Das Adressfeld behält seine native CEF-Farben: cef-rs 158 setzt die
+    // Textfarbe eines Textfields nicht verlaesslich, und nur so bleiben
+    // Flaeche und Text in beiden Themen sicher lesbar. Eigenes Design siehe
+    // UI-PLAN (P2).
     let address = textfield_create(Some(&mut AddressBarDelegate::new()))?;
+    address.set_placeholder_text(Some(&CefString::from("Suche oder Adresse")));
     address.set_accessible_name(Some(&CefString::from("Adresse oder Suche")));
     let mut field = View::from(&address);
     panel.add_child_view(Some(&mut field));
@@ -1002,10 +1242,11 @@ fn toolbar() -> Option<(Panel, Textfield, LabelButton, LabelButton)> {
         };
         let mut delegate = ToolbarButton::new(Action::Menu);
         let badge = label_button_create(Some(&mut delegate), Some(&CefString::from(label)))?;
+        let palette = theme::palette();
         badge.set_enabled_text_colors(if super::session::tor() {
-            0xffb693fa
+            palette.tor
         } else {
-            0xff88aacc
+            palette.private
         });
         if super::session::tor() {
             post_delayed_task(
@@ -1017,11 +1258,116 @@ fn toolbar() -> Option<(Panel, Textfield, LabelButton, LabelButton)> {
         badge.set_focusable(0);
         panel.add_child_view(Some(&mut View::from(&badge)));
     }
-    let star = icon!(Bookmark, "Lesezeichen (Strg+D)", "star");
-    icon!(New, "Neuer Tab (Strg+T)", "new");
-    icon!(Tabs, "Tabs (Strg+Tab)", "tabs");
-    icon!(Menu, "Anpassen und Erweiterungen", "menu");
-    Some((panel, address, home, star))
+    let bookmark = icon!(Bookmark, "Lesezeichen (Strg+D)", bookmark_outline);
+    icon!(New, "Neuer Tab (Strg+T)", new_tab);
+    icon!(Tabs, "Tabs (Strg+Tab)", tabs);
+    icon!(Menu, "Anpassen und Erweiterungen", menu);
+
+    // Dauerhaft sichtbarer Werbeblocker-Zaehler im Normalmodus. Der Button
+    // gehoert ab hier dem Panel; der Timer haelt seine eigene Referenz.
+    if !super::session::private() && super::adblock::enabled() {
+        let badge = label_button_create(
+            Some(&mut StatusButton::new(0)),
+            Some(&CefString::from("Werbung: 0")),
+        )?;
+        badge.set_enabled_text_colors(theme::palette().text_muted);
+        badge.set_focusable(0);
+        badge.set_tooltip_text(Some(&CefString::from(
+            "Blockierte Werbeanfragen. Details im Menü.",
+        )));
+        post_delayed_task(
+            ThreadId::UI,
+            Some(&mut UpdateBlockerBadge::new(badge.clone())),
+            500,
+        );
+        panel.add_child_view(Some(&mut View::from(&badge)));
+    }
+
+    Some(Toolbar {
+        panel,
+        address,
+        home,
+        bookmark,
+        reload,
+        security,
+    })
+}
+
+wrap_task! {
+    struct UpdateBlockerBadge { button: LabelButton, }
+    impl Task {
+        fn execute(&self) {
+            if self.button.is_valid() == 0 || self.button.is_attached() == 0 {
+                return;
+            }
+            let text = if super::adblock::ready() {
+                format!("Werbung: {}", super::adblock::blocked_count())
+            } else {
+                "Werbung: …".to_string()
+            };
+            if CefString::from(&self.button.text()).to_string() != text {
+                self.button.set_text(Some(&CefString::from(text.as_str())));
+                if let Some(window) = self.button.window() {
+                    window.layout();
+                }
+            }
+            post_delayed_task(
+                ThreadId::UI,
+                Some(&mut UpdateBlockerBadge::new(self.button.clone())),
+                1000,
+            );
+        }
+    }
+}
+
+/// Schloss-Symbol je nach Schema; andere Schemas bleiben unsichtbar.
+fn set_security_image(button: &LabelButton, url: &str) {
+    let secure = url.starts_with("https://");
+    let insecure = url.starts_with("http://");
+    let (bytes, tooltip) = if secure {
+        (
+            super::icons::security_secure(),
+            "Verbindung verschlüsselt (HTTPS)",
+        )
+    } else {
+        (
+            super::icons::security_insecure(),
+            "Unverschlüsselte Verbindung (HTTP)",
+        )
+    };
+    button.set_visible((secure || insecure) as i32);
+    button.set_tooltip_text(Some(&CefString::from(tooltip)));
+    if let Some(mut image) = image_create() {
+        image.add_png(2.0, Some(bytes));
+        button.set_image(ButtonState::NORMAL, Some(&mut image));
+    }
+}
+
+fn update_security(url: &str) {
+    let button = UI.with_borrow(|state| state.as_ref().map(|ui| ui.security.clone()));
+    if let Some(button) = button {
+        set_security_image(&button, url);
+    }
+}
+
+/// Zwischen Neu laden und Stopp wechseln, solange der aktive Tab laeuft.
+fn set_reload_loading(loading: bool) {
+    let button = UI.with_borrow(|state| state.as_ref().map(|ui| ui.reload.clone()));
+    let Some(button) = button else {
+        return;
+    };
+    let bytes = if loading {
+        super::icons::stop()
+    } else {
+        super::icons::reload()
+    };
+    let tooltip = if loading { "Laden abbrechen" } else { "Neu laden" };
+    button.set_tooltip_text(Some(&CefString::from(tooltip)));
+    button.set_accessible_name(Some(&CefString::from(tooltip)));
+    if let Some(mut image) = image_create() {
+        image.add_png(2.0, Some(bytes));
+        button.set_image(ButtonState::NORMAL, Some(&mut image));
+    }
 }
 
 pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
@@ -1032,11 +1378,35 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     })) else {
         return;
     };
-    let Some((bar, address, home, star)) = toolbar() else {
+    let Some(toolbar) = toolbar() else {
         return;
     };
 
-    let Some(bookmarks) = bookmarks::Bar::new(star) else {
+    // Tab-Leiste ueber der Adresszeile. Ausgeblendet, solange nur ein Tab
+    // offen ist.
+    let Some(tabstrip) = panel_create(None) else {
+        return;
+    };
+    tabstrip.set_background_color(theme::palette().window);
+    if tabstrip
+        .set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: theme::SPACE_XS,
+            inside_border_insets: Insets {
+                top: theme::SPACE_XS,
+                left: theme::SPACE_MD,
+                bottom: 0,
+                right: theme::SPACE_MD,
+            },
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..Default::default()
+        }))
+        .is_none()
+    {
+        return;
+    }
+
+    let Some(bookmarks) = bookmarks::Bar::new(toolbar.bookmark.clone()) else {
         return;
     };
     let mut row = View::from(&bookmarks.panel);
@@ -1047,20 +1417,25 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     }
     NEXT_ID.set(id + 1);
     window.set_id(id);
+    window.set_background_color(theme::palette().window);
     activate(window);
     WINDOWS.with_borrow_mut(|all| {
         all.insert(
             id,
             Ui {
                 bookmarks,
-                address,
-                home,
+                address: toolbar.address.clone(),
+                home: toolbar.home.clone(),
+                reload: toolbar.reload.clone(),
+                security: toolbar.security.clone(),
                 layout: layout.clone(),
+                tabstrip: tabstrip.clone(),
                 tabs: vec![Tab {
                     view: view.clone(),
                     title: "Oxyd".into(),
                     url: String::new(),
                     sleeping: false,
+                    loading: false,
                 }],
                 current: 0,
                 closed: Vec::new(),
@@ -1068,12 +1443,15 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
         )
     });
     display_url(start);
-    window.add_child_view(Some(&mut View::from(&bar)));
+    let mut tabs = View::from(&tabstrip);
+    window.add_child_view(Some(&mut tabs));
+    window.add_child_view(Some(&mut View::from(&toolbar.panel)));
     window.add_child_view(Some(&mut row));
     let mut content = View::from(view);
     window.add_child_view(Some(&mut content));
     layout.set_flex_for_view(Some(&mut content), 1);
     window.layout();
+    refresh_tabs();
     if !super::session::private() {
         window.set_accelerator(WINDOW, b'N'.into(), 0, 1, 0, 1);
     }
