@@ -1,5 +1,7 @@
 # Oxyd
 
+[![CI](https://github.com/domi7602/oxyd/actions/workflows/ci.yml/badge.svg)](https://github.com/domi7602/oxyd/actions/workflows/ci.yml)
+
 Ein eigener Browser für Linux: Rust, CEF und Chromium 158.
 
 - **Werbeblocker eingebaut** – Brave's `adblock-rust` im Browserprozess, keine Erweiterung

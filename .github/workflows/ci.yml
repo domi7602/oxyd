@@ -1,0 +1,81 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CEF_PATH: ${{ github.workspace }}/.cef
+
+jobs:
+  build:
+    name: Build und Unit-Tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Systempakete
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config cmake \
+            libgtk-3-dev libnss3 libnspr4 libasound2t64 libgbm1 \
+            libxkbcommon0 libx11-xcb1 libxcomposite1 libxdamage1 libxrandr2 \
+            libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 \
+            libexpat1 libpci3
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: CEF zwischenspeichern
+        uses: actions/cache@v4
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Bauen
+        run: |
+          cargo build --release -p oxyd-cli
+          cargo build -p oxyd
+
+      - name: Werbeblocker-Engine gegen die echten Listen
+        run: |
+          mkdir -p "$HOME/.local/share/oxyd/filters"
+          curl -fsSL --location --proto '=https' --max-time 120 \
+            -o "$HOME/.local/share/oxyd/filters/easylist.txt" \
+            https://easylist.to/easylist/easylist.txt
+          curl -fsSL --location --proto '=https' --max-time 120 \
+            -o "$HOME/.local/share/oxyd/filters/easyprivacy.txt" \
+            https://easylist.to/easylist/easyprivacy.txt
+          curl -fsSL --location --proto '=https' --max-time 120 \
+            -o "$HOME/.local/share/oxyd/filters/pgl.txt" \
+            'https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext'
+          cargo test -p oxyd --test engine -- --nocapture
+
+  shellcheck:
+    name: Skripte prüfen
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Syntax der Testskripte
+        run: |
+          for f in tests/*.sh scripts/*.sh; do
+            [ -e "$f" ] || continue
+            bash -n "$f"
+          done
+      - name: Python-Syntax
+        run: |
+          python3 -m py_compile tests/*.py scripts/*.py
