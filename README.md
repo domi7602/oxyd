@@ -258,10 +258,19 @@ ausgelieferten Listen gegen bekannte Tracker (ohne Netzzugriff).
 Ein normaler Start (`./target/bundle/oxyd.exe`) öffnet das eigene Fenster:
 
 - Zurück, Vorwärts, Neu laden, Startseite, Adressleiste und kompaktes Tab-Menü.
+- Tab-Leiste mit Titel, Schließen-Button und „+" (sichtbar ab zwei Tabs).
+- Schloss-Symbol vor der Adressleiste (grün für HTTPS, rot für HTTP) und ein
+  dauerhaft sichtbarer Werbeblocker-Zähler in der Toolbar.
+- Neu laden wird während des Ladens zum Stopp-Button.
 - Strg+T öffnet einen Tab, Strg+Tab wechselt, Strg+W schließt und Strg+L fokussiert die Adresse.
 - Stern oder Strg+D schaltet das Lesezeichen um, Strg+Umschalt+B die Lesezeichenleiste.
 - **…** enthält Startseiten- und Sucheinstellungen, im Standardmodus auch die Erweiterungen.
 - Links mit `target=_blank` und Webseiten-Pop-ups öffnen sich als Tabs mit Adressleiste.
+
+Die Oberfläche folgt dem Systemthema (Hell/Dunkel), erkannt über `gsettings`
+bzw. die GTK-Konfiguration. Mit `OXYD_THEME=light` oder `OXYD_THEME=dark`
+lässt es sich erzwingen. Die Icon-Varianten für den Hell-Modus erzeugt
+`python3 scripts/make-icons.py`.
 
 Die CLI zeigt die UI auf Wunsch auf einem virtuellen Display:
 `oxyd-cli up --xvfb` (dann z.B. per `ffmpeg -f x11grab` screenshotbar).
