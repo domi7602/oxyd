@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
+mod evidence;
 mod web;
 
 static INSTANCE_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
@@ -89,6 +90,7 @@ fn run() -> Result<(), String> {
         "shot" => cmd_shot(args, port, page),
         "type" => cmd_type(args, port, page),
         "snapshot" | "wait" | "fill" | "click" | "extract" => web::run(&cmd, args, port, page),
+        "evidence" => evidence::run(args, port, page),
         "eval" => cmd_eval(args, port, page),
         "close" => {
             no_positional(&args, "close")?;
@@ -1734,6 +1736,7 @@ Seite
   oxyd-cli eval <javascript>
   oxyd-cli snapshot [--role <rolle>] [--name <exakt>]
   oxyd-cli extract [--max-chars N] [--json]
+  oxyd-cli evidence --text <zitat> [--json]
   oxyd-cli wait --selector <css> [--timeout-ms 5000]
 
 Eingabe
@@ -1750,6 +1753,7 @@ Beispiele
   oxyd-cli up --url about:blank
   oxyd-cli new https://de.wikipedia.org/wiki/Rust_(Programmiersprache)
   oxyd-cli read --selector "#mw-content-text"
+  oxyd-cli evidence --text "Rust ist eine Programmiersprache" --json
   oxyd-cli shot shots/wiki.png
 "##
     );

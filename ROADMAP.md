@@ -1,80 +1,118 @@
-# Oxyd – Roadmap (Entwurf)
+# Oxyd – Roadmap
 
 Ziel: Oxyd ergänzt die Websuche von der ersten Suchanfrage bis zur überprüfbaren
 Antwort. Der Agent plant die Recherche und bewertet Belege. Oxyd liefert ihm
 Suchtreffer, bedienbare Seiten und nachvollziehbare Quellen.
 
+**Stand Dezember 2026:** Die Browser-Grundlagen stehen: eigene Oberfläche mit
+Tab-Leiste, Sitzungswiederherstellung, Lesezeichen, Profile, private Fenster,
+Tor-Modus, Werbeblocker und eine headless CLI für Agenten. Die Roadmap ist
+deshalb kein Aufgabenstau mehr, sondern dokumentiert den erreichten Stand und
+die nächsten Ausbaustufen.
+
 ## Erster durchgängiger Test: Recherche
+
+**Status: umgesetzt.** Der deterministische Offline-Test
+`python3 tests/research.py --runs 20` deckt den Ablauf vollständig ab.
 
 Frage: „Welche Linux-Distributionen unterstützt die aktuelle stabile Version
 von VS Code offiziell, und welche Mindestversionen nennt Microsoft?“
 
-1. Suchtreffer aus der vorhandenen Websuche als URLs übernehmen. Alternativ
-   über die vorhandene DuckDuckGo-Suche in Oxyd starten. Beide Wege führen
-   zur gleichen Trefferliste mit Titel, URL, Vorschautext und Herkunft.
+1. Suchtreffer aus einer vorhandenen Websuche als URLs übernehmen. Alternativ
+   über die DuckDuckGo-Suche in Oxyd starten. Beide Wege führen zur gleichen
+   Trefferliste mit Titel, URL, Vorschautext und Herkunft.
 2. Relevante Originalquellen in getrennten Headless-Tabs öffnen. Den Inhalt
    lesen, weiterführenden Links folgen und bei Bedarf gezielt nachsuchen.
 3. Belegstellen mit finaler URL, Seitentitel, Abschnitt, kurzem Originaltext
-   und Abrufzeit erfassen. Suchvorschauen dienen nur zur Auswahl.
+   und Abrufzeit über `oxyd-cli evidence --text "…" --json` erfassen. Das
+   versionierte Schema `oxyd.evidence.v1` enthält zusätzlich Sprache und
+   Kontext. Suchvorschauen dienen nur zur Auswahl.
 4. Der Agent ordnet Belege den Aussagen zu, unterscheidet offizielle
    Unterstützung von technischer Kompatibilität und benennt offene Punkte.
 
 **Abnahme:** Beide Einstiege funktionieren. Jede genannte Versionsgrenze ist
 auf einer geöffneten Seite nachprüfbar. Fehlt der Beleg, bleibt die Angabe
-offen. Ein lokaler Testfall mit veraltetem Suchsnippet und unerreichbarer
-Quelle prüft das Verhalten reproduzierbar.
-
-**Reihenfolge:** Zuerst mit vorhandenem `new`, `read` und `--page` einen
-Durchlauf ermöglichen. Als erste neue CLI-Funktion `extract --json` für
-Haupttext, Überschriften, Links und Quellenmetadaten ergänzen. Danach
-Warten und Interaktion ausbauen. Desktop-Komfort folgt nach der Recherche.
+offen. Der lokale Test verwendet ein veraltetes Suchsnippet, eine unerreichbare
+Quelle, einen Redirect, verzögert geladenen Inhalt sowie mehrdeutige und
+versteckte Zitate. 20 aufeinanderfolgende Headless-Durchläufe laufen ohne feste
+Pausen durch; jeder Erfolgsfall erzeugt genau einen Beleg.
 
 ## 1 · Zuverlässig warten und klicken
 
-- Lokale Testseite: verzögert erscheinender Button unterhalb des sichtbaren
-  Bereichs, zeitweise verdeckter Button, zwei gleich beschriftete Treffer.
-- `wait --selector … --state visible --timeout-ms 5000` ergänzen. Ein gemeinsames
-  Zeitlimit für die ganze Aktion; bei Ablauf Fehler mit Ziel und letztem Zustand.
-- `click --selector`: eindeutiges Ziel abwarten, in Sicht scrollen, Position
-  erneut messen, am Klickpunkt prüfen, welches Element getroffen würde.
-  Verdeckte oder deaktivierte Ziele abwarten. Nie blind ein zweites Mal klicken.
-- Nach Aktionen kann der Aufrufer per `wait` den erwarteten Folgezustand prüfen.
-  Das Ladeereignis allein sagt nichts über nachgeladene Inhalte aus.
+**Status: funktional umgesetzt.**
 
-**Abnahme:** 20 aufeinanderfolgende Headless-Durchläufe ohne feste Pausen im
-Testablauf. Genau ein richtiger Klick pro Erfolgsfall. Bei dauerhaft verdecktem,
-fehlendem oder mehrdeutigem Ziel kein Klick und ein eindeutiger Fehler.
+- `wait --selector … --timeout-ms 5000` wartet auf ein sichtbares, eindeutiges
+  Ziel. `wait`, `click` und `fill` akzeptieren CSS oder Rolle mit optionalem
+  exakten Namen.
+- `click` misst die Position nach dem Scrollen erneut und prüft den Treffer am
+  Klickpunkt. Verdeckte oder deaktivierte Ziele werden abgelehnt beziehungsweise
+  abgewartet. Ein zweiter Klick erfolgt nicht blind.
+- Nach Aktionen prüft der Aufrufer den Folgezustand mit `wait`; das
+  Ladeereignis allein sagt nichts über nachgeladene Inhalte aus.
+
+**Abnahme:** Der Recherche-Test führt 20 headless Durchläufe aus. Bei fehlendem,
+verdecktem, deaktiviertem oder mehrdeutigem Ziel entsteht kein falscher Klick.
 
 ## 2 · Seiten für Agenten lesbar machen
 
-- `snapshot --json`: sichtbare Bedienelemente mit Rolle, zugänglichem Namen,
-  Zustand und kurzer Referenz ausgeben. Mit normalen HTML-Formularen starten.
-- `click --ref e3` und `fill --ref e2 "Text"`: Referenzen an Tab und Dokument
-  binden. Nach Navigation oder Elementersatz veraltete Referenzen ablehnen.
-- Einheitliche maschinenlesbare Fehler, etwa `timeout`, `ambiguous`, `stale_ref`.
+**Status: auf Rolle/Name-Basis umgesetzt.**
 
-**Abnahme:** Ein Agent kann ein lokales Suchformular ohne CSS-Selektoren,
-Koordinaten oder eigenes JavaScript ausfüllen und das Ergebnis auslesen.
+- `snapshot` gibt sichtbare Bedienelemente als JSON mit Rolle, zugänglichem
+  Namen, Zustand und Seiten-ID aus.
+- `click` und `fill` verwenden dieselben Rollen und Namen; CSS-Selektoren
+  bleiben als Alternative verfügbar.
+- Fehler sind eindeutig und werden als nicht gefunden, deaktiviert, verdeckt
+  oder mehrdeutig beschrieben.
+
+**Abnahme:** Ein Agent kann ein lokales Suchformular ohne Koordinaten oder
+eigenes JavaScript ausfüllen und das Ergebnis auslesen. Der Recherche-Test
+nutzt dafür `snapshot`, `fill`, `click` und `wait`.
 
 ## 3 · Desktop und CLI zusammenbringen
 
-- Echtes `oxyd://home` für Adressleiste, CLI und neue Tabs implementieren.
-- Tab-Leiste, Strg+T/W/Tab, Links mit neuem Ziel im Tab öffnen.
-- Desktop-Fokus und CLI-Ziel explizit unterscheiden; stabile Tab-IDs verwenden.
-- Danach Sitzungswiederherstellung, Verlauf und Lesezeichen.
+**Status: umgesetzt.**
+
+- `oxyd://home` ist die gemeinsame Startseite für Adressleiste, CLI und neue
+  Tabs.
+- Tab-Leiste, Strg+T/W/Tab und Links mit neuem Ziel im Tab sind vorhanden.
+- Desktop-Fokus und CLI-Ziel sind getrennt; stabile Tab-IDs und `--page`
+  erlauben die gezielte Bedienung von Hintergrundtabs.
+- Sitzungswiederherstellung, Verlauf und Lesezeichen sind implementiert.
 
 **Abnahme:** Drei Tabs öffnen, per CLI gezielt den Hintergrundtab bedienen,
 aktiven Tab schließen und die verbleibenden Tabs nach Neustart wiederfinden.
+Der Desktop-Test `bash tests/desktop.sh` prüft diese Zusammenarbeit.
 
 ## 4 · Profile und Datenschutz
 
-- Getrennte Datenverzeichnisse für Desktop und Agenten, optional flüchtige
-  Agentenprofile. CLI-Zustand und Prozessverwaltung pro Instanz trennen.
-- Netzwerkfilter mit gepflegter Filter-Engine erproben; vor Integration
-  Listenkompatibilität, Lizenz, Aktualisierung und Laufzeitkosten prüfen.
-- Pro Website Blockierungen anzeigen und Ausnahmen erlauben.
+**Status: umgesetzt.**
 
-**Abnahme:** Test-Cookies bleiben im jeweiligen Profil. Auf einer lokalen
-Testseite wird eine definierte Tracker-Anfrage blockiert und nach einer
-Ausnahme wieder zugelassen. CDP bleibt beim normalen Desktop-Start aus.
+- Getrennte Datenverzeichnisse für Desktop und Agenten, optionale flüchtige
+  Agentenprofile und CLI-Zustand pro CDP-Port sind vorhanden.
+- Der eingebaute Werbeblocker filtert Netzwerk- und kosmetische Regeln im
+  Browserprozess. Private Sitzungen filtern ebenfalls, Tor-Sitzungen nicht.
+- Blockierungen sind sichtbar, Ausnahmen können pro Website aktiviert werden.
+- CDP bleibt beim normalen Desktop-Start aus und horcht nur auf Loopback.
 
+**Abnahme:** `tests/sessions.py`, `tests/adblock.sh` und
+`cargo test -p oxyd --test engine` prüfen Profiltrennung, Proxy-Schutz,
+Filterwirkung und Ausnahmen.
+
+## 5 · Browser-UX und Alltag
+
+**Status: teilweise umgesetzt.** P0 und P1 aus `UI-PLAN.md` sind weitgehend
+fertig: Theme-System, Hell/Dunkel, Icon-Baseline, Tab-Leiste, Lade- und
+Pausier-Symbole sowie Synchronisierung von Lesezeichen und Ladezuständen.
+
+Offen für spätere Meilensteine:
+
+- Adressvorschläge aus Verlauf und Lesezeichen mit Tastaturnavigation.
+- Ladebalken und aufgewertetes Tabs-Menü.
+- Favicons und Ziehen zum Umsortieren der Tab-Leiste.
+- Startseite mit Top-Seiten und „Zuletzt geschlossen“.
+
+## 6 · Qualität und Release
+
+**Status: in Arbeit.** Der Recherche-Test ist Teil der CI. Danach folgen die
+übrigen Integrations- und Desktoptests sowie die Vorbereitung eines
+v0.2-Releases.

@@ -28,7 +28,10 @@ Offen ist die Textfarbe des Adressfeldes (cef-rs-Grenze, siehe unten).
 6. **Tastatur und Screenreader.** Jede sichtbare Aktion bleibt erreichbar,
    Fokus ist sichtbar, Kontraste halten WCAG AA.
 
-## Ist-Zustand (Stand Dezember 2026)
+## Ausgangslage vor P0 (Dezember 2026)
+
+Die folgenden Punkte beschreiben den Stand vor den unten dokumentierten
+Maßnahmen; der aktuelle Umsetzungsstand steht bei P0–P3.
 
 - Fenster: nativer WM-Rahmen mit Titelleiste (Titel = Seitentitel), darunter
   die eigene Toolbar. Diese Fläche ist damit doppelt belegt.

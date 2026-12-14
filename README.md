@@ -115,6 +115,27 @@ ein versioniertes Schema (`oxyd.extract.v1`) aus: zusätzlich `retrieved_at`,
 `lang`, die Überschriftenliste (`headings`) und Quellenmetadaten (`meta`) mit
 Canonical-URL, Beschreibung, Open-Graph-Angaben und Veröffentlichungsdatum.
 
+### Belegstellen erfassen
+
+`evidence` macht aus einer geöffneten Quelle eine überprüfbare Belegstelle:
+
+```sh
+oxyd-cli evidence --text "Ubuntu 22.04 und 24.04" --json
+```
+
+Das Zitat muss exakt und eindeutig im sichtbaren Hauptinhalt vorkommen.
+`--json` liefert das Schema `oxyd.evidence.v1` mit finaler URL, Seitentitel,
+Abrufzeit, Sprache, Abschnitt, Originalzitat und kurzem Kontext. Ohne `--json`
+steht das Zitat auf stdout; Quellenmetadaten gehen auf stderr. Fehlende
+Treffer (`not_found`) und mehrdeutige Zitate (`ambiguous`) sind Fehler und
+erzeugen keinen Beleg. Suchvorschauen allein sind daher keine Belegquelle:
+Erst die ursprüngliche Seite öffnen, dann `evidence` ausführen.
+
+Der deterministische Offline-Test `python3 tests/research.py --runs 20`
+prüft den vollständigen Ablauf: lokale Suche mit veraltetem Snippet, Öffnen
+und Lesen der Originalquelle, Redirect, verzögerten Inhalt sowie fehlende,
+mehrdeutige und versteckte Belege.
+
 ## Fenster und private Sitzungen (Linux)
 
 | Modus | Desktop | Headless-Beispiel |

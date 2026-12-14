@@ -47,8 +47,19 @@ jobs:
 
       - name: Bauen
         run: |
-          cargo build --release -p oxyd-cli
-          cargo build -p oxyd
+          cargo build --release -p oxyd -p oxyd-cli
+          cargo test -p oxyd-cli
+
+      - name: Headless-Testbundle
+        run: |
+          cef=$(find .cef -maxdepth 4 -name libcef.so -printf '%h\n' | head -1)
+          test -n "$cef"
+          mkdir -p target/bundle
+          cp -a "$cef/." target/bundle/
+          cp target/release/oxyd target/bundle/oxyd.exe
+
+      - name: Belegbare Recherche
+        run: python3 tests/research.py --runs 20
 
       - name: Werbeblocker-Engine gegen die echten Listen
         run: |
