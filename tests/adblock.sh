@@ -31,6 +31,16 @@ cleanup(){
 }
 trap cleanup EXIT
 cli(){ target/release/oxyd-cli --port "$port" "$@"; }
+menu_blocker(){
+    # Normalprofil: vom letzten Menüpunkt sieben aktive Einträge nach oben.
+    # Die nachfolgenden Netzwerk-/Datei-Assertions prüfen die tatsächliche Wirkung.
+    xdotool mousemove 1084 26 click 1
+    sleep .3
+    xdotool key --clearmodifiers End
+    for _ in {1..7}; do xdotool key --clearmodifiers Up; done
+    xdotool key --clearmodifiers Return
+    sleep 2
+}
 mkdir "$root/www"
 python3 - "$root/www" "$root/hits.log" <<'PY' &
 import sys
@@ -46,9 +56,9 @@ class H(BaseHTTPRequestHandler):
                     b'<img id="ctl" src="/control.png">'
                     b'<img id="ad" src="/ad-banner.png">'
                     b'<script>document.getElementById("ad").onerror=()=>window.adBlocked=true</script>')
-            self.send_response(200); self.send_header('Content-Type','text/html'); self.end_headers(); self.wfile.write(body)
+            self.send_response(200); self.send_header('Content-Type','text/html'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(body)
         else:
-            self.send_response(200); self.send_header('Content-Type','image/png'); self.end_headers(); self.wfile.write(PNG)
+            self.send_response(200); self.send_header('Content-Type','image/png'); self.send_header('Cache-Control','no-store'); self.end_headers(); self.wfile.write(PNG)
     def log_message(self, *a): pass
 ThreadingHTTPServer(('127.0.0.1', 19311), H).serve_forever()
 PY
@@ -72,15 +82,27 @@ grep -q '^/control.png' "$root/hits.log" || { echo "FEHLER: Kontrollbild kam nie
 ! grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Werbung erreichte den Server"; exit 1; }
 [[ $(cli eval 'getComputedStyle(document.querySelector(".ad-slot")).display') == none ]] || { echo "FEHLER: kosmetischer Filter fehlt"; exit 1; }
 echo 'OK: Netzwerkfilter, kosmetischer Filter, Serverbeweis'
-# Seiten-Ausnahme: Datei merken, neu starten, Werbung muss wieder laden.
+# Die Ausnahme wirklich ueber das Menue aktivieren. Bei einem Deadlock
+# erfolgt kein Reload und die Werbeanfrage bleibt aus.
+: >"$root/hits.log"
+menu_blocker
+grep -q '^127.0.0.1$' "$filters/allow.txt" || { echo "FEHLER: Menue-Ausnahme nicht gespeichert"; exit 1; }
+grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Menue-Ausnahme laesst Werbung nicht durch"; exit 1; }
+echo 'OK: Seiten-Ausnahme per Menue laesst Werbung wieder durch'
+# Die normale Ausnahme bleibt nach einem Neustart erhalten.
 kill "$pid" 2>/dev/null || :
 wait "$pid" 2>/dev/null || :
-echo "127.0.0.1" >"$filters/allow.txt"
 : >"$root/hits.log"
 LD_LIBRARY_PATH=$PWD/target/bundle target/bundle/oxyd.exe --ozone-platform=x11 >>"$root/log" 2>&1 & pid=$!
 for i in {1..80}; do cli list 2>/dev/null | grep -q 'oxyd://home' && break; sleep .2; done
 sleep 3
 cli goto http://127.0.0.1:19311/page.html >/dev/null 2>&1 || :
 sleep 2
-grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Ausnahme wirkt nicht"; exit 1; }
-echo 'OK: Seiten-Ausnahme laesst Werbung wieder durch'
+grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Ausnahme wirkt nach Neustart nicht"; exit 1; }
+# Ein zweiter Menue-Klick muss den Blocker wieder einschalten koennen.
+: >"$root/hits.log"
+menu_blocker
+! grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Blocker liess sich nicht wieder einschalten"; exit 1; }
+[[ $(cli eval 'window.adBlocked===true') == true ]] || { echo "FEHLER: Werbung wurde nach dem Umschalten nicht blockiert"; exit 1; }
+! grep -q '^127.0.0.1$' "$filters/allow.txt" || { echo "FEHLER: Ausnahme wurde nicht entfernt"; exit 1; }
+echo 'OK: Ausnahme bleibt nach Neustart und ist per Menue umkehrbar'

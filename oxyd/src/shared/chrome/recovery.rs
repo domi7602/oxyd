@@ -11,9 +11,7 @@ thread_local! {
 }
 
 fn path() -> Option<PathBuf> {
-    if crate::shared::session::private() || std::env::var_os("OXYD_PROFILE").is_none() {
-        return None;
-    }
+    crate::shared::session::profile()?;
     Some(Preferences::path()?.with_extension("session.json"))
 }
 

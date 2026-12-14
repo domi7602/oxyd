@@ -66,7 +66,6 @@ cat >"$pkg/usr/bin/oxyd" <<'WRAPPER'
 #!/bin/sh
 # Oxyd startet mit seiner eigenen CEF-Bibliothek.
 export LD_LIBRARY_PATH=/usr/lib/oxyd${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
-export OXYD_PROFILE=${OXYD_PROFILE:-default}
 exec /usr/lib/oxyd/oxyd.exe "$@"
 WRAPPER
 chmod 755 "$pkg/usr/bin/oxyd"

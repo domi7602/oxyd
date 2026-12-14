@@ -42,6 +42,8 @@ impl Mode {
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub window: u32,
+    pub tab_strip: u32,
+    pub inactive_tab: u32,
     pub toolbar: u32,
     pub surface: u32,
     pub surface_hover: u32,
@@ -62,6 +64,8 @@ pub struct Palette {
 
 const DARK: Palette = Palette {
     window: 0xff141518,
+    tab_strip: 0xff141518,
+    inactive_tab: 0xff1e2024,
     toolbar: 0xff1e2024,
     surface: 0xff2a2d33,
     surface_hover: 0xff34383f,
@@ -81,23 +85,25 @@ const DARK: Palette = Palette {
 };
 
 const LIGHT: Palette = Palette {
-    window: 0xfff3f4f6,
-    toolbar: 0xfffafbfc,
+    window: 0xffeff2f6,
+    tab_strip: 0xffe6eaf0,
+    inactive_tab: 0xffe6eaf0,
+    toolbar: 0xffffffff,
     surface: 0xffffffff,
-    surface_hover: 0xffeef0f3,
-    border: 0xffd7dbe1,
-    text: 0xff1c1e22,
-    text_muted: 0xff5d6470,
-    accent: 0xffb4572f,
+    surface_hover: 0xffe3e9f1,
+    border: 0xffdce2ea,
+    text: 0xff202833,
+    text_muted: 0xff566477,
+    accent: 0xffb84e20,
     success: 0xff2f7d4f,
     warning: 0xff9a6b12,
     danger: 0xffc0392b,
     private: 0xff33618f,
     tor: 0xff6b3fa0,
     menu_bg: 0xffffffff,
-    menu_bg_hover: 0xffeef0f3,
-    menu_text: 0xff1c1e22,
-    menu_text_hover: 0xff000000,
+    menu_bg_hover: 0xffe3e9f1,
+    menu_text: 0xff202833,
+    menu_text_hover: 0xff202833,
 };
 
 // Abstaende und Groessen. CEF arbeitet mit i32-Pixeln.

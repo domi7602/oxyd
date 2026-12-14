@@ -134,6 +134,16 @@ FILTER_SOURCES = {
 }
 
 
+def valid_filter(path):
+    try:
+        if path.stat().st_size <= 1024:
+            return False
+        with path.open(encoding='utf-8') as text:
+            return any(line.strip() for line in text)
+    except (OSError, UnicodeError):
+        return False
+
+
 def update_filters(apply):
     """Keep the native blocker's lists fresh. The running browser keeps the
     rules it started with; the next start picks up the new files."""
@@ -144,14 +154,19 @@ def update_filters(apply):
         if not apply:
             print(f'Filter {name}: {size} Bytes')
             continue
-        temp = FILTERS / f'{name}.download'
-        run('curl', '--fail', '--silent', '--show-error', '--location',
-            '--proto', '=https', '--max-time', '120', '--output', temp, url)
-        size = temp.stat().st_size
-        if size < 1024:
-            raise RuntimeError(f'{name}: Liste zu klein')
-        temp.replace(target)
-        print(f'Filter {name}: {size} Bytes')
+        # Same per-list lock and unique temporary name as the browser.
+        with (FILTERS / f'.{name}.lock').open('w') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            temp = FILTERS / f'.{name}.{os.getpid()}.download'
+            try:
+                run('curl', '--fail', '--silent', '--show-error', '--location',
+                    '--proto', '=https', '--max-time', '120', '--output', temp, url)
+                if not valid_filter(temp):
+                    raise RuntimeError(f'{name}: Liste ungültig oder zu klein')
+                temp.replace(target)
+            finally:
+                temp.unlink(missing_ok=True)
+        print(f'Filter {name}: {target.stat().st_size} Bytes')
 
 
 if __name__ == '__main__':

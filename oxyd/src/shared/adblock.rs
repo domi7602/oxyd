@@ -5,7 +5,8 @@
 //! extension process, and the same filter lists the big uBlock Origin uses.
 //!
 //! Fail-open: until the engine is built (first start, list download) requests
-//! pass through unchanged. Private and Tor sessions never filter.
+//! pass through unchanged. Tor sessions never filter; private sessions filter
+//! without persisting their per-site exceptions.
 use cef::*;
 use ::adblock::Engine;
 use ::adblock::lists::{FilterSet, ParseOptions};
@@ -94,29 +95,53 @@ pub fn host_of(url: &str) -> Option<String> {
         .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()))
 }
 
+fn host_matches(host: &str, entry: &str) -> bool {
+    host == entry
+        || host
+            .strip_suffix(entry)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+}
+
+fn allowed_by(hosts: &[String], host: &str) -> bool {
+    let host = host.trim_start_matches("www.");
+    hosts.iter().any(|entry| host_matches(host, entry))
+}
+
+fn toggle_allowed(hosts: &mut Vec<String>, host: &str) -> bool {
+    let host = host.trim_start_matches("www.");
+    if allowed_by(hosts, host) {
+        // A broader exception also applies to this host and must be removed.
+        hosts.retain(|entry| !host_matches(host, entry));
+        false
+    } else {
+        hosts.push(host.to_owned());
+        true
+    }
+}
+
 /// True while the site was switched off in the menu.
 pub fn site_allowed(host: &str) -> bool {
-    let host = host.trim_start_matches("www.");
     let state = state().lock().expect("adblock state");
-    state
-        .allowed
-        .iter()
-        .any(|entry| host == entry || host.ends_with(&format!(".{entry}")))
+    allowed_by(&state.allowed, host)
+}
+
+fn toggle_site_with(host: &str, private: bool, write: impl FnOnce(&[String])) -> bool {
+    let (allowed, hosts) = {
+        let mut state = state().lock().expect("adblock state");
+        let allowed = toggle_allowed(&mut state.allowed, host);
+        (allowed, state.allowed.clone())
+    };
+    // Private exceptions live only in this process. Never write a private
+    // browsing destination into the shared, persistent allowlist.
+    if !private {
+        write(&hosts);
+    }
+    allowed
 }
 
 /// Toggle the current site. Returns the new state: true = allowed (off).
 pub fn toggle_site(host: &str) -> bool {
-    let host = host.trim_start_matches("www.").to_owned();
-    let mut state = state().lock().expect("adblock state");
-    if site_allowed(&host) {
-        state.allowed.retain(|entry| entry != &host);
-        write_allowlist(&state.allowed);
-        false
-    } else {
-        state.allowed.push(host);
-        write_allowlist(&state.allowed);
-        true
-    }
+    toggle_site_with(host, super::session::private(), write_allowlist)
 }
 
 pub fn blocked_count() -> u64 {
@@ -145,7 +170,7 @@ pub fn start() {
                 READY.store(true, Ordering::Relaxed);
                 let lists = SOURCES
                     .iter()
-                    .filter(|(name, _)| dir.join(name).metadata().is_ok_and(|m| m.len() > 1024))
+                    .filter(|(name, _)| valid_filter_list(&dir.join(name)))
                     .count();
                 let _ = std::fs::write(dir.join("status"), format!("ready lists={lists}\n"));
             }
@@ -154,20 +179,70 @@ pub fn start() {
     });
 }
 
+#[cfg(target_os = "linux")]
+struct DownloadLock {
+    _file: std::fs::File,
+}
+
+#[cfg(not(target_os = "linux"))]
+struct DownloadLock;
+
+fn download_lock(path: &Path) -> std::io::Result<DownloadLock> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(path)?;
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(DownloadLock { _file: file })
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = path;
+        Ok(DownloadLock)
+    }
+}
+
+fn valid_filter_list(file: &Path) -> bool {
+    file.metadata().is_ok_and(|meta| meta.len() > 1024)
+        && std::fs::read_to_string(file)
+            .is_ok_and(|text| text.lines().any(|line| !line.trim().is_empty()))
+}
+
+fn download_temp(file: &Path) -> PathBuf {
+    let name = file.file_name().unwrap_or_default().to_string_lossy();
+    file.with_file_name(format!(".{name}.{}.download", std::process::id()))
+}
+
 fn fetch_missing(dir: &Path) {
     for (name, url) in SOURCES {
         let file = dir.join(name);
-        if file.metadata().is_ok_and(|meta| meta.len() > 1024) {
+        let lock = match download_lock(&dir.join(format!(".{name}.lock"))) {
+            Ok(lock) => lock,
+            Err(error) => {
+                eprintln!("Oxyd: Filterliste {name}: Sperre fehlgeschlagen: {error}");
+                continue;
+            }
+        };
+        // Another process may have completed the list while we waited.
+        if valid_filter_list(&file) {
+            drop(lock);
             continue;
         }
         if let Err(error) = download(url, &file) {
             eprintln!("Oxyd: Filterliste {name}: {error}");
         }
+        drop(lock);
     }
 }
 
 fn download(url: &str, file: &Path) -> std::io::Result<()> {
-    let temp = file.with_extension("download");
+    let temp = download_temp(file);
     let status = std::process::Command::new("curl")
         .args([
             "--fail",
@@ -184,25 +259,43 @@ fn download(url: &str, file: &Path) -> std::io::Result<()> {
         .arg(url)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
-        .status()?;
-    if status.success() && temp.metadata().is_ok_and(|meta| meta.len() > 1024) {
+        .status();
+    let status = match status {
+        Ok(status) => status,
+        Err(error) => {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
+    };
+    let result = if status.success() && valid_filter_list(&temp) {
         std::fs::rename(&temp, file)
     } else {
+        Err(std::io::Error::other(format!(
+            "Download fehlgeschlagen oder ungültig ({status})"
+        )))
+    };
+    if result.is_err() {
         let _ = std::fs::remove_file(&temp);
-        Err(std::io::Error::other(format!("Download fehlgeschlagen ({status})")))
     }
+    result
+}
+
+fn is_filter_list(path: &Path) -> bool {
+    path.extension().is_some_and(|ext| ext == "txt")
+        && path.file_name().is_none_or(|name| name != "allow.txt")
 }
 
 fn build(dir: &Path) -> Result<Engine, String> {
     let mut set = FilterSet::new(false);
     set.add_filter_list(BOOTSTRAP.to_owned(), ParseOptions::default());
-    // Every list in the directory: the four sources plus user rules.
+    // The four sources plus user rules. allow.txt is internal UI state, not
+    // an adblock list: a bare hostname there would block third-party requests.
     let mut files = std::fs::read_dir(dir)
         .map(|entries| {
             entries
                 .filter_map(Result::ok)
                 .map(|entry| entry.path())
-                .filter(|path| path.extension().is_some_and(|ext| ext == "txt"))
+                .filter(|path| is_filter_list(path))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
@@ -399,5 +492,138 @@ pub fn inject_cosmetic(browser: Option<&mut cef::Browser>, frame: Option<&mut ce
     let message = host.execute_dev_tools_method(0, Some(&CefString::from("Runtime.evaluate")), Some(&mut params));
     if message > 0 {
         pending(message, page);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn site_exception_can_be_toggled_repeatedly() {
+        let mut hosts = Vec::new();
+        assert!(toggle_allowed(&mut hosts, "www.example.com"));
+        assert!(allowed_by(&hosts, "example.com"));
+        assert!(allowed_by(&hosts, "sub.example.com"));
+        assert!(!toggle_allowed(&mut hosts, "example.com"));
+        assert!(hosts.is_empty());
+        assert!(toggle_allowed(&mut hosts, "example.com"));
+        assert_eq!(hosts, ["example.com"]);
+    }
+
+    #[test]
+    fn subdomain_toggle_removes_covering_exception() {
+        let mut hosts = vec!["example.com".to_owned()];
+        assert!(!toggle_allowed(&mut hosts, "sub.example.com"));
+        assert!(hosts.is_empty());
+        assert!(!allowed_by(&hosts, "sub.example.com"));
+    }
+
+    #[test]
+    fn private_toggles_never_call_the_persistent_writer() {
+        state().lock().unwrap().allowed.clear();
+        let mut persisted = Vec::new();
+        assert!(toggle_site_with("www.example.com", false, |hosts| {
+            persisted = hosts.to_vec();
+        }));
+        assert_eq!(persisted, ["example.com"]);
+        assert!(site_allowed("sub.example.com"));
+
+        assert!(!toggle_site_with("sub.example.com", true, |_| {
+            panic!("private Ausnahme wurde persistent gespeichert")
+        }));
+        assert!(!site_allowed("sub.example.com"));
+        assert!(toggle_site_with("private.example", true, |_| {
+            panic!("private Ausnahme wurde persistent gespeichert")
+        }));
+        assert!(site_allowed("private.example"));
+        state().lock().unwrap().allowed.clear();
+    }
+
+    #[test]
+    fn filter_validation_rejects_invalid_utf8() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oxyd-filter-validation-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let valid = dir.join("valid.txt");
+        let invalid = dir.join("invalid.txt");
+        std::fs::write(&valid, "! valid\n".repeat(200)).unwrap();
+        std::fs::write(&invalid, vec![0xff; 2048]).unwrap();
+        assert!(valid_filter_list(&valid));
+        assert!(!valid_filter_list(&invalid));
+        assert_ne!(
+            download_temp(&valid).file_name().unwrap(),
+            "easylist.download"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn download_lock_excludes_another_opener() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oxyd-filter-lock-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".easylist.txt.lock");
+        let first = download_lock(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let second_path = path.clone();
+        std::thread::spawn(move || {
+            let _second = download_lock(&second_path).unwrap();
+            tx.send(()).unwrap();
+        });
+        assert!(rx.recv_timeout(std::time::Duration::from_millis(75)).is_err());
+        drop(first);
+        rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn allow_file_does_not_block_third_party_requests() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oxyd-allowlist-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("allow.txt"), "allowed-example.com\n").unwrap();
+        std::fs::write(dir.join("custom.txt"), "/advertising.png\n").unwrap();
+
+        let engine = build(&dir).unwrap();
+        let third_party = Request::new(
+            "https://allowed-example.com/pixel.png",
+            "https://publisher.example/",
+            "image",
+            "get",
+        )
+        .unwrap();
+        let advertisement = Request::new(
+            "https://cdn.example/advertising.png",
+            "https://publisher.example/",
+            "image",
+            "get",
+        )
+        .unwrap();
+        let exception_blocked = engine.check_network_request(&third_party).should_block();
+        let advertisement_blocked = engine.check_network_request(&advertisement).should_block();
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert!(!exception_blocked, "allow.txt wurde als Blockierliste geladen");
+        assert!(advertisement_blocked, "custom.txt wurde nicht geladen");
     }
 }

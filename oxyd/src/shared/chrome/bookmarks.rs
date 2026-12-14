@@ -1,12 +1,15 @@
 //! Per-profile bookmarks for the desktop toolbar.
+use super::theme::{self, Mode};
 use super::{PREFS, Preferences, UI, active, current_url, navigate};
 use cef::*;
 use std::io;
 
 type Entries = Vec<(String, String)>; // (title, URL)
+const DROP_WIDTH: i32 = 160;
 
 pub(super) struct Bar {
     pub panel: Panel,
+    layout: BoxLayout,
     pub star: LabelButton,
     entries: Entries,
 }
@@ -33,16 +36,22 @@ fn allowed(url: &str) -> bool {
 
 impl Bar {
     pub fn new(star: LabelButton) -> Option<Self> {
-        let panel = panel_create(None)?;
-        panel.set_background_color(super::theme::palette().toolbar);
-        panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        let panel = panel_create(Some(&mut BookmarkPanel::new()))?;
+        panel.set_background_color(theme::palette().toolbar);
+        let light = theme::mode() == Mode::Light;
+        let side = if light {
+            theme::SPACE_LG
+        } else {
+            theme::SPACE_MD
+        };
+        let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
-            between_child_spacing: 4,
+            between_child_spacing: theme::SPACE_SM,
             inside_border_insets: Insets {
-                top: 0,
-                bottom: 4,
-                left: 8,
-                right: 8,
+                top: if light { theme::SPACE_XS } else { 0 },
+                bottom: theme::SPACE_SM,
+                left: side,
+                right: side,
             },
             cross_axis_alignment: AxisAlignment::CENTER,
             ..Default::default()
@@ -53,6 +62,7 @@ impl Bar {
         });
         let bar = Self {
             panel,
+            layout,
             star,
             entries,
         };
@@ -63,19 +73,127 @@ impl Bar {
     fn rebuild(&self) {
         self.panel.remove_all_child_views();
         if !self.entries.is_empty() {
-            add_link(&self.panel, None, "»", "Alle Lesezeichen");
+            add_link(&self.panel, Action::Menu, "»", "Alle Lesezeichen");
             for (index, (title, url)) in self.entries.iter().enumerate() {
                 let mut label = title.chars().take(24).collect::<String>();
                 if label.len() < title.len() {
                     label.push('…');
                 }
-                add_link(&self.panel, Some(index), &label, &format!("{title}\n{url}"));
+                add_link(
+                    &self.panel,
+                    Action::Open(index),
+                    &label,
+                    &format!("{title}\n{url}"),
+                );
+                add_link(
+                    &self.panel,
+                    Action::Remove(index),
+                    "×",
+                    &format!("„{title}“ entfernen"),
+                );
             }
         }
-        self.panel.set_visible(
-            (!self.entries.is_empty() && !PREFS.with_borrow(|p| p.hide_bookmarks)) as i32,
-        );
+        // Native Textfelder nehmen auch markierte URLs aus der Adressleiste an.
+        if let Some(field) = textfield_create(Some(&mut DropTarget::new())) {
+            let hint = if self.entries.is_empty() {
+                "URL hierher ziehen oder mit Strg+D ein Lesezeichen hinzufügen"
+            } else {
+                "URL hierher ziehen"
+            };
+            field.set_placeholder_text(Some(&CefString::from(hint)));
+            field.set_accessible_name(Some(&CefString::from("URL als Lesezeichen ablegen")));
+            let mut view = View::from(&field);
+            self.panel.add_child_view(Some(&mut view));
+            self.layout.set_flex_for_view(Some(&mut view), 1);
+        }
+        // Die Lesezeichenleiste ist bewusst permanent sichtbar.
+        fit_links(&self.panel, self.panel.bounds().width);
+        self.panel.set_visible(1);
         self.panel.invalidate_layout();
+    }
+}
+
+// Nach dem Menü folgen Titel/×-Paare und zuletzt das flexible Ablagefeld.
+// Überzählige Einträge bleiben über » erreichbar.
+fn fit_links(panel: &Panel, width: i32) {
+    let count = panel.child_view_count() as i32;
+    if count < 4 || width <= 0 {
+        return;
+    }
+    let Some(menu) = panel.child_view_at(0) else {
+        return;
+    };
+    let mut left =
+        width - 2 * theme::SPACE_LG - menu.preferred_size().width - theme::SPACE_SM - DROP_WIDTH;
+    for i in (1..count - 2).step_by(2) {
+        let (Some(title), Some(remove)) = (panel.child_view_at(i), panel.child_view_at(i + 1))
+        else {
+            break;
+        };
+        left -= title.preferred_size().width + remove.preferred_size().width + 2 * theme::SPACE_SM;
+        let visible = (left >= 0) as i32;
+        if title.is_visible() != visible {
+            title.set_visible(visible);
+            remove.set_visible(visible);
+        }
+    }
+}
+
+wrap_panel_delegate! {
+    struct BookmarkPanel {}
+    impl ViewDelegate {
+        fn on_layout_changed(&self, view: Option<&mut View>, bounds: Option<&Rect>) {
+            if let (Some(panel), Some(bounds)) = (view.and_then(|v| v.as_panel()), bounds) {
+                fit_links(&panel, bounds.width);
+            }
+        }
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(theme::palette().toolbar);
+            }
+        }
+    }
+    impl PanelDelegate {}
+}
+
+wrap_textfield_delegate! {
+    struct DropTarget {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: DROP_WIDTH, height: theme::BOOKMARK_HEIGHT + 4 }
+        }
+    }
+    impl TextfieldDelegate {
+        fn on_after_user_action(&self, field: Option<&mut Textfield>) {
+            let Some(field) = field else { return };
+            let text = CefString::from(&field.text()).to_string();
+            if text.is_empty() { return; }
+            field.set_text(Some(&CefString::from("")));
+            let raw = text.trim();
+            if !allowed(raw) || raw.chars().any(char::is_control) { return; }
+            let Ok(url) = url::Url::parse(raw) else { return };
+            let Some(window) = field.window() else { return };
+            post_task(ThreadId::UI, Some(&mut SaveDrop::new(window.id(), url.to_string())));
+        }
+    }
+}
+
+wrap_task! {
+    struct SaveDrop { window_id: i32, url: String, }
+    impl Task {
+        fn execute(&self) {
+            super::in_window(self.window_id, || {
+                let Some(view) = active() else { return };
+                let current = current_url(&view);
+                let title = if self.url == current { current_title() } else { String::new() };
+                save(self.url.clone(), title, false);
+                if self.url == current {
+                    if let Some(address) = super::address() {
+                        address.set_text(Some(&CefString::from(current.as_str())));
+                    }
+                }
+            });
+        }
     }
 }
 
@@ -108,8 +226,7 @@ pub(super) fn sync_preferences() {
     let Some(view) = active() else { return };
     UI.with_borrow(|state| {
         if let Some(ui) = state {
-            let show = !ui.bookmarks.entries.is_empty() && !PREFS.with_borrow(|p| p.hide_bookmarks);
-            ui.bookmarks.panel.set_visible(show as i32);
+            ui.bookmarks.panel.set_visible(1);
         }
     });
     if let Some(window) = view.window() {
@@ -149,16 +266,24 @@ pub(super) fn toggle() {
     if !allowed(&url) {
         return;
     }
-    let title = UI
-        .with_borrow(|state| {
-            let ui = state?;
-            let title = &ui.tabs[ui.current].title;
-            Some(title.strip_suffix(" — Oxyd").unwrap_or(title).to_owned())
-        })
-        .unwrap_or_default();
+    save(url, current_title(), true);
+}
+
+fn current_title() -> String {
+    UI.with_borrow(|state| {
+        let ui = state?;
+        let title = &ui.tabs[ui.current].title;
+        Some(title.strip_suffix(" — Oxyd").unwrap_or(title).to_owned())
+    })
+    .unwrap_or_default()
+}
+
+fn save(url: String, title: String, toggle: bool) {
     if let Err(e) = change(|entries| {
         if entries.iter().any(|(_, link)| link == &url) {
-            entries.retain(|(_, link)| link != &url);
+            if toggle {
+                entries.retain(|(_, link)| link != &url);
+            }
         } else {
             let title = if title.is_empty() || title == "Oxyd" {
                 url.clone()
@@ -188,43 +313,91 @@ fn open(index: usize) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Action {
+    Menu,
+    Open(usize),
+    Remove(usize),
+}
+
+fn remove(index: usize) {
+    let url = UI.with_borrow(|s| Some(s?.bookmarks.entries.get(index)?.1.clone()));
+    if let Some(url) = url {
+        // Erst nach dem Klick neu aufbauen: Der auslösende Button wird dabei entfernt.
+        post_task(
+            ThreadId::UI,
+            Some(&mut RemoveBookmark::new(super::CURRENT.get(), url)),
+        );
+    }
+}
+
+wrap_task! {
+    struct RemoveBookmark { window_id: i32, url: String, }
+    impl Task {
+        fn execute(&self) {
+            super::in_window(self.window_id, || {
+                if let Err(e) = change(|items| items.retain(|(_, link)| link != &self.url)) {
+                    eprintln!("Lesezeichen: {e}");
+                }
+            });
+        }
+    }
+}
+
 wrap_button_delegate! {
-    struct BookmarkLink { index: Option<usize>, }
-    impl ViewDelegate {}
+    struct BookmarkLink { action: Action, }
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(theme::palette().toolbar);
+            }
+        }
+    }
     impl ButtonDelegate {
         fn on_button_pressed(&self, button: Option<&mut Button>) {
-            if let Some(i) = self.index {
-                open(i);
-            } else if let Some(button) = button {
-                show_all(button);
+            match self.action {
+                Action::Open(i) => open(i),
+                Action::Remove(i) => remove(i),
+                Action::Menu => if let Some(button) = button { show_all(button); },
             }
         }
     }
 }
 
-fn add_link(panel: &Panel, index: Option<usize>, label: &str, tooltip: &str) {
-    let mut delegate = BookmarkLink::new(index);
-    let Some(button) = label_button_create(Some(&mut delegate), Some(&CefString::from(label)))
-    else {
-        return;
-    };
+fn add_link(panel: &Panel, action: Action, label: &str, tooltip: &str) -> Option<LabelButton> {
+    let mut delegate = BookmarkLink::new(action);
+    let button = label_button_create(Some(&mut delegate), Some(&CefString::from(label)))?;
     button.set_tooltip_text(Some(&CefString::from(tooltip)));
-    button.set_accessible_name(Some(&CefString::from(if index.is_none() {
-        tooltip
-    } else {
-        label
-    })));
+    button.set_accessible_name(Some(&CefString::from(
+        if matches!(action, Action::Open(_)) {
+            label
+        } else {
+            tooltip
+        },
+    )));
     let palette = super::theme::palette();
-    button.set_enabled_text_colors(palette.text);
+    let remove = matches!(action, Action::Remove(_));
+    button.set_enabled_text_colors(if remove {
+        palette.text_muted
+    } else {
+        palette.text
+    });
     for (state, color) in [
-        (ButtonState::HOVERED, palette.accent),
+        (
+            ButtonState::HOVERED,
+            if remove {
+                palette.danger
+            } else {
+                palette.accent
+            },
+        ),
         (ButtonState::PRESSED, palette.accent),
         (ButtonState::DISABLED, palette.text_muted),
     ] {
         button.set_text_color(state, color);
     }
     button.set_minimum_size(Some(&Size {
-        width: 28,
+        width: if remove { 22 } else { 28 },
         height: super::theme::BOOKMARK_HEIGHT,
     }));
     button.set_maximum_size(Some(&Size {
@@ -233,6 +406,7 @@ fn add_link(panel: &Panel, index: Option<usize>, label: &str, tooltip: &str) {
     }));
     button.set_ink_drop_enabled(1);
     panel.add_child_view(Some(&mut View::from(&button)));
+    Some(button)
 }
 
 wrap_menu_model_delegate! {
@@ -243,10 +417,8 @@ wrap_menu_model_delegate! {
             let index = ((id - 1) / 2) as usize;
             if id % 2 == 1 {
                 open(index);
-            } else if let Err(e) = change(|items| {
-                if index < items.len() { items.remove(index); }
-            }) {
-                eprintln!("Lesezeichen: {e}");
+            } else {
+                remove(index);
             }
         }
     }

@@ -17,7 +17,6 @@ const COOL: i32 = 8;
 const GOOGLE: i32 = 9;
 const DUCK: i32 = 10;
 const BOOKMARK: i32 = 11;
-const SHOW_BOOKMARKS: i32 = 12;
 const WINDOW: i32 = 13;
 const PRIVATE: i32 = 14;
 const TOR: i32 = 15;
@@ -34,15 +33,16 @@ const PERFORMANCE: i32 = 25;
 const RESTORE: i32 = 26;
 const BLOCKER_INFO: i32 = 27;
 const BLOCKER_SITE: i32 = 28;
+const KEEP_SESSION_COOKIES: i32 = 29;
 const FIRST_TAB: i32 = 100;
 
 #[derive(Default, Clone, Copy)]
 struct Preferences {
     hide_home: bool,
-    hide_bookmarks: bool,
     blank: bool,
     cool: bool,
     google: bool,
+    keep_session_cookies: bool,
 }
 
 impl Preferences {
@@ -51,7 +51,7 @@ impl Preferences {
             return Some(dir.join("private.conf"));
         }
         let home = std::env::var_os("HOME")?;
-        let profile = std::env::var("OXYD_PROFILE").unwrap_or_else(|_| "default".into());
+        let profile = super::session::profile()?;
         Some(
             PathBuf::from(home)
                 .join(".config/oxyd")
@@ -65,11 +65,11 @@ impl Preferences {
             .unwrap_or_default();
         let has = |key| data.lines().any(|line| line == key);
         Self {
-            hide_bookmarks: has("hide_bookmarks"),
             hide_home: has("hide_home"),
             blank: has("blank"),
             cool: has("cool"),
             google: has("google"),
+            keep_session_cookies: has("keep_session_cookies"),
         }
     }
 
@@ -79,11 +79,11 @@ impl Preferences {
         };
         std::fs::create_dir_all(path.parent().unwrap())?;
         let data = [
-            (self.hide_bookmarks, "hide_bookmarks"),
             (self.hide_home, "hide_home"),
             (self.blank, "blank"),
             (self.cool, "cool"),
             (self.google, "google"),
+            (self.keep_session_cookies, "keep_session_cookies"),
         ]
         .into_iter()
         .filter_map(|(on, key)| on.then_some(key))
@@ -137,6 +137,10 @@ pub fn for_browser<R>(id: i32, f: impl FnOnce() -> R) -> R {
         })
     });
     in_window(key.unwrap_or(0), f)
+}
+
+pub fn persist_session_cookies() -> bool {
+    PREFS.with_borrow(|p| p.keep_session_cookies)
 }
 
 pub fn home_url() -> String {
@@ -340,7 +344,7 @@ fn switch(index: usize) {
     recovery::checkpoint();
 }
 
-fn new_tab(url: &str) {
+pub fn new_tab(url: &str) {
     let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) else {
         return;
     };
@@ -348,10 +352,7 @@ fn new_tab(url: &str) {
     let Some(view) = browser_view_create(
         host.client().as_mut(),
         Some(&CefString::from(url)),
-        Some(&BrowserSettings {
-            background_color: 0xffff_ffff,
-            ..Default::default()
-        }),
+        Some(&BrowserSettings::default()),
         None,
         host.request_context().as_mut(),
         Some(&mut delegate),
@@ -571,10 +572,10 @@ pub fn command(id: i32) {
         _ => {
             let prefs = PREFS.with_borrow_mut(|p| {
                 match id {
-                    SHOW_BOOKMARKS => p.hide_bookmarks = !p.hide_bookmarks,
                     SHOW_HOME => p.hide_home = !p.hide_home,
                     SEARCH => p.blank = !p.blank,
                     COOL => p.cool = !p.cool,
+                    KEEP_SESSION_COOKIES => p.keep_session_cookies = !p.keep_session_cookies,
                     GOOGLE | DUCK => p.google = id == GOOGLE,
                     _ => {}
                 }
@@ -583,10 +584,10 @@ pub fn command(id: i32) {
             if let Err(e) = prefs.save() {
                 eprintln!("Oxyd: Einstellungen: {e}");
             }
-            bookmarks::sync_preferences();
-            if id == SHOW_BOOKMARKS {
+            if id == KEEP_SESSION_COOKIES {
                 return;
             }
+            bookmarks::sync_preferences();
             if let Some((home, views)) = UI.with_borrow(|s| {
                 s.as_ref().map(|ui| {
                     (
@@ -742,13 +743,19 @@ fn menu(button: &Button, tabs: bool) {
         model.add_item(PRINT, Some(&CefString::from("Drucken    Strg+P")));
         model.add_separator();
         for (id, label, on) in [
-            (SHOW_BOOKMARKS, "Lesezeichenleiste", !p.hide_bookmarks),
             (SHOW_HOME, "Startseiten-Button", !p.hide_home),
             (SEARCH, "Suchfeld auf der Startseite", !p.blank),
             (COOL, "Blaue Akzente", p.cool),
         ] {
             model.add_check_item(id, Some(&CefString::from(label)));
             model.set_checked(id, on as i32);
+        }
+        if super::session::profile().is_some() {
+            model.add_check_item(
+                KEEP_SESSION_COOKIES,
+                Some(&CefString::from("Sitzungscookies behalten (ab nächstem Start)")),
+            );
+            model.set_checked(KEEP_SESSION_COOKIES, p.keep_session_cookies as i32);
         }
         model.add_separator();
         for (id, label, on) in [
@@ -1100,7 +1107,7 @@ fn refresh_tabs() {
         panel.set_background_color(if active {
             palette.surface
         } else {
-            palette.toolbar
+            palette.inactive_tab
         });
         if panel
             .set_to_box_layout(Some(&BoxLayoutSettings {
@@ -1108,7 +1115,11 @@ fn refresh_tabs() {
                 between_child_spacing: theme::SPACE_XS,
                 inside_border_insets: Insets {
                     top: 2,
-                    left: theme::SPACE_SM,
+                    left: if theme::mode() == Mode::Light {
+                        theme::SPACE_MD
+                    } else {
+                        theme::SPACE_SM
+                    },
                     bottom: 2,
                     right: theme::SPACE_XS,
                 },
@@ -1152,6 +1163,11 @@ fn refresh_tabs() {
             return;
         };
         x.set_enabled_text_colors(palette.text_muted);
+        if theme::mode() == Mode::Light {
+            button.set_text_color(ButtonState::HOVERED, palette.text);
+            x.set_text_color(ButtonState::HOVERED, palette.danger);
+            x.set_ink_drop_enabled(1);
+        }
         x.set_minimum_size(Some(&Size {
             width: theme::TAB_CLOSE,
             height: theme::TAB_HEIGHT - 6,
@@ -1200,7 +1216,16 @@ fn toolbar() -> Option<Toolbar> {
     let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: theme::SPACE_SM,
-        inside_border_insets: theme::TOOLBAR_INSETS,
+        inside_border_insets: if theme::mode() == Mode::Light {
+            Insets {
+                top: theme::SPACE_MD,
+                left: theme::SPACE_LG,
+                right: theme::SPACE_LG,
+                ..theme::TOOLBAR_INSETS
+            }
+        } else {
+            theme::TOOLBAR_INSETS
+        },
         cross_axis_alignment: AxisAlignment::CENTER,
         ..Default::default()
     }))?;
@@ -1387,13 +1412,17 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     let Some(tabstrip) = panel_create(None) else {
         return;
     };
-    tabstrip.set_background_color(theme::palette().window);
+    tabstrip.set_background_color(theme::palette().tab_strip);
     if tabstrip
         .set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
             between_child_spacing: theme::SPACE_XS,
             inside_border_insets: Insets {
-                top: theme::SPACE_XS,
+                top: if theme::mode() == Mode::Light {
+                    theme::SPACE_SM
+                } else {
+                    theme::SPACE_XS
+                },
                 left: theme::SPACE_MD,
                 bottom: 0,
                 right: theme::SPACE_MD,
@@ -1447,6 +1476,19 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     window.add_child_view(Some(&mut tabs));
     window.add_child_view(Some(&mut View::from(&toolbar.panel)));
     window.add_child_view(Some(&mut row));
+    if theme::mode() == Mode::Light {
+        if let Some(line) = panel_create(None) {
+            line.set_background_color(theme::palette().border);
+            line.set_to_box_layout(Some(&BoxLayoutSettings {
+                inside_border_insets: Insets {
+                    top: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }));
+            window.add_child_view(Some(&mut View::from(&line)));
+        }
+    }
     let mut content = View::from(view);
     window.add_child_view(Some(&mut content));
     layout.set_flex_for_view(Some(&mut content), 1);
@@ -1459,7 +1501,6 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     window.set_accelerator(SLEEP, b'Y'.into(), 1, 1, 0, 1);
     window.set_accelerator(PRIVATE, b'N'.into(), 1, 1, 0, 1);
     window.set_accelerator(TOR, b'N'.into(), 1, 0, 1, 1);
-    window.set_accelerator(SHOW_BOOKMARKS, b'B'.into(), 1, 1, 0, 1);
     for (id, key) in [
         (PRINT, b'P'),
         (HISTORY, b'H'),

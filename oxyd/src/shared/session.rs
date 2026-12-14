@@ -6,7 +6,46 @@ use std::fs;
 use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::OnceLock;
 use std::time::Duration;
+
+// Einmal vor CEF bestimmen, damit Webspeicher, Schlüsselbund und UI für
+// denselben Start immer dasselbe Profil verwenden.
+static PROFILE: OnceLock<Option<String>> = OnceLock::new();
+
+pub fn init_profile(cmd: &CommandLine) {
+    PROFILE.get_or_init(|| {
+        if private() {
+            return None;
+        }
+        if let Some(name) = env::var_os("OXYD_PROFILE") {
+            let name = name.into_string().expect("Invalid OXYD_PROFILE");
+            assert!(
+                !name.is_empty()
+                    && name.len() <= 64
+                    && name
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
+                "Invalid OXYD_PROFILE"
+            );
+            return Some(name);
+        }
+        let automated = super::headless_requested(cmd)
+            || env::var_os("OXYD_AGENT_PORT").is_some()
+            || [
+                "agent-port",
+                "remote-debugging-port",
+                "remote-debugging-pipe",
+            ]
+            .iter()
+            .any(|s| cmd.has_switch(Some(&CefString::from(*s))) != 0);
+        (!automated).then(|| "default".to_owned())
+    });
+}
+
+pub fn profile() -> Option<&'static str> {
+    PROFILE.get()?.as_deref()
+}
 
 pub fn root() -> Option<PathBuf> {
     env::var_os("OXYD_SESSION_DIR").map(PathBuf::from)
@@ -18,7 +57,12 @@ pub fn tor() -> bool {
     private() && env::var_os("OXYD_TOR_PORT").is_some()
 }
 
-struct Session(PathBuf, Option<Child>, Option<std::thread::JoinHandle<()>>);
+pub(super) struct Session(PathBuf, Option<Child>, Option<std::thread::JoinHandle<()>>);
+impl Session {
+    pub(super) fn cef_path(&self) -> PathBuf {
+        self.0.join("cef")
+    }
+}
 impl Drop for Session {
     fn drop(&mut self) {
         if let Some(child) = &mut self.1 {
@@ -163,22 +207,7 @@ pub fn supervise() -> io::Result<Option<i32>> {
     if !use_tor && !args.iter().any(|a| a == "--private") {
         return Ok(None);
     }
-    let base = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(env::temp_dir);
-    let dir = base.join(format!(
-        "oxyd-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos()
-    ));
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir)?;
-    let mut session = Session(dir, None, None);
+    let mut session = temporary()?;
     let mut cmd = Command::new(env::current_exe()?);
     cmd.env_remove("OXYD_PROFILE")
         .env_remove("OXYD_TOR_PORT")
@@ -188,6 +217,10 @@ pub fn supervise() -> io::Result<Option<i32>> {
         .env("XDG_CONFIG_HOME", session.0.join("config"));
     for arg in args {
         if arg == "--private" || arg == "--tor" {
+            continue;
+        }
+        if let Some(url) = super::positional_url(&arg) {
+            cmd.arg(url);
             continue;
         }
         if ![
@@ -230,6 +263,26 @@ pub fn supervise() -> io::Result<Option<i32>> {
     Ok(Some(cmd.status()?.code().unwrap_or(1)))
 }
 
+pub(super) fn temporary() -> io::Result<Session> {
+    let base = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(env::temp_dir);
+    let dir = base.join(format!(
+        "oxyd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir)?;
+    Ok(Session(dir, None, None))
+}
+
 pub fn restrict_webrtc() -> bool {
     // Chromium locks the preference when the command-line policy is active.
     let context = request_context_get_global_context().expect("CEF context");
@@ -245,8 +298,7 @@ pub fn configure(cl: &CommandLine) {
         cl.append_switch_with_value(Some(&CefString::from(name)), Some(&CefString::from(v)))
     };
     #[cfg(target_os = "linux")]
-    if !private() && env::var_os("OXYD_PROFILE").is_some() && env::var_os("OXYD_HEADLESS").is_none()
-    {
+    if profile().is_some() && !super::headless_requested(cl) {
         value("password-store", "gnome-libsecret");
     }
     if private() {
@@ -402,7 +454,7 @@ wrap_request_handler! {
             if tor() && url.starts_with("http://") {allow_onion_http(&url);}
             if !blocked(&url) { return 0; }
             if !tor() && onion(&url) && gesture != 0 && frame.is_some_and(|f| f.is_main() != 0)
-                && env::var_os("OXYD_HEADLESS").is_none() {
+                && !super::headless_active() {
                 open(true,Some(&url));
             }
             1

@@ -41,14 +41,14 @@ fn run() -> Result<(), String> {
         .ok()
         .and_then(|p| p.parse::<u16>().ok())
         .unwrap_or(DEFAULT_PORT);
-    if let Some(v) = take_opt(&mut args, "--port") {
+    if let Some(v) = take_opt(&mut args, "--port")? {
         port = v.parse().map_err(|_| format!("ungueltiger Port: {v}"))?;
     }
     if port == 0 {
         return Err("Port 0 ist ungültig".into());
     }
     let _ = INSTANCE_PORT.set(port);
-    let page = take_opt(&mut args, "--page");
+    let page = take_opt(&mut args, "--page")?;
 
     let Some(cmd) = (!args.is_empty()).then(|| args.remove(0)) else {
         print_help();
@@ -70,9 +70,18 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        "down" => cmd_down(port),
-        "status" => cmd_status(port),
-        "list" => cmd_list(port),
+        "down" => {
+            no_positional(&args, "down")?;
+            cmd_down(port)
+        }
+        "status" => {
+            no_positional(&args, "status")?;
+            cmd_status(port)
+        }
+        "list" => {
+            no_positional(&args, "list")?;
+            cmd_list(port)
+        }
         "new" => cmd_new(args, port),
         "goto" => cmd_goto(args, port, page),
         "read" => cmd_read(args, port, page),
@@ -81,7 +90,10 @@ fn run() -> Result<(), String> {
         "type" => cmd_type(args, port, page),
         "snapshot" | "wait" | "fill" | "click" | "extract" => web::run(&cmd, args, port, page),
         "eval" => cmd_eval(args, port, page),
-        "close" => cmd_close(port, page),
+        "close" => {
+            no_positional(&args, "close")?;
+            cmd_close(port, page)
+        }
         "help" | "--help" | "-h" => {
             print_help();
             Ok(())
@@ -95,19 +107,36 @@ fn run() -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// Nimmt "--name wert" oder "--name=wert" aus den Argumenten.
-fn take_opt(args: &mut Vec<String>, name: &str) -> Option<String> {
+fn take_opt(args: &mut Vec<String>, name: &str) -> Result<Option<String>, String> {
     let prefix = format!("{name}=");
-    if let Some(i) = args.iter().position(|a| a.starts_with(&prefix)) {
-        let value = args.remove(i)[prefix.len()..].to_string();
-        return Some(value);
-    }
-    if let Some(i) = args.iter().position(|a| a == name) {
-        args.remove(i);
-        if i < args.len() {
-            return Some(args.remove(i));
+    let mut found = None;
+    let mut i = 0;
+    while i < args.len() {
+        let value = if args[i] == name {
+            if i + 1 >= args.len() || args[i + 1].starts_with("--") {
+                return Err(format!("Option {name} benötigt einen Wert"));
+            }
+            let value = args.remove(i + 1);
+            args.remove(i);
+            Some(value)
+        } else if let Some(value) = args[i].strip_prefix(&prefix) {
+            let value = value.to_owned();
+            args.remove(i);
+            Some(value)
+        } else {
+            i += 1;
+            continue;
+        };
+        if found.is_some() {
+            return Err(format!("Option {name} wurde mehrfach angegeben"));
         }
+        let value = value.unwrap();
+        if value.is_empty() {
+            return Err(format!("Option {name} benötigt einen nicht-leeren Wert"));
+        }
+        found = Some(value);
     }
-    None
+    Ok(found)
 }
 
 fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
@@ -121,6 +150,16 @@ fn take_flag(args: &mut Vec<String>, name: &str) -> bool {
 
 fn positional(args: &[String]) -> String {
     args.join(" ")
+}
+
+fn no_positional(args: &[String], command: &str) -> Result<(), String> {
+    if args.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "{command} akzeptiert keine positionalen Argumente: {args:?}"
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -320,20 +359,40 @@ fn page_targets(port: u16) -> Result<Vec<Value>, String> {
     Ok(targets)
 }
 
+fn select_explicit_target(pages: &[Value], query: &str) -> Result<Value, String> {
+    if query.is_empty() {
+        return Err("--page darf nicht leer sein".into());
+    }
+    if let Some(exact) = pages.iter().find(|page| {
+        page.get("id").and_then(|id| id.as_str()) == Some(query)
+    }) {
+        return Ok(exact.clone());
+    }
+    let matches = pages
+        .iter()
+        .filter(|page| {
+            let id = page.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            let title = page.get("title").and_then(|v| v.as_str()).unwrap_or("");
+            id.starts_with(query) || title.contains(query)
+        })
+        .collect::<Vec<_>>();
+    match matches.as_slice() {
+        [] => Err(format!("kein Tab passt zu --page {query}")),
+        [page] => Ok((*page).clone()),
+        _ => Err(format!(
+            "--page {query} ist mehrdeutig ({} Treffer); eine eindeutige ID verwenden",
+            matches.len()
+        )),
+    }
+}
+
 fn pick_target(port: u16, explicit: Option<&str>) -> Result<Value, String> {
     let pages = page_targets(port).map_err(|e| format!("{e} (Browser starten: oxyd-cli up)"))?;
     if pages.is_empty() {
         return Err("kein offener Tab -- erst einen oeffnen: oxyd-cli new <url>".into());
     }
-    if let Some(q) = explicit {
-        return pages
-            .into_iter()
-            .find(|t| {
-                let id = t.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                let title = t.get("title").and_then(|v| v.as_str()).unwrap_or("");
-                id.starts_with(q) || title.contains(q)
-            })
-            .ok_or_else(|| format!("kein Tab passt zu --page {q}"));
+    if let Some(query) = explicit {
+        return select_explicit_target(&pages, query);
     }
     if let Some(saved) = load_state_page() {
         if let Some(t) = pages
@@ -441,8 +500,16 @@ impl Cdp {
         }
     }
 
-    fn wait_event(&mut self, method: &str, timeout: Duration) -> Result<Option<Value>, String> {
-        let matches = |e: &Value| e.get("method").and_then(|v| v.as_str()) == Some(method);
+    fn wait_event(
+        &mut self,
+        method: &str,
+        timeout: Duration,
+        predicate: impl Fn(&Value) -> bool,
+    ) -> Result<Option<Value>, String> {
+        let matches = |event: &Value| {
+            event.get("method").and_then(|v| v.as_str()) == Some(method)
+                && predicate(event)
+        };
         if let Some(pos) = self.events.iter().position(&matches) {
             let evt = self.events.remove(pos);
             return Ok(Some(evt.get("params").cloned().unwrap_or(Value::Null)));
@@ -612,8 +679,10 @@ fn cmd_list(port: u16) -> Result<(), String> {
 }
 
 fn cmd_new(args: Vec<String>, port: u16) -> Result<(), String> {
-    let input = args.first().cloned().ok_or("Nutzung: oxyd-cli new <url>")?;
-    let url = normalize_url(&input);
+    if args.len() != 1 {
+        return Err("Nutzung: oxyd-cli new <url>".into());
+    }
+    let url = normalize_url(&args[0]);
 
     // CEF ignoriert ?url= beim Anlegen; Tab blank oeffnen und selbst
     // navigieren ist zuverlaessig (Chromium wuerde die URL direkt laden).
@@ -695,26 +764,31 @@ fn cmd_close(port: u16, page: Option<String>) -> Result<(), String> {
 // Befehle: Navigation / Lesen / Screenshot
 // ---------------------------------------------------------------------------
 
-/// Navigiert den verbundenen Tab und wartet auf das load-Event.
-/// Liefert (finale URL, Titel) -- nach Redirects.
+fn navigation_load_matches(event: &Value, loader_id: &str) -> bool {
+    event.pointer("/params/loaderId").and_then(Value::as_str) == Some(loader_id)
+        && event.pointer("/params/name").and_then(Value::as_str) == Some("load")
+}
+
+/// Navigiert den verbundenen Tab und wartet auf das load-Ereignis desselben
+/// Dokuments. Same-Document-Navigationen haben keine loaderId und sind sofort
+/// abgeschlossen. Liefert (finale URL, Titel) -- nach Redirects.
 fn navigate_and_wait(cdp: &mut Cdp, url: &str) -> Result<(String, String), String> {
     cdp.request("Page.enable", json!({}))?;
+    cdp.request("Page.setLifecycleEventsEnabled", json!({"enabled": true}))?;
     let result = cdp.request("Page.navigate", json!({ "url": url }))?;
     if let Some(err) = result.get("errorText").and_then(|v| v.as_str()) {
         return Err(format!("Navigation fehlgeschlagen: {err}"));
     }
 
-    match cdp.wait_event("Page.loadEventFired", LOAD_TIMEOUT)? {
-        Some(_) => {}
-        None => {
-            let state = cdp.eval("document.readyState").unwrap_or(Value::Null);
-            if state.as_str() != Some("complete") {
-                eprintln!(
-                    "warnung: kein load-Event nach {}s (readyState: {})",
-                    LOAD_TIMEOUT.as_secs(),
-                    state
-                );
-            }
+    if let Some(loader_id) = result.get("loaderId").and_then(Value::as_str) {
+        let loaded = cdp.wait_event("Page.lifecycleEvent", LOAD_TIMEOUT, |event| {
+            navigation_load_matches(event, loader_id)
+        })?;
+        if loaded.is_none() {
+            return Err(format!(
+                "Navigation: kein load-Ereignis für {loader_id} nach {}s",
+                LOAD_TIMEOUT.as_secs()
+            ));
         }
     }
 
@@ -759,14 +833,15 @@ fn cmd_goto(args: Vec<String>, port: u16, page: Option<String>) -> Result<(), St
 }
 
 fn cmd_read(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<(), String> {
-    let selector = take_opt(&mut args, "--selector");
-    let max_chars: usize = take_opt(&mut args, "--max-chars")
+    let selector = take_opt(&mut args, "--selector")?;
+    let max_chars: usize = take_opt(&mut args, "--max-chars")?
         .map(|v| {
             v.parse()
                 .map_err(|_| format!("ungueltige --max-chars: {v}"))
         })
         .transpose()?
         .unwrap_or(20_000);
+    no_positional(&args, "read")?;
 
     let target = pick_target(port, page.as_deref())?;
     let mut cdp = Cdp::connect(&target)?;
@@ -811,14 +886,15 @@ fn cmd_read(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<()
 }
 
 fn cmd_html(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<(), String> {
-    let selector = take_opt(&mut args, "--selector");
-    let max_chars: usize = take_opt(&mut args, "--max-chars")
+    let selector = take_opt(&mut args, "--selector")?;
+    let max_chars: usize = take_opt(&mut args, "--max-chars")?
         .map(|v| {
             v.parse()
                 .map_err(|_| format!("ungueltige --max-chars: {v}"))
         })
         .transpose()?
         .unwrap_or(50_000);
+    no_positional(&args, "html")?;
 
     let target = pick_target(port, page.as_deref())?;
     let mut cdp = Cdp::connect(&target)?;
@@ -850,10 +926,10 @@ fn cmd_html(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<()
 
 fn cmd_shot(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<(), String> {
     let full = take_flag(&mut args, "--full");
-    let path = args
-        .first()
-        .cloned()
-        .ok_or("Nutzung: oxyd-cli shot <datei.png> [--full]")?;
+    if args.len() != 1 {
+        return Err("Nutzung: oxyd-cli shot <datei.png> [--full]".into());
+    }
+    let path = args[0].clone();
 
     let target = pick_target(port, page.as_deref())?;
     let mut cdp = Cdp::connect(&target)?;
@@ -964,6 +1040,26 @@ fn cmd_eval(args: Vec<String>, port: u16, page: Option<String>) -> Result<(), St
 // Daemon: up / down
 // ---------------------------------------------------------------------------
 
+fn bundle_candidates() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("target/bundle"));
+        candidates.push(cwd);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        candidates.push(dir.to_path_buf());
+        candidates.push(dir.join("bundle"));
+        if let Some(target) = dir.parent() {
+            candidates.push(target.join("bundle"));
+        }
+    }
+    // Debian package: /usr/bin/oxyd-cli and /usr/lib/oxyd/oxyd.exe.
+    candidates.push(PathBuf::from("/usr/lib/oxyd"));
+    candidates
+}
+
 fn find_bundle() -> Option<PathBuf> {
     if let Ok(path) = std::env::var("OXYD_BUNDLE") {
         let path = PathBuf::from(path);
@@ -971,31 +1067,26 @@ fn find_bundle() -> Option<PathBuf> {
             return Some(path);
         }
     }
-    let mut candidates = Vec::new();
-    if let Ok(cwd) = std::env::current_dir() {
-        candidates.push(cwd.join("target/bundle"));
-        candidates.push(cwd.clone());
-    }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.to_path_buf());
-            candidates.push(dir.join("bundle"));
-            if let Some(target) = dir.parent() {
-                candidates.push(target.join("bundle"));
-            }
-        }
-    }
-    candidates
+    bundle_candidates()
         .into_iter()
         .find(|p| p.join("oxyd.exe").is_file())
 }
 
 fn display_number(display: &str) -> Option<u32> {
     display
+        .strip_prefix("unix:")
+        .unwrap_or(display)
         .trim_start_matches(':')
         .split('.')
         .next()
         .and_then(|n| n.parse().ok())
+}
+
+fn same_display(a: &str, b: &str) -> bool {
+    match (display_number(a), display_number(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 fn display_ready(display: &str) -> bool {
@@ -1011,6 +1102,69 @@ fn cdp_ready(port: u16) -> bool {
 
 fn read_pid(path: &Path) -> Option<u32> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
+}
+
+fn identity_path(pid_file: &Path) -> PathBuf {
+    pid_file.with_extension("identity.json")
+}
+
+#[cfg(target_os = "linux")]
+fn process_start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // Field 22 overall, field 19 after the state field following ") ".
+    stat.rsplit_once(") ")?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_start_time(_pid: u32) -> Option<u64> {
+    None
+}
+
+fn process_identity(pid: u32) -> Option<Value> {
+    #[cfg(target_os = "linux")]
+    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
+    #[cfg(not(target_os = "linux"))]
+    let boot_id = String::new();
+    Some(json!({
+        "version": 1,
+        "pid": pid,
+        "start_time": process_start_time(pid)?,
+        "boot_id": boot_id.trim(),
+    }))
+}
+
+fn identity_matches(expected: &Value, current: &Value) -> bool {
+    expected["version"] == 1
+        && expected["pid"] == current["pid"]
+        && expected["start_time"] == current["start_time"]
+        && expected["boot_id"].as_str().is_some_and(|id| !id.is_empty())
+        && expected["boot_id"] == current["boot_id"]
+}
+
+fn register_process(pid_file: &Path, pid: u32) -> Result<(), String> {
+    std::fs::write(pid_file, pid.to_string()).map_err(|e| e.to_string())?;
+    let identity = process_identity(pid).ok_or("Prozessidentität nicht lesbar")?;
+    std::fs::write(identity_path(pid_file), identity.to_string()).map_err(|e| e.to_string())
+}
+
+fn process_matches_file(pid_file: &Path, pid: u32) -> bool {
+    let Ok(expected) = std::fs::read_to_string(identity_path(pid_file)) else {
+        return false;
+    };
+    let Ok(expected) = serde_json::from_str::<Value>(&expected) else {
+        return false;
+    };
+    process_identity(pid).is_some_and(|current| identity_matches(&expected, &current))
+}
+
+fn forget_process(pid_file: &Path) {
+    let _ = std::fs::remove_file(pid_file);
+    let _ = std::fs::remove_file(identity_path(pid_file));
 }
 
 fn process_alive(pid: u32) -> bool {
@@ -1031,7 +1185,18 @@ fn process_alive(pid: u32) -> bool {
 }
 
 fn terminate(pid: u32) {
-    if !process_alive(pid) {
+    terminate_with_identity(pid, None);
+}
+
+fn terminate_confirmed(pid: u32, pid_file: &Path) {
+    terminate_with_identity(pid, Some(pid_file));
+}
+
+fn terminate_with_identity(pid: u32, pid_file: Option<&Path>) {
+    let confirmed = || {
+        pid_file.is_none_or(|pid_file| process_matches_file(pid_file, pid))
+    };
+    if !process_alive(pid) || !confirmed() {
         return;
     }
     let _ = Command::new("kill")
@@ -1040,15 +1205,25 @@ fn terminate(pid: u32) {
         .status();
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
-        if !process_alive(pid) {
+        if !process_alive(pid) || !confirmed() {
             return;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+    if !process_alive(pid) || !confirmed() {
+        return;
     }
     let _ = Command::new("kill")
         .arg("-KILL")
         .arg(pid.to_string())
         .status();
+}
+
+fn stop_spawned_xvfb(pid_file: &Path, pid: Option<u32>) {
+    if let Some(pid) = pid {
+        terminate_confirmed(pid, pid_file);
+    }
+    forget_process(pid_file);
 }
 
 fn spawn_detached(
@@ -1122,7 +1297,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     let tor = take_flag(&mut args, "--tor");
     let private = take_flag(&mut args, "--private") || tor;
     let wants_profile = args.iter().any(|a| a == "--profile");
-    let profile = take_opt(&mut args, "--profile");
+    let profile = take_opt(&mut args, "--profile")?;
     if wants_profile && profile.is_none() {
         return Err("--profile benötigt einen Namen".into());
     }
@@ -1140,12 +1315,12 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         }
     }
     // Ohne --url zeigt oxyd seine eigene Startseite (oxyd://home).
-    let url = take_opt(&mut args, "--url").map(|u| normalize_url(&u));
-    let size = take_opt(&mut args, "--size").unwrap_or_else(|| DEFAULT_SCREEN.into());
-    let display_opt = take_opt(&mut args, "--display");
+    let url = take_opt(&mut args, "--url")?.map(|u| normalize_url(&u));
+    let size = take_opt(&mut args, "--size")?.unwrap_or_else(|| DEFAULT_SCREEN.into());
+    let display_opt = take_opt(&mut args, "--display")?;
     let _ = take_flag(&mut args, "--headless");
     let force_xvfb = take_flag(&mut args, "--xvfb");
-    let bundle = take_opt(&mut args, "--bundle")
+    let bundle = take_opt(&mut args, "--bundle")?
         .map(PathBuf::from)
         .or_else(find_bundle)
         .ok_or("Bundle nicht gefunden (target/bundle/oxyd.exe) -- erst bauen/bundeln")?;
@@ -1167,8 +1342,21 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         return Ok(());
     }
 
-    if read_pid(&daemon_dir().join("browser.pid")).is_some_and(process_alive) {
-        return Err("Oxyd-Daemon läuft bereits. Vor Profilwechsel: oxyd-cli down".into());
+    let browser_pid_file = daemon_dir().join("browser.pid");
+    if let Some(pid) = read_pid(&browser_pid_file) {
+        if process_alive(pid) {
+            if process_matches_file(&browser_pid_file, pid) {
+                return Err("Oxyd-Daemon läuft bereits. Vor Profilwechsel: oxyd-cli down".into());
+            }
+            if !identity_path(&browser_pid_file).exists() {
+                return Err(
+                    "Lebender Prozess ohne gespeicherte Identität; nicht automatisch beenden oder ersetzen"
+                        .into(),
+                );
+            }
+            // The recorded daemon is gone and Linux reused its PID.
+        }
+        forget_process(&browser_pid_file);
     }
     // Default ist echt headless (kein X, kein Fenster). Ein Fenster gibt es
     // nur im Xvfb-Modus -- der ist unsichtbar und hat keinen WM. Auf dem
@@ -1176,7 +1364,10 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     let mode = if force_xvfb || display_opt.is_some() {
         let display = display_opt.unwrap_or_else(|| DEFAULT_DISPLAY.into());
         let current = std::env::var("DISPLAY").ok().filter(|d| !d.is_empty());
-        if current.as_deref() == Some(display.as_str()) {
+        if current
+            .as_deref()
+            .is_some_and(|current| same_display(current, &display))
+        {
             return Err(format!(
                 "{display} ist der aktuelle Desktop-Display -- die CLI oeffnet dort keine Fenster. \
                  Nutze headless (Default) oder einen anderen Xvfb-Display."
@@ -1247,7 +1438,12 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
                     &daemon_dir().join("xvfb.log"),
                 )
                 .map_err(|e| format!("{e} -- ist xvfb installiert?"))?;
-                std::fs::write(daemon_dir().join("xvfb.pid"), pid.to_string()).ok();
+                let xvfb_pid_file = daemon_dir().join("xvfb.pid");
+                if let Err(error) = register_process(&xvfb_pid_file, pid) {
+                    terminate(pid);
+                    forget_process(&xvfb_pid_file);
+                    return Err(format!("Xvfb-Identität: {error}"));
+                }
                 xvfb_pid = Some(pid);
 
                 let deadline = Instant::now() + Duration::from_secs(5);
@@ -1255,7 +1451,8 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
                     std::thread::sleep(Duration::from_millis(100));
                 }
                 if !display_ready(display) {
-                    terminate(pid);
+                    terminate_confirmed(pid, &daemon_dir().join("xvfb.pid"));
+                    forget_process(&daemon_dir().join("xvfb.pid"));
                     return Err(format!(
                         "Xvfb ist nicht hochgekommen -- Log: {}",
                         daemon_dir().join("xvfb.log").display()
@@ -1267,6 +1464,10 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
             }
 
             envs.push(("DISPLAY", display.clone()));
+            // Ein explizit angeforderter Fenstermodus gewinnt immer gegen
+            // geerbte Headless-Einstellungen.
+            env_remove.push("OXYD_HEADLESS");
+            env_remove.push("OXYD_VIEWPORT");
             // Der virtuelle Screen ist X11 -- sonst gewinnt Wayland aus der
             // Session und das Fenster landet auf dem echten Desktop.
             env_remove.push("WAYLAND_DISPLAY");
@@ -1290,7 +1491,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     } else {
         browser_args.push("--ozone-platform=headless".into());
     }
-    let pid = spawn_detached(
+    let pid = match spawn_detached(
         &bundle.join("oxyd.exe").display().to_string(),
         &browser_args,
         Some(&bundle),
@@ -1301,8 +1502,19 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         } else {
             "browser.log"
         }),
-    )?;
-    std::fs::write(daemon_dir().join("browser.pid"), pid.to_string()).ok();
+    ) {
+        Ok(pid) => pid,
+        Err(error) => {
+            stop_spawned_xvfb(&daemon_dir().join("xvfb.pid"), xvfb_pid);
+            return Err(error);
+        }
+    };
+    if let Err(error) = register_process(&browser_pid_file, pid) {
+        terminate(pid);
+        forget_process(&browser_pid_file);
+        stop_spawned_xvfb(&daemon_dir().join("xvfb.pid"), xvfb_pid);
+        return Err(format!("Browser-Identität: {error}"));
+    }
 
     // Auf CDP warten.
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -1310,12 +1522,9 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         std::thread::sleep(Duration::from_millis(150));
     }
     if !cdp_ready(port) {
-        terminate(pid);
-        let _ = std::fs::remove_file(daemon_dir().join("browser.pid"));
-        if let Some(xvfb_pid) = xvfb_pid {
-            terminate(xvfb_pid);
-            let _ = std::fs::remove_file(daemon_dir().join("xvfb.pid"));
-        }
+        terminate_confirmed(pid, &browser_pid_file);
+        forget_process(&browser_pid_file);
+        stop_spawned_xvfb(&daemon_dir().join("xvfb.pid"), xvfb_pid);
         let logfile = daemon_dir().join(if private {
             "session.log"
         } else {
@@ -1382,8 +1591,25 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
 fn cmd_down(port: u16) -> Result<(), String> {
     let dir = daemon_dir();
     let mut stopped = Vec::new();
+    let browser_pid_file = dir.join("browser.pid");
+    let xvfb_pid_file = dir.join("xvfb.pid");
 
-    if !read_pid(&dir.join("browser.pid")).is_some_and(process_alive) && cdp_ready(port) {
+    if let Some(pid) = read_pid(&browser_pid_file)
+        && process_alive(pid)
+        && !process_matches_file(&browser_pid_file, pid)
+    {
+        return Err(
+            "Browser-Prozessidentität stimmt nicht; kein Signal und kein CDP-Zugriff"
+                .into(),
+        );
+    }
+    if let Some(pid) = read_pid(&xvfb_pid_file)
+        && process_alive(pid)
+        && !process_matches_file(&xvfb_pid_file, pid)
+    {
+        return Err("Xvfb-Prozessidentität stimmt nicht; kein Signal gesendet".into());
+    }
+    if !read_pid(&browser_pid_file).is_some_and(process_alive) && cdp_ready(port) {
         return Err("Kein eigener Oxyd-Daemon für diesen CDP-Port".into());
     }
     if let Ok(saved) = std::fs::read_to_string(dir.join("port.txt")) {
@@ -1409,23 +1635,29 @@ fn cmd_down(port: u16) -> Result<(), String> {
         }
         stopped.push("Browser (via CDP)".into());
     }
-    if let Some(pid) = read_pid(&dir.join("browser.pid")) {
+    if let Some(pid) = read_pid(&browser_pid_file) {
         let deadline = Instant::now() + Duration::from_secs(3);
         while process_alive(pid) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(100));
         }
         if process_alive(pid) {
-            terminate(pid);
+            if !process_matches_file(&browser_pid_file, pid) {
+                return Err("Browser-Prozessidentität hat sich verändert".into());
+            }
+            terminate_confirmed(pid, &browser_pid_file);
             stopped.push(format!("Browser (pid {pid})"));
         }
-        let _ = std::fs::remove_file(dir.join("browser.pid"));
+        forget_process(&browser_pid_file);
     }
-    if let Some(pid) = read_pid(&dir.join("xvfb.pid")) {
+    if let Some(pid) = read_pid(&xvfb_pid_file) {
         if process_alive(pid) {
-            terminate(pid);
+            if !process_matches_file(&xvfb_pid_file, pid) {
+                return Err("Xvfb-Prozessidentität hat sich verändert".into());
+            }
+            terminate_confirmed(pid, &xvfb_pid_file);
             stopped.push(format!("Xvfb (pid {pid})"));
         }
-        let _ = std::fs::remove_file(dir.join("xvfb.pid"));
+        forget_process(&xvfb_pid_file);
     }
     let _ = std::fs::remove_file(dir.join("tor-status"));
     let _ = std::fs::remove_file(dir.join("mode.txt"));
@@ -1501,7 +1733,7 @@ Eingabe
 
 Global
   --port <port>   CDP-Port (Default 9222 oder OXYD_AGENT_PORT)
-  --page <id>     Tab (ID-Prefix oder Titel-Teilstring); Default: letzter Tab
+  --page <id>     Tab (eindeutiges ID-Prefix/Titel-Teilstring); Default: letzter Tab
 
 Beispiele
   oxyd-cli up --url about:blank
@@ -1510,4 +1742,108 @@ Beispiele
   oxyd-cli shot shots/wiki.png
 "##
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        bundle_candidates, identity_matches, navigation_load_matches, process_identity,
+        same_display, select_explicit_target, take_opt,
+    };
+    use serde_json::{Value, json};
+    use std::path::Path;
+
+    #[test]
+    fn bundle_candidates_include_the_debian_installation() {
+        assert!(
+            bundle_candidates()
+                .iter()
+                .any(|path| path == Path::new("/usr/lib/oxyd"))
+        );
+    }
+
+    #[test]
+    fn options_require_one_nonempty_value() {
+        let mut missing = vec!["read".to_owned(), "--selector".to_owned()];
+        assert!(take_opt(&mut missing, "--selector").is_err());
+
+        let mut next_option = vec!["--profile".to_owned(), "--private".to_owned()];
+        assert!(take_opt(&mut next_option, "--profile").is_err());
+
+        let mut empty = vec!["--page=".to_owned()];
+        assert!(take_opt(&mut empty, "--page").is_err());
+
+        let mut explicit_hyphen = vec!["--page=--titel".to_owned()];
+        assert_eq!(
+            take_opt(&mut explicit_hyphen, "--page").unwrap(),
+            Some("--titel".into())
+        );
+
+        let mut duplicate = vec![
+            "--page".to_owned(),
+            "one".to_owned(),
+            "--page=two".to_owned(),
+        ];
+        assert!(take_opt(&mut duplicate, "--page").is_err());
+
+        let mut valid = vec![
+            "read".to_owned(),
+            "--selector".to_owned(),
+            "main".to_owned(),
+        ];
+        assert_eq!(take_opt(&mut valid, "--selector").unwrap(), Some("main".into()));
+        assert_eq!(valid, ["read"]);
+    }
+
+    fn page(id: &str, title: &str) -> Value {
+        json!({"id": id, "title": title, "type": "page"})
+    }
+
+    #[test]
+    fn explicit_target_must_be_unambiguous() {
+        let pages = vec![page("abcdef", "Suche"), page("abc123", "Suche")];
+        assert!(select_explicit_target(&pages, "Suche").is_err());
+        assert!(select_explicit_target(&pages, "abc").is_err());
+        assert_eq!(
+            select_explicit_target(&pages, "abc123").unwrap()["id"],
+            "abc123"
+        );
+        let pages = vec![page("one", "Einzigartig"), page("two", "Suche")];
+        assert_eq!(
+            select_explicit_target(&pages, "Einzig").unwrap()["id"],
+            "one"
+        );
+    }
+
+    #[test]
+    fn lifecycle_load_is_bound_to_the_new_loader() {
+        let old = json!({"params": {"loaderId": "old", "name": "load"}});
+        let current = json!({"params": {"loaderId": "new", "name": "load"}});
+        let early = json!({"params": {"loaderId": "new", "name": "init"}});
+        assert!(!navigation_load_matches(&old, "new"));
+        assert!(navigation_load_matches(&current, "new"));
+        assert!(!navigation_load_matches(&early, "new"));
+    }
+
+    #[test]
+    fn display_aliases_name_the_same_x_server() {
+        assert!(same_display(":0", ":0.0"));
+        assert!(same_display("unix:0", ":0.0"));
+        assert!(!same_display(":0", ":1"));
+        assert!(same_display(":99", ":99.0"));
+    }
+
+    #[test]
+    fn process_identity_detects_pid_reuse_and_reboots() {
+        let current = process_identity(std::process::id()).unwrap();
+        assert!(identity_matches(&current, &current));
+
+        let mut reused = current.clone();
+        reused["start_time"] = json!(0);
+        assert!(!identity_matches(&current, &reused));
+
+        let mut rebooted = current.clone();
+        rebooted["boot_id"] = json!("another-boot");
+        assert!(!identity_matches(&current, &rebooted));
+    }
 }

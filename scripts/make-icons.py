@@ -13,9 +13,10 @@ Zusaetzlich zeichnet das Skript die kleinen Statussymbole ``lock``,
 Aufruf:
     python3 scripts/make-icons.py
 
-Voraussetzung: Pillow (``pip install pillow``).
+Voraussetzungen: Pillow und rsvg-convert (librsvg).
 """
 from pathlib import Path
+import subprocess
 
 ICONS = Path(__file__).resolve().parents[1] / "oxyd" / "resources" / "icons"
 LINE_ICONS = ["back", "forward", "home", "menu", "new", "reload", "star", "tabs", "stop"]
@@ -91,11 +92,16 @@ def main() -> None:
     except ImportError:
         raise SystemExit("Pillow fehlt: pip install pillow")
 
+    for size, name in [(32, "oxyd"), (128, "oxyd-app")]:
+        subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size),
+                        ICONS / "oxyd.svg", "-o", ICONS / f"{name}.png"], check=True)
     draw_stop()
     draw_lock(SUCCESS, "lock")
     draw_lock(DANGER, "lock_off", open_shackle=True)
     print("stop.png, lock.png, lock_off.png")
     derive_light_variants()
+    draw_lock((47, 125, 79), "light/lock")
+    draw_lock((192, 57, 43), "light/lock_off", open_shackle=True)
 
 
 if __name__ == "__main__":

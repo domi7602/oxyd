@@ -14,10 +14,10 @@
   }
   :root.light {
     color-scheme:light;
-    --accent:#b4572f; --glow:180 87 47;
-    --bg:#f3f4f6; --bg-top:#ffffff;
-    --field:#00000008; --field-border:#0000001f; --field-focus:#0000000d;
-    --text:#1c1e22; --muted:#5d6470;
+    --accent:#b84e20; --glow:184 78 32;
+    --bg:#eff2f6; --bg-top:#ffffff;
+    --field:#fff; --field-border:#dce2ea; --field-focus:#fff;
+    --text:#202833; --muted:#566477;
   }
   :root.cool { --accent:#97c5eb; --glow:70 138 194 }
   :root.light.cool { --accent:#1f6fb2; --glow:31 111 178 }
@@ -42,19 +42,55 @@
   input { flex:1; min-width:0; border:none; background:none; outline:none; color:var(--text); font:16px system-ui; caret-color:var(--accent) }
   button { width:36px; height:36px; display:grid; place-items:center; border:0; border-radius:50%; cursor:pointer; color:var(--accent); background:rgb(var(--glow) / .14) }
   button:hover { background:rgb(var(--glow) / .28) }
-  :root.blank form { display:none }
+  .brand { display:none }
+  .light body {
+    background:radial-gradient(ellipse 75% 65% at 20% 110%,rgb(var(--glow) / .09),transparent),
+               linear-gradient(160deg,var(--bg-top),var(--bg));
+  }
+  .light main { margin-bottom:8vh }
+  .light .brand {
+    display:flex; align-items:center; justify-content:center; gap:12px;
+    margin-bottom:30px; color:var(--text); font:650 42px/1 system-ui; letter-spacing:-.05em;
+  }
+  .brand svg { width:44px; height:44px; color:var(--accent); stroke:none }
+  .light form {
+    margin:0; width:min(600px,92vw); border-radius:32px;
+    box-shadow:0 2px 6px #20283308,0 12px 32px #2028330d;
+    transition:border-color .18s,box-shadow .18s;
+  }
+  .light form:focus-within {
+    border-color:var(--accent);
+    box-shadow:0 0 0 4px rgb(var(--glow) / .1),0 12px 32px #20283312;
+  }
+  .light input::placeholder { color:var(--muted); opacity:1 }
+  .light button { flex:none; width:40px; height:40px; background:var(--accent); color:white }
+  .light button:hover { filter:brightness(.9) }
+  .light button:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+  @media (max-height:300px) { .light .brand { display:none } }
+  @media (prefers-reduced-motion:reduce) { body,form,.light form { transition:none } }
+  :root.blank main { display:none }
 </style>
+<main>
+<div class="brand">
+  <svg viewBox="0 0 128 128" aria-hidden="true">
+    <path d="M64 19 109 64 64 109 19 64Z" stroke="currentColor" stroke-width="9"/>
+    <path d="M64 39 89 64 64 89 39 64Z" fill="currentColor"/>
+  </svg>
+  Oxyd
+</div>
 <form autocomplete="off" role="search">
   <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
   <input id="q" aria-label="Suche oder Adresse" spellcheck="false">
   <button aria-label="Öffnen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
 </form>
+</main>
 <script>
   const input = document.getElementById('q');
   let prefs;
   function applyPreferences() {
     prefs = new URLSearchParams(location.hash.slice(1));
     const light = prefs.has('light');
+    input.placeholder = light ? 'Suche oder Adresse' : '';
     document.documentElement.classList.toggle('light', light);
     document.documentElement.classList.toggle('dark', !light);
     document.documentElement.classList.toggle('tor', prefs.has('tor'));

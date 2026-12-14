@@ -1,6 +1,7 @@
 """Local integration test for the built Linux bundle and release CLI."""
 from contextlib import ExitStack
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
 import os
 from pathlib import Path
 import signal
@@ -61,6 +62,12 @@ def main():
             return port
 
         normal = start('--profile', 'test', '--url', url)
+        anonymous = start('--url', url)
+        cli(anonymous, 'eval', 'localStorage.k="agent";document.cookie="a=agent;Max-Age=3600"')
+        cli(anonymous, 'down')
+        cli(anonymous, 'up', '--url', url)
+        assert cli(anonymous, 'eval', 'document.cookie || localStorage.k || "empty"') == 'empty'
+        cli(anonymous, 'down')
         private = start('--private', '--url', url)
         tor = start('--tor')
         cli(normal, 'eval', 'localStorage.k="normal";document.cookie="a=normal"')
@@ -131,7 +138,32 @@ def main():
             time.sleep(.1)
         cli(private, 'down')
         assert not list(tmp.glob('oxyd-*')), 'Temporary profile left behind'
-        print('OK: private storage, restart, onion policy, SOCKS routing, proxy failure, WebRTC, crash cleanup')
+
+        # A stale PID file must never terminate an unrelated process whose PID
+        # has been reused. Starting a new daemon may replace the stale record.
+        stale_port = free_port()
+        daemon = tmp / '.cache/oxyd/instances' / stale_port / 'daemon'
+        daemon.mkdir(parents=True)
+        sleeper = subprocess.Popen(['sleep', '30'])
+        try:
+            (daemon / 'browser.pid').write_text(str(sleeper.pid))
+            identity = {
+                'version': 1,
+                'pid': sleeper.pid,
+                'start_time': 0,
+                'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+            }
+            (daemon / 'browser.identity.json').write_text(json.dumps(identity))
+            cli(stale_port, 'down', fail=True)
+            assert sleeper.poll() is None, 'down killed a reused PID'
+            cli(stale_port, 'up', '--url', url)
+            assert sleeper.poll() is None, 'up killed a reused PID'
+            cli(stale_port, 'down')
+            assert sleeper.poll() is None, 'down killed the wrong process'
+        finally:
+            sleeper.terminate()
+            sleeper.wait()
+        print('OK: private storage, Tor, crash cleanup and stale PID protection')
 
 
 if __name__ == '__main__':

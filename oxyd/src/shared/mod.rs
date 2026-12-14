@@ -46,6 +46,31 @@ pub fn load_cef() -> Library {
     library
 }
 
+/// Positional argument passed by a desktop launcher or the command line.
+/// Search terms still belong in the address bar, not in process arguments.
+pub fn positional_url(value: &str) -> Option<String> {
+    if value.starts_with('-') || value.chars().any(char::is_control) {
+        return None;
+    }
+    if let Ok(url) = url::Url::parse(value) {
+        return matches!(url.scheme(), "http" | "https" | "file" | "about")
+            .then(|| url.to_string());
+    }
+
+    let path = std::path::PathBuf::from(value);
+    if !path.is_absolute() && !path.exists() {
+        return None;
+    }
+    let path = if path.is_absolute() {
+        path
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    url::Url::from_file_path(path)
+        .ok()
+        .map(|url| url.to_string())
+}
+
 /// Headless (windowless OSR) gewuenscht? Per OXYD_HEADLESS=1 oder --headless.
 /// Wird auch vom CLI gesetzt; der Browser Prozess bekommt dann
 /// --ozone-platform=headless und rendert ohne X-Fenster.
@@ -54,6 +79,13 @@ pub fn headless_requested(cmd_line: &CommandLine) -> bool {
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false);
     from_env || cmd_line.has_switch(Some(&CefString::from("headless"))) != 0
+}
+
+/// Einheitliche Erkennung in CEF-Callbacks. Dort ist die globale
+/// Kommandozeile verfügbar und `--headless` muss genauso wirken wie das
+/// Umgebungsflag. `OXYD_HEADLESS=0` bedeutet ausdrücklich Desktopmodus.
+pub fn headless_active() -> bool {
+    command_line_get_global().is_some_and(|command_line| headless_requested(&command_line))
 }
 
 #[allow(dead_code)]
@@ -77,30 +109,24 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         return;
     }
 
+    session::init_profile(cmd_line);
     let mut app = simple_app::SimpleApp::new();
 
-    // Eigener Cache-Pfad statt CEF-Default (behebt die root_cache_path-Warnung)
-    let mut cache_dir = std::env::var("HOME")
-        .map(|h| format!("{h}/.cache/oxyd"))
-        .unwrap_or_else(|_| "/tmp/oxyd-cache".to_string());
-    let mut profile_path = String::new();
-    if let Some(root) = session::root() {
-        cache_dir = root.join("cef").to_string_lossy().into_owned();
-    } else if let Some(name) = std::env::var_os("OXYD_PROFILE") {
-        let name = name.to_str().expect("Invalid OXYD_PROFILE");
-        assert!(
-            !name.is_empty()
-                && name.len() <= 64
-                && name
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')),
-            "Invalid OXYD_PROFILE"
-        );
+    // Auch bei leerem cache_path kann CEF Default/ unter root_cache_path
+    // anlegen. Ein unbenannter Agent braucht deshalb einen eigenen Cache.
+    let temporary;
+    let cache_dir = if let Some(root) = session::root() {
+        root.join("cef")
+    } else if let Some(name) = session::profile() {
         let home = std::env::var("HOME").expect("Profile requires HOME");
         assert!(std::path::Path::new(&home).is_absolute());
-        cache_dir = format!("{home}/.local/share/oxyd/profiles/{name}");
-        profile_path = cache_dir.clone();
-    }
+        std::path::Path::new(&home)
+            .join(".local/share/oxyd/profiles")
+            .join(name)
+    } else {
+        temporary = session::temporary().expect("Temporäres Agentenprofil");
+        temporary.cef_path()
+    };
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true);
     #[cfg(unix)]
@@ -108,15 +134,20 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     dirs.create(&cache_dir)
         .expect("Cannot create Oxyd cache directory");
 
+    let cache_dir = cache_dir.to_str().expect("Invalid cache path");
     let settings = Settings {
         no_sandbox: !cfg!(feature = "sandbox") as _,
-        root_cache_path: CefString::from(cache_dir.as_str()),
-        cache_path: CefString::from(profile_path.as_str()),
-        background_color: if headless_requested(cmd_line) {
-            0xffff_ffff
+        root_cache_path: CefString::from(cache_dir),
+        cache_path: CefString::from(if session::profile().is_some() {
+            cache_dir
         } else {
-            theme::palette().window
-        },
+            ""
+        }),
+        persist_session_cookies: (session::profile().is_some() && chrome::persist_session_cookies())
+            as i32,
+        // Seiten ohne eigene Hintergrundfarbe rechnen mit einer weißen Fläche.
+        // Das Fenster-Theme darf den Kontrast ihres Textes nicht verändern.
+        background_color: 0xffff_ffff,
         windowless_rendering_enabled: headless_requested(cmd_line) as _,
         ..Default::default()
     };
@@ -136,4 +167,30 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     run_message_loop();
 
     shutdown();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::positional_url;
+
+    #[test]
+    fn positional_arguments_accept_uris_and_file_paths() {
+        assert_eq!(
+            positional_url("https://example.com"),
+            Some("https://example.com/".to_owned())
+        );
+        assert_eq!(positional_url("about:blank"), Some("about:blank".to_owned()));
+        assert_eq!(
+            positional_url("/tmp/Oxyd Test.html"),
+            Some("file:///tmp/Oxyd%20Test.html".to_owned())
+        );
+    }
+
+    #[test]
+    fn positional_arguments_reject_searches_and_active_content() {
+        assert_eq!(positional_url("example.com"), None);
+        assert_eq!(positional_url("Was ist Oxyd?"), None);
+        assert_eq!(positional_url("javascript:alert(1)"), None);
+        assert_eq!(positional_url("--headless"), None);
+    }
 }

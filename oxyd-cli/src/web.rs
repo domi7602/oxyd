@@ -131,7 +131,7 @@ pub(super) fn run(
     let target = pick_target(port, page.as_deref())?;
     let mut cdp = Cdp::connect(&target)?;
     if cmd == "extract" {
-        let max = take_opt(&mut args, "--max-chars")
+        let max = take_opt(&mut args, "--max-chars")?
             .unwrap_or_else(|| "20000".into())
             .parse::<u32>()
             .map_err(|_| "Ungültiges Textlimit")?;
@@ -191,8 +191,8 @@ pub(super) fn run(
         }
         return Ok(());
     }
-    let role = take_opt(&mut args, "--role");
-    let name = take_opt(&mut args, "--name");
+    let role = take_opt(&mut args, "--role")?;
+    let name = take_opt(&mut args, "--name")?;
     if cmd == "snapshot" {
         if !args.is_empty() {
             return Err("Nutzung: snapshot [--role R] [--name N]".into());
@@ -204,8 +204,8 @@ pub(super) fn run(
         println!("{}", json!({"page":target["id"],"elements":items}));
         return Ok(());
     }
-    let selector = take_opt(&mut args, "--selector");
-    let timeout = take_opt(&mut args, "--timeout-ms")
+    let selector = take_opt(&mut args, "--selector")?;
+    let timeout = take_opt(&mut args, "--timeout-ms")?
         .unwrap_or_else(|| "5000".into())
         .parse::<u32>()
         .map_err(|_| "Ungültiger Timeout")?;

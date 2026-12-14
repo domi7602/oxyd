@@ -13,6 +13,7 @@ import socket
 import subprocess
 import tempfile
 import threading
+import time
 
 ROOT = Path(__file__).resolve().parents[1]
 CLI = ROOT / 'target/release/oxyd-cli'
@@ -108,8 +109,26 @@ def main():
             key: data[key] for key in legacy
         }, (legacy, data)
 
+        # Fehlende Werte duerfen niemals eine Standardaktion ausloesen.
+        cli(port, 'read', '--selector', fail=True)
+        cli(port, 'close', '--page', fail=True)
+        assert len(cli(port, 'list').splitlines()) == 1
+
+        # Eine Fragmentnavigation bleibt im selben Dokument und hat kein
+        # load-Ereignis. Sie darf deshalb nicht auf das 30s-Timeout laufen.
+        started = time.monotonic()
+        assert cli(port, 'goto', url + '#abschnitt') == url + '#abschnitt'
+        assert time.monotonic() - started < 5
+
+        # Zwei gleich betitelte Tabs sind keine eindeutige Zielangabe.
+        cli(port, 'new', url)
+        assert len(cli(port, 'list').splitlines()) == 2
+        cli(port, 'eval', 'document.title', '--page', 'Extraktions-Test', fail=True)
+        cli(port, 'close', '--page', fail=True)
+        assert len(cli(port, 'list').splitlines()) == 2
+
         cli(port, 'down')
-        print('OK: extract --json Schema, Metadaten, Filterung und Legacy-Ausgabe')
+        print('OK: extract, strikte Argumente, Fragmentnavigation und eindeutige Tabs')
 
 
 if __name__ == '__main__':

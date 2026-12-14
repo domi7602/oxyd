@@ -1,6 +1,54 @@
 use cef::*;
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
+// Chrome-Fenster (z.B. externe Links aus Einstellungen) ignorieren die
+// CEF-Hintergrundfarbe. Canvas folgt dem Farbschema des Dokuments.
+fn page_background(frame: &Frame) {
+    let url = CefString::from(&frame.url()).to_string();
+    if !["https://", "http://", "file://"]
+        .iter()
+        .any(|s| url.starts_with(s))
+    {
+        return;
+    }
+    let js = r#"(() => {
+        if (!document.body || document.contentType !== 'text/html') return;
+        for (const element of [document.documentElement, document.body]) {
+            const css = getComputedStyle(element);
+            if (css.backgroundColor !== 'rgba(0, 0, 0, 0)' || css.backgroundImage !== 'none') return;
+        }
+        const sheet = new CSSStyleSheet();
+        sheet.replaceSync('@layer oxydFallback { :where(html) { background-color: Canvas; } }');
+        document.adoptedStyleSheets.push(sheet);
+    })()"#;
+    frame.execute_java_script(Some(&CefString::from(js)), None, 0);
+}
+
+// Nur die eingebauten Verwaltungsseiten, niemals Webseiten oder Erweiterungsinhalte.
+fn brand_manager(frame: &Frame) {
+    if frame.is_main() == 0 {
+        return;
+    }
+    let url = CefString::from(&frame.url()).to_string();
+    let Some(path) = url.strip_prefix("chrome://") else {
+        return;
+    };
+    if !matches!(
+        path.split('/').next(),
+        Some("settings" | "extensions" | "password-manager" | "downloads" | "history")
+    ) {
+        return;
+    }
+    let script = include_str!("../../../resources/managers.js").replace(
+        "OXYD_LOGO",
+        &get_data_uri(
+            include_bytes!("../../../resources/icons/oxyd.svg"),
+            "image/svg+xml",
+        ),
+    );
+    frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+}
+
 fn get_data_uri(data: &[u8], mime_type: &str) -> String {
     let data = CefString::from(&base64_encode(Some(data)));
     let uri = CefString::from(&uriencode(Some(&data), 0)).to_string();
@@ -29,8 +77,64 @@ fn platform_show_window(_browser: Option<&mut Browser>) {
 
 static SIMPLE_HANDLER_INSTANCE: OnceLock<Weak<Mutex<SimpleHandler>>> = OnceLock::new();
 
+wrap_completion_callback! {
+    struct CookiesFlushed;
+    impl CompletionCallback {
+        fn on_complete(&self) {
+            if let Some(handler) = SimpleHandler::instance() {
+                if !handler.lock().expect("SimpleHandler").browser_list.is_empty() {
+                    return;
+                }
+            }
+            quit_message_loop();
+        }
+    }
+}
+
+fn flush_and_quit() {
+    if cookie_manager_get_global_manager(None)
+        .is_some_and(|manager| manager.flush_store(Some(&mut CookiesFlushed::new())) != 0)
+    {
+        return;
+    }
+    eprintln!("Oxyd: Cookie-Speicher beim Beenden nicht erreichbar.");
+    quit_message_loop();
+}
+
+// Auch bei leerem Speicher gibt CEF den Visitor frei, ohne visit aufzurufen.
+// Erst danach stehen alle Löschaufträge vor dem Flush in der Warteschlange.
+struct AfterVisit;
+impl Drop for AfterVisit {
+    fn drop(&mut self) {
+        post_task(ThreadId::UI, Some(&mut FinishClose::new()));
+    }
+}
+
+wrap_task! {
+    struct FinishClose;
+    impl Task {
+        fn execute(&self) {
+            flush_and_quit();
+        }
+    }
+}
+
+wrap_cookie_visitor! {
+    struct RemoveSessionCookies { _done: Arc<AfterVisit>, }
+    impl CookieVisitor {
+        fn visit(&self, cookie: Option<&Cookie>, _count: i32, _total: i32,
+                 delete: Option<&mut i32>) -> i32 {
+            if let (Some(cookie), Some(delete)) = (cookie, delete) {
+                *delete = (cookie.has_expires == 0) as i32;
+            }
+            1
+        }
+    }
+}
+
 pub struct SimpleHandler {
     is_alloy_style: bool,
+    started_with_session_cookies: bool,
     browser_list: Vec<Browser>,
     is_closing: bool,
     weak_self: Weak<Mutex<Self>>,
@@ -51,6 +155,7 @@ impl SimpleHandler {
 
             Mutex::new(Self {
                 is_alloy_style,
+                started_with_session_cookies: super::chrome::persist_session_cookies(),
                 browser_list: Vec::new(),
                 is_closing: false,
                 weak_self: weak.clone(),
@@ -145,8 +250,23 @@ impl SimpleHandler {
         }
 
         if self.browser_list.is_empty() {
-            // All browser windows have closed. Quit the application message loop.
-            quit_message_loop();
+            // CEF bestätigt den Schreibvorgang asynchron auf dem UI-Thread.
+            if super::session::profile().is_none() {
+                quit_message_loop();
+                return;
+            }
+            // Bei Abwahl würde CEF die zuvor gespeicherten Sitzungscookies
+            // beim nächsten Start noch ein letztes Mal wiederherstellen.
+            if self.started_with_session_cookies && !super::chrome::persist_session_cookies() {
+                if let Some(manager) = cookie_manager_get_global_manager(None) {
+                    let mut visitor = RemoveSessionCookies::new(Arc::new(AfterVisit));
+                    if manager.visit_all_cookies(Some(&mut visitor)) == 0 {
+                        eprintln!("Oxyd: Sitzungscookies konnten nicht entfernt werden.");
+                    }
+                    return;
+                }
+            }
+            flush_and_quit();
         }
     }
 
@@ -312,7 +432,7 @@ wrap_client! {
 
     impl Client {
         fn download_handler(&self)->Option<DownloadHandler>{
-            if std::env::var_os("OXYD_HEADLESS").is_some(){return None;}
+            if super::headless_active(){return None;}
             Some(DesktopDownloads::new())
         }
         fn request_handler(&self) -> Option<RequestHandler> {
@@ -333,10 +453,7 @@ wrap_client! {
 
         fn render_handler(&self) -> Option<RenderHandler> {
             // Nur im windowless Modus relevant; fuer Fenster-Browser None.
-            if !std::env::var("OXYD_HEADLESS")
-                .map(|v| !v.is_empty() && v != "0")
-                .unwrap_or(false)
-            {
+            if !super::headless_active() {
                 return None;
             }
             let (width, height) = headless_viewport();
@@ -426,6 +543,14 @@ wrap_load_handler! {
         ) {
             if let Some(browser) = browser.as_ref() {
                 super::chrome::set_loading(browser, false);
+            }
+            if let Some(frame) = frame.as_ref() {
+                brand_manager(frame);
+                if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
+                    if host.runtime_style() == RuntimeStyle::CHROME && frame.is_main() != 0 {
+                        page_background(frame);
+                    }
+                }
             }
             super::adblock::inject_cosmetic(browser, frame);
         }

@@ -47,6 +47,7 @@ fn shipped_lists_block_known_trackers() {
                 .filter_map(Result::ok)
                 .map(|e| e.path())
                 .filter(|p| p.extension().is_some_and(|x| x == "txt"))
+                .filter(|p| p.file_name().is_none_or(|name| name != "allow.txt"))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();

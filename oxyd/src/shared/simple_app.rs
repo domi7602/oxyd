@@ -3,6 +3,27 @@ use std::cell::RefCell;
 
 use super::simple_handler::*;
 
+fn collect_startup_urls(
+    explicit: String,
+    arguments: impl IntoIterator<Item = String>,
+) -> Vec<String> {
+    let mut urls = Vec::new();
+    if !explicit.is_empty() {
+        urls.push(explicit);
+    }
+    for argument in arguments {
+        if argument.starts_with('-') {
+            continue;
+        }
+        if let Some(url) = super::positional_url(&argument)
+            && !urls.contains(&url)
+        {
+            urls.push(url);
+        }
+    }
+    urls
+}
+
 wrap_window_delegate! {
     struct SimpleWindowDelegate {
         browser_view: RefCell<Option<BrowserView>>,
@@ -10,6 +31,7 @@ wrap_window_delegate! {
         initial_show_state: ShowState,
         // Only the main window gets a toolbar and tabs.
         start_url: Option<String>,
+        additional_urls: Vec<String>,
     }
 
     impl ViewDelegate {
@@ -50,10 +72,14 @@ wrap_window_delegate! {
                 return;
             };
 
+            super::icons::set_window_icons(window);
             if let Some(start_url) = &self.start_url {
                 // Eigene UI: Toolbar oben, BrowserView darunter.
                 super::chrome::build_ui(window, browser_view, start_url);
                 self.browser_view.take();
+                for url in &self.additional_urls {
+                    super::chrome::new_tab(url);
+                }
             } else {
                 let mut view = View::from(browser_view);
                 window.add_child_view(Some(&mut view));
@@ -160,6 +186,7 @@ wrap_browser_view_delegate! {
                 self.runtime_style,
                 ShowState::NORMAL,
                 None,
+                Vec::new(),
             );
             window_create_top_level(Some(&mut window_delegate));
 
@@ -270,27 +297,26 @@ wrap_browser_process_handler! {
             // Specify CEF browser settings here.
             let settings = BrowserSettings {
                 windowless_frame_rate: if headless { 30 } else { 0 },
-                // Opaque fallback for pages without an explicit canvas color.
-                // Headless bleibt weiss (Agenten-Screenshots), Desktop folgt
-                // dem Theme.
-                background_color: if headless {
-                    0xffff_ffff
-                } else {
-                    super::theme::palette().window
-                },
+                // Windowless CEF would otherwise enable transparent painting.
+                background_color: if headless { 0xffff_ffff } else { 0 },
                 ..Default::default()
             };
 
-            // Eigene Startseite, wenn keine --url angegeben wurde.
-            let url = CefString::from(&command_line.switch_value(Some(&CefString::from("url"))))
-                .to_string();
-            let start_url = if url.is_empty() {
-                super::chrome::home_url()
-            } else {
-                url
-            };
-            let url = CefString::from(start_url.as_str());
-
+            // --url bleibt kompatibel. Desktop-Launcher uebergeben ihre URIs
+            // dagegen positional; jede weitere URL wird ein eigener Tab.
+            let explicit = CefString::from(
+                &command_line.switch_value(Some(&CefString::from("url"))),
+            )
+            .to_string();
+            let arguments = std::env::args_os()
+                .skip(1)
+                .filter_map(|argument| argument.into_string().ok());
+            let mut urls = collect_startup_urls(explicit, arguments);
+            if urls.is_empty() {
+                urls.push(super::chrome::home_url());
+            }
+            let start_url = urls.remove(0);
+            let additional_urls = urls;
 
             // Windowless (OSR): kein Fenster, Rendering ueber den RenderHandler.
             // Der laeuft ohne WM und kann weder docken noch Fokus stehlen.
@@ -301,16 +327,19 @@ wrap_browser_process_handler! {
                     ..Default::default()
                 };
                 let mut client = self.default_client();
-                browser_host_create_browser(
-                    Some(&window_info),
-                    client.as_mut(),
-                    Some(&url),
-                    Some(&settings),
-                    None,
-                    None,
-                );
+                for url in std::iter::once(&start_url).chain(additional_urls.iter()) {
+                    browser_host_create_browser(
+                        Some(&window_info),
+                        client.as_mut(),
+                        Some(&CefString::from(url.as_str())),
+                        Some(&settings),
+                        None,
+                        None,
+                    );
+                }
             } else if use_views {
                 // Create the BrowserView.
+                let url = CefString::from(start_url.as_str());
                 let mut client = self.default_client();
                 let mut delegate = SimpleBrowserViewDelegate::new(RuntimeStyle::ALLOY);
                 let browser_view = browser_view_create(
@@ -339,6 +368,7 @@ wrap_browser_process_handler! {
                     RuntimeStyle::ALLOY,
                     initial_show_state,
                     Some(start_url),
+                    additional_urls,
                 );
                 window_create_top_level(Some(&mut delegate));
             } else {
@@ -352,14 +382,16 @@ wrap_browser_process_handler! {
                 let window_info = window_info.set_as_popup(Default::default(), "cefsimple");
 
                 let mut client = self.default_client();
-                browser_host_create_browser(
-                    Some(&window_info),
-                    client.as_mut(),
-                    Some(&url),
-                    Some(&settings),
-                    None,
-                    None,
-                );
+                for url in std::iter::once(&start_url).chain(additional_urls.iter()) {
+                    browser_host_create_browser(
+                        Some(&window_info),
+                        client.as_mut(),
+                        Some(&CefString::from(url.as_str())),
+                        Some(&settings),
+                        None,
+                        None,
+                    );
+                }
             }
         }
 
@@ -387,6 +419,7 @@ pub fn manager(host: &BrowserHost, url: &str) {
         RuntimeStyle::CHROME,
         ShowState::NORMAL,
         None,
+        Vec::new(),
     );
     window_create_top_level(Some(&mut window));
 }
@@ -409,6 +442,35 @@ pub fn new_window(host: &BrowserHost) {
         RuntimeStyle::ALLOY,
         ShowState::NORMAL,
         Some(url),
+        Vec::new(),
     );
     window_create_top_level(Some(&mut window));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::collect_startup_urls;
+
+    #[test]
+    fn startup_urls_preserve_explicit_url_and_collect_desktop_arguments() {
+        let urls = collect_startup_urls(
+            "https://first.example/".to_owned(),
+            [
+                "--private".to_owned(),
+                "https://second.example/".to_owned(),
+                "/tmp/Oxyd Test.html".to_owned(),
+                "https://first.example/".to_owned(),
+                "example.com".to_owned(),
+                "javascript:alert(1)".to_owned(),
+            ],
+        );
+        assert_eq!(
+            urls,
+            [
+                "https://first.example/",
+                "https://second.example/",
+                "file:///tmp/Oxyd%20Test.html",
+            ]
+        );
+    }
 }

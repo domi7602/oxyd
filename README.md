@@ -8,7 +8,7 @@ Ein eigener Browser für Linux: Rust, CEF und Chromium 158.
 - **Private Fenster** mit eigenem Prozess und temporärem Profil
 - **Tor-Modus** ohne Systemdienst, inklusive Snowflake-Brücke
 - **Agenten-Steuerung** über das DevTools-Protokoll, headless per Default
-- Keine Telemetrie, keine Cloud, kein Branding auf der Startseite
+- Keine Telemetrie, keine Cloud, auf Wunsch eine leere Startseite
 
 Status: Alltagstauglich auf Ubuntu/GNOME (Wayland und X11), aber jung.
 
@@ -22,6 +22,10 @@ Fertige Pakete liegen unter [Releases](https://github.com/domi7602/oxyd/releases
 sudo apt install ./oxyd_<version>_amd64.deb
 oxyd
 ```
+
+`oxyd https://example.com` öffnet eine Adresse direkt. Mehrere positionale
+HTTP(S)-URIs werden als Tabs geöffnet; Dateipfade und `file://`-Adressen
+funktionieren ebenfalls. Das gilt auch für Links aus dem Desktop.
 
 Das Paket installiert nach `/usr/lib/oxyd`, setzt das setuid-Bit für den
 Sandbox-Helfer und legt einen Menüeintrag an. Deinstallieren mit
@@ -47,9 +51,21 @@ cargo run --bin bundle-cef-app -- oxyd -o target/bundle --release
 
 ## Profile und Headless-Webanwendungen
 
-Ein benanntes Profil speichert Local Storage und dauerhafte Cookies unter
-`~/.local/share/oxyd/profiles/<name>`. Ohne Profil bleibt der Webspeicher
-flüchtig. Pro CLI-Daemon ist ein Profil aktiv; zum Wechsel erst `down`.
+Desktop-Symbol, `oxyd` und `./target/bundle/oxyd.exe` verwenden dasselbe
+Profil `default`. Benannte Profile speichern Local Storage und dauerhafte
+Cookies unter `~/.local/share/oxyd/profiles/<name>`. Beim Schließen des letzten
+Fensters wartet Oxyd auf das Schreiben des Cookie-Speichers.
+
+**… → Sitzungscookies behalten (ab nächstem Start)** ist standardmäßig aus.
+Zum Aktivieren die Option einschalten, Oxyd vollständig schließen und erst
+nach dem Neustart anmelden. Die Option gilt für alle Websites im Profil.
+Beim Abschalten entfernt Oxyd beim normalen Beenden die Sitzungscookies.
+Dauerhafte Cookies bleiben bis zur Löschung oder ihrem Ablauf erhalten.
+Abgelaufene oder serverseitig widerrufene Logins kann Oxyd nicht erneuern.
+
+Agentenstarts (CLI, Headless oder Debug-Port) ohne explizites Profil
+verwenden einen eigenen temporären Webspeicher. Pro CLI-Daemon ist ein Profil
+aktiv; zum Wechsel erst `down`.
 Profilnamen: 1–64 ASCII-Buchstaben, Ziffern, Bindestrich oder Unterstrich.
 
 Für eine manuelle Anmeldung das Bundle im Desktop-Terminal starten:
@@ -68,6 +84,10 @@ oxyd-cli snapshot
 oxyd-cli extract --max-chars 4000
 oxyd-cli down
 ```
+
+Den lokalen Neustarttest startet `python3 tests/login.py` mit Xvfb und
+xdotool. `OXYD_BUNDLE` wählt das Test-Bundle, optional
+`OXYD_PREVIOUS_BUNDLE` die Vorgängerversion für den ersten Login.
 
 Ob der Anbieter die Anmeldung akzeptiert und beibehält, entscheidet der
 Dienst. Ein Profil gewährt dem Agenten Zugriff auf alle darin angemeldeten
@@ -230,7 +250,8 @@ den Host in `filters/allow.txt`.
 
 Aktiv in normalen **und** privaten Fenstern. Im Tor-Modus bleibt der Blocker
 aus: zusätzliche Filtermuster würden nur eine weitere Erkennungsfläche bieten.
-Private Sitzungen lesen die Listen, schreiben aber keine Sitzungsdaten.
+Private Sitzungen lesen die Listen. Ihre Seiten-Ausnahmen gelten nur für die
+jeweilige private Sitzung und werden nicht in `allow.txt` gespeichert.
 Komplett abschalten: `OXYD_NO_ADBLOCK=1 oxyd.exe`.
 
 Kosmetische Filter (leere Werbeplätze ausblenden) laufen über einen kurzen
@@ -263,14 +284,21 @@ Ein normaler Start (`./target/bundle/oxyd.exe`) öffnet das eigene Fenster:
   dauerhaft sichtbarer Werbeblocker-Zähler in der Toolbar.
 - Neu laden wird während des Ladens zum Stopp-Button.
 - Strg+T öffnet einen Tab, Strg+Tab wechselt, Strg+W schließt und Strg+L fokussiert die Adresse.
-- Stern oder Strg+D schaltet das Lesezeichen um, Strg+Umschalt+B die Lesezeichenleiste.
+- Die Lesezeichenleiste bleibt auch ohne Einträge sichtbar. Mit Strg+L die
+  Adresse markieren und in die Leiste ziehen. Ein Klick auf den Titel öffnet
+  die Seite, das × daneben entfernt das Lesezeichen. Stern oder Strg+D
+  schaltet das Lesezeichen für die aktuelle Seite um.
 - **…** enthält Startseiten- und Sucheinstellungen, im Standardmodus auch die Erweiterungen.
 - Links mit `target=_blank` und Webseiten-Pop-ups öffnen sich als Tabs mit Adressleiste.
 
 Die Oberfläche folgt dem Systemthema (Hell/Dunkel), erkannt über `gsettings`
 bzw. die GTK-Konfiguration. Mit `OXYD_THEME=light` oder `OXYD_THEME=dark`
-lässt es sich erzwingen. Die Icon-Varianten für den Hell-Modus erzeugt
-`python3 scripts/make-icons.py`.
+lässt es sich erzwingen. Die Fenster- und Toolbar-Icons erzeugt
+`python3 scripts/make-icons.py` mit Pillow und `rsvg-convert`.
+
+Die integrierten Verwaltungsseiten verwenden das Oxyd-Logo. Angaben zur
+Browser-Engine und den Lizenzen stehen unter „Über Oxyd“. Der Web Store
+verlinkt weiterhin auf den externen Chrome Web Store von Google.
 
 Die CLI zeigt die UI auf Wunsch auf einem virtuellen Display:
 `oxyd-cli up --xvfb` (dann z.B. per `ffmpeg -f x11grab` screenshotbar).
@@ -310,7 +338,8 @@ target/release/oxyd-cli down
 - Fenster gibt es nur auf einem virtuellen Display: `up --xvfb` (Xvfb `:99`,
   unsichtbar). `--size 1280x800x24` setzt den Screen.
 - Der aktuelle Tab wird in `~/.cache/oxyd/cli-state.json` gemerkt; mit
-  `--page <id|titel>` wählt man gezielt einen anderen.
+  `--page <id|titel>` wählt man gezielt einen anderen. ID-Präfix oder
+  Titel-Teilstring müssen eindeutig sein; eine vollständige ID gewinnt immer.
 - Logs + PIDs: `~/.cache/oxyd/daemon/`.
 
 Manuell headless starten (ohne CLI):
