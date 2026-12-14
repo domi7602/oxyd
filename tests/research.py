@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 from urllib.parse import parse_qs, urlsplit
@@ -145,7 +146,7 @@ def stop(env, port):
         pass
 
 
-def research_run(base):
+def research_run(base, run_number):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, HOME=tmp, XDG_RUNTIME_DIR=tmp)
         env.pop('DISPLAY', None)
@@ -165,7 +166,16 @@ def research_run(base):
             assert any(item.get('name') == 'Suche' for item in snapshot['elements']), snapshot
 
             cli(env, port, 'fill', '--role', 'searchbox', '--name', 'Suche', 'VS Code Linux', '--enter')
-            cli(env, port, 'wait', '--selector', '#query', '--timeout-ms', '10000')
+            try:
+                cli(env, port, 'wait', '--selector', '#query', '--timeout-ms', '10000')
+            except AssertionError:
+                if os.environ.get('OXYD_TEST_VERBOSE'):
+                    print(
+                        f'Durchlauf {run_number}: '
+                        + cli(env, port, 'eval', 'JSON.stringify({url:location.href,q:document.querySelector("#q")?.value,ready:document.readyState})')[0],
+                        file=sys.stderr,
+                    )
+                raise
 
             search = json.loads(cli(env, port, 'extract', '--json')[0])
             assert 'Ubuntu 20.04 wird offiziell unterstützt.' in search['text'], search
@@ -272,8 +282,8 @@ def main():
         threading.Thread(target=site.serve_forever, daemon=True).start()
         stack.callback(site.shutdown)
         base = f'http://127.0.0.1:{site.server_port}'
-        for _ in range(args.runs):
-            research_run(base)
+        for run_number in range(1, args.runs + 1):
+            research_run(base, run_number)
 
     print(f'OK: belegbare Recherche ({args.runs} headless-Durchlaeufe)')
 

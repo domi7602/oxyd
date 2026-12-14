@@ -1061,6 +1061,10 @@ fn cmd_type(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<()
 fn insert(cdp: &mut Cdp, text: &str, enter: bool) -> Result<(), String> {
     cdp.request("Input.insertText", json!({ "text": text }))?;
     if enter {
+        // Der CDP-Response kann vor der abgeschlossenen Renderer-Verarbeitung
+        // des Textes ankommen. Ein kurzer Abstand verhindert, dass Enter den
+        // frisch eingefuegten Text noch nicht als Formularwert kennt.
+        std::thread::sleep(Duration::from_millis(50));
         for event_type in ["keyDown", "keyUp"] {
             let mut params = json!({
                 "type": event_type,

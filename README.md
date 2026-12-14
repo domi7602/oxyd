@@ -325,6 +325,8 @@ ausgelieferten Listen gegen bekannte Tracker (ohne Netzzugriff).
 Ein normaler Start (`./target/bundle/oxyd.exe`) öffnet das eigene Fenster:
 
 - Zurück, Vorwärts, Neu laden, Startseite, Adressleiste und kompaktes Tab-Menü.
+- Brave-ähnliche Omnibox: Vorschläge aus Verlauf, Lesezeichen und offenen Tabs
+  sowie direkte Suche/Adresse. Pfeiltasten wählen, Enter öffnet, Esc schließt.
 - Tab-Leiste mit Titel, Schließen-Button und „+" (sichtbar ab zwei Tabs).
 - Schloss-Symbol vor der Adressleiste (grün für HTTPS, rot für HTTP) und ein
   dauerhaft sichtbarer Werbeblocker-Zähler in der Toolbar.
@@ -337,6 +339,10 @@ Ein normaler Start (`./target/bundle/oxyd.exe`) öffnet das eigene Fenster:
   in allen offenen Fenstern desselben Profils aktualisiert.
 - **…** enthält Startseiten- und Sucheinstellungen, im Standardmodus auch die Erweiterungen.
 - Links mit `target=_blank` und Webseiten-Pop-ups öffnen sich als Tabs mit Adressleiste.
+
+Der Omnibox-Verlauf wird pro Profil in
+`~/.config/oxyd/<profil>.history.json` gespeichert. Private und Tor-Sitzungen
+speichern keinen Verlauf.
 
 Die Oberfläche folgt dem Systemthema (Hell/Dunkel), erkannt über `gsettings`
 bzw. die GTK-Konfiguration. Mit `OXYD_THEME=light` oder `OXYD_THEME=dark`

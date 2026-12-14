@@ -106,10 +106,11 @@ Filterwirkung und Ausnahmen.
 **Status: teilweise umgesetzt.** P0 und P1 aus `UI-PLAN.md` sind weitgehend
 fertig: Theme-System, Hell/Dunkel, Icon-Baseline, Tab-Leiste, Lade- und
 Pausier-Symbole sowie Synchronisierung von Lesezeichen und Ladezuständen.
+Die Omnibox bietet Vorschläge aus Verlauf, Lesezeichen und offenen Tabs mit
+Tastaturnavigation.
 
 Offen für spätere Meilensteine:
 
-- Adressvorschläge aus Verlauf und Lesezeichen mit Tastaturnavigation.
 - Ladebalken und aufgewertetes Tabs-Menü.
 - Favicons und Ziehen zum Umsortieren der Tab-Leiste.
 - Startseite mit Top-Seiten und „Zuletzt geschlossen“.

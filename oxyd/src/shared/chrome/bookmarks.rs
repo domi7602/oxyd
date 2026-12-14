@@ -29,6 +29,10 @@ fn load() -> io::Result<Entries> {
     }
 }
 
+pub(super) fn entries() -> Vec<(String, String)> {
+    load().unwrap_or_default()
+}
+
 fn allowed(url: &str) -> bool {
     ["https://", "http://", "file://"]
         .iter()

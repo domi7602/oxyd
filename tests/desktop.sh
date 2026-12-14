@@ -42,6 +42,16 @@ start
 url=http://127.0.0.1:$OXYD_AGENT_PORT/json
 journal=$root/.config/oxyd/test.session.json
 cli goto "$url/version"
+# Die Omnibox merkt sich besuchte HTTP(S)-Seiten im Profil.
+history=$root/.config/oxyd/test.history.json
+[[ -f $history ]]
+grep -Fq "$url/version" "$history"
+key ctrl+l
+xdotool type --clearmodifiers "$url/version"
+sleep .3
+key Down
+key Return
+[[ $(cli eval 'location.href') == "$url/version" ]]
 # Both windows start with an empty star. Add from the second window and
 # remove from the first without navigating or reloading it.
 bookmarks=$root/.config/oxyd/test.bookmarks.json
@@ -99,9 +109,11 @@ key alt+F4
 key alt+F4
 [[ ! -e "$journal" ]]
 wait "$pid"; unset pid
+history_before=$(sha256sum "$history")
 start --private
 cli goto "$url/version"
 [[ ! -e "$journal" ]]
+[[ $(sha256sum "$history") == "$history_before" ]]
 ! curl -s http://127.0.0.1:$OXYD_AGENT_PORT/json/list | grep -q 'js/background.js'
 key alt+F4
 wait "$pid"; unset pid

@@ -1,5 +1,6 @@
 //! One compact toolbar shared by all desktop tabs. CEF Views run on the UI thread.
 mod bookmarks;
+mod omnibox;
 mod recovery;
 use super::theme::{self, Mode};
 use cef::*;
@@ -179,6 +180,7 @@ struct Tab {
 
 struct Ui {
     bookmarks: bookmarks::Bar,
+    omnibox: omnibox::Omnibox,
     address: Textfield,
     home: LabelButton,
     reload: LabelButton,
@@ -214,11 +216,17 @@ fn display_url(url: &str) {
     if let Some(bar) = address() {
         bar.set_text(Some(&CefString::from(if is_home(url) { "" } else { url })));
     }
+    omnibox::hide();
 }
 
 pub fn update_address(browser: &Browser, url: &str) {
     if let Some((i, _, _)) = tab_position(browser.identifier()) {
-        UI.with_borrow_mut(|ui| ui.unwrap().tabs[i].url = url.to_owned());
+        let title = UI.with_borrow_mut(|ui| {
+            let ui = ui.unwrap();
+            ui.tabs[i].url = url.to_owned();
+            ui.tabs[i].title.clone()
+        });
+        omnibox::record(url, &title);
         recovery::checkpoint();
     }
     if active()
@@ -231,9 +239,9 @@ pub fn update_address(browser: &Browser, url: &str) {
 
 // Return false for a background tab so it cannot change the window title.
 pub fn update_title(browser: &Browser, title: &str) -> bool {
-    let active = UI.with_borrow_mut(|state| {
+    let (active, recorded) = UI.with_borrow_mut(|state| {
         let Some(ui) = state else {
-            return true;
+            return (true, None);
         };
         for (i, tab) in ui.tabs.iter_mut().enumerate() {
             if tab
@@ -242,12 +250,15 @@ pub fn update_title(browser: &Browser, title: &str) -> bool {
                 .is_some_and(|b| b.identifier() == browser.identifier())
             {
                 tab.title = title.to_string();
-                return i == ui.current;
+                return (i == ui.current, Some((tab.url.clone(), title.to_string())));
             }
         }
-        true
+        (true, None)
     });
     refresh_tabs();
+    if let Some((url, title)) = recorded {
+        omnibox::record(&url, &title);
+    }
     active
 }
 
@@ -501,8 +512,10 @@ pub fn clear(id: i32) {
 
 fn focus_address() {
     if let Some(bar) = address() {
+        let text = CefString::from(&bar.text()).to_string();
         bar.request_focus();
         bar.select_all(0);
+        omnibox::show_for_text(&text);
     }
 }
 
@@ -865,6 +878,35 @@ wrap_task! {
             // Nur, wenn der Fokus wirklich noch in der Adressleiste liegt.
             if self.textfield.has_focus() != 0 {
                 self.textfield.select_all(0);
+                let text = CefString::from(&self.textfield.text()).to_string();
+                omnibox::show_for_text(&text);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct UpdateSuggestions {
+        textfield: Textfield,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if self.textfield.has_focus() != 0 {
+                let text = CefString::from(&self.textfield.text()).to_string();
+                omnibox::show_for_text(&text);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct HideSuggestions;
+
+    impl Task {
+        fn execute(&self) {
+            if address().is_none_or(|field| field.has_focus() == 0) {
+                omnibox::hide();
             }
         }
     }
@@ -884,6 +926,13 @@ wrap_textfield_delegate! {
                 post_delayed_task(ThreadId::UI, Some(&mut task), 10);
             }
         }
+
+        fn on_blur(&self, _view: Option<&mut View>) {
+            // Ein Klick auf einen Vorschlag darf das Menue nicht vor dem
+            // Button-Event schliessen.
+            let mut task = HideSuggestions::new();
+            post_delayed_task(ThreadId::UI, Some(&mut task), 120);
+        }
     }
 
     impl TextfieldDelegate {
@@ -895,23 +944,47 @@ wrap_textfield_delegate! {
             let (Some(textfield), Some(event)) = (textfield, event) else {
                 return 0;
             };
-            if event.windows_key_code != 13 {
-                return 0;
-            }
             let is_down = event.type_ == KeyEventType::RAWKEYDOWN
                 || event.type_ == KeyEventType::KEYDOWN;
             if !is_down {
                 return 0;
             }
             let text = CefString::from(&textfield.text()).to_string();
-            let url = resolve_input(&text, &home_url());
-            let Some(view) = active() else { return 0 };
-            navigate(&view, &url);
-            // Fokus zurueck in die Seite: beim naechsten Klick in die
-            // Adressleiste greift on_focus wieder und markiert alles.
-            view.request_focus();
-            // Enter konsumieren, damit der Textfield nichts anderes tut.
-            1
+            match event.windows_key_code {
+                27 if omnibox::is_visible() => {
+                    omnibox::hide();
+                    return 1;
+                }
+                40 | 38 => {
+                    if !omnibox::is_visible() {
+                        omnibox::show_for_text(&text);
+                    }
+                    omnibox::move_selection(if event.windows_key_code == 40 { 1 } else { -1 });
+                    return 1;
+                }
+                13 => {
+                    let url = omnibox::selected_url()
+                        .unwrap_or_else(|| resolve_input(&text, &home_url()));
+                    omnibox::hide();
+                    let Some(view) = active() else { return 0 };
+                    navigate(&view, &url);
+                    // Fokus zurueck in die Seite: beim naechsten Klick in die
+                    // Adressleiste greift on_focus wieder und markiert alles.
+                    view.request_focus();
+                    return 1;
+                }
+                _ => {}
+            }
+            let mut task = UpdateSuggestions::new(textfield.clone());
+            post_task(ThreadId::UI, Some(&mut task));
+            0
+        }
+
+        fn on_after_user_action(&self, textfield: Option<&mut Textfield>) {
+            if let Some(textfield) = textfield {
+                let mut task = UpdateSuggestions::new(textfield.clone());
+                post_task(ThreadId::UI, Some(&mut task));
+            }
         }
     }
 }
@@ -1255,25 +1328,45 @@ fn toolbar() -> Option<Toolbar> {
     let home = icon!(Home, "Startseite", home);
     home.set_visible(PREFS.with_borrow(|p| (!p.hide_home) as i32));
 
-    // Sicherheitsindikator vor dem Adressfeld: nur fuer HTTP(S) sichtbar.
+    // Omnibox-Container: Sicherheitsicon und Adressfeld teilen sich eine
+    // ruhige Flaeche. Der Text bleibt natives CEF-Text, weil cef-rs 158 die
+    // Textfarbe auf Linux nicht verlaessig setzt.
+    let omnibox_panel = panel_create(None)?;
+    omnibox_panel.set_background_color(theme::palette().surface);
+    let omnibox_layout = omnibox_panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: theme::SPACE_XS,
+        inside_border_insets: Insets {
+            top: 2,
+            left: theme::SPACE_SM,
+            bottom: 2,
+            right: theme::SPACE_MD,
+        },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        ..Default::default()
+    }))?;
     let security = label_button_create(
         Some(&mut StatusButton::new(0)),
         Some(&CefString::from("")),
     )?;
-    security.set_minimum_size(Some(&theme::TOOLBAR_BUTTON));
+    security.set_minimum_size(Some(&Size {
+        width: 28,
+        height: 30,
+    }));
     security.set_focusable(0);
     set_security_image(&security, "");
-    panel.add_child_view(Some(&mut View::from(&security)));
-    // Das Adressfeld behält seine native CEF-Farben: cef-rs 158 setzt die
-    // Textfarbe eines Textfields nicht verlaesslich, und nur so bleiben
-    // Flaeche und Text in beiden Themen sicher lesbar. Eigenes Design siehe
-    // UI-PLAN (P2).
+    omnibox_panel.add_child_view(Some(&mut View::from(&security)));
+
     let address = textfield_create(Some(&mut AddressBarDelegate::new()))?;
+    address.set_background_color(theme::palette().surface);
     address.set_placeholder_text(Some(&CefString::from("Suche oder Adresse")));
     address.set_accessible_name(Some(&CefString::from("Adresse oder Suche")));
     let mut field = View::from(&address);
-    panel.add_child_view(Some(&mut field));
-    layout.set_flex_for_view(Some(&mut field), 1);
+    omnibox_panel.add_child_view(Some(&mut field));
+    omnibox_layout.set_flex_for_view(Some(&mut field), 1);
+    let mut omnibox_view = View::from(&omnibox_panel);
+    panel.add_child_view(Some(&mut omnibox_view));
+    layout.set_flex_for_view(Some(&mut omnibox_view), 1);
     if super::session::private() {
         let label = if super::session::tor() {
             "Tor"
@@ -1421,6 +1514,9 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     let Some(toolbar) = toolbar() else {
         return;
     };
+    let Some(omnibox) = omnibox::Omnibox::new(window, &toolbar.address) else {
+        return;
+    };
 
     // Tab-Leiste ueber der Adresszeile. Ausgeblendet, solange nur ein Tab
     // offen ist.
@@ -1468,6 +1564,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
             id,
             Ui {
                 bookmarks,
+                omnibox,
                 address: toolbar.address.clone(),
                 home: toolbar.home.clone(),
                 reload: toolbar.reload.clone(),

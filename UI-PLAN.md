@@ -125,8 +125,10 @@ Ziel: das größte strukturelle und visuelle Upgrade – deckt Roadmap-Abschnitt
 
 **Stand:** Teilweise umgesetzt (Dezember 2026) – Schloss-Indikator vor der
 Adressleiste (HTTPS grün, HTTP rot), dauerhafter Werbeblocker-Zähler, Reload
-wechselt während des Ladens zum Stopp-Button. Offen: Vorschläge-Dropdown,
-Ladebalken, Innengestaltung des Adressfelds (cef-rs-Grenze).
+wechselt während des Ladens zum Stopp-Button. Die Omnibox hat jetzt einen
+eigenen Flächencontainer und ein Vorschlags-Dropdown aus Verlauf,
+Lesezeichen und offenen Tabs inklusive Tastaturnavigation. Offen:
+Ladebalken, Favicon sowie Host-/Pfad-Hervorhebung im Textfeld (cef-rs-Grenze).
 
 - **Adressfeld-Design:** Favicon/Schloss links, Host in kräftigerer Farbe,
   Pfad gedämpft; Sicherheitsfarbe bei HTTP; Reload wird zum Stopp-Icon

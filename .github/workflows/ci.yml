@@ -49,6 +49,7 @@ jobs:
         run: |
           cargo build --release -p oxyd -p oxyd-cli
           cargo test -p oxyd-cli
+          cargo test -p oxyd --bin oxyd
           cargo clippy -p oxyd-cli --all-targets -- -D warnings
 
       - name: Headless-Testbundle
