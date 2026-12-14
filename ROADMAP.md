@@ -23,10 +23,12 @@ von VS Code offiziell, und welche Mindestversionen nennt Microsoft?“
    Trefferliste mit Titel, URL, Vorschautext und Herkunft.
 2. Relevante Originalquellen in getrennten Headless-Tabs öffnen. Den Inhalt
    lesen, weiterführenden Links folgen und bei Bedarf gezielt nachsuchen.
-3. Belegstellen mit finaler URL, Seitentitel, Abschnitt, kurzem Originaltext
-   und Abrufzeit über `oxyd-cli evidence --text "…" --json` erfassen. Das
-   versionierte Schema `oxyd.evidence.v1` enthält zusätzlich Sprache und
-   Kontext. Suchvorschauen dienen nur zur Auswahl.
+3. Belegstellen mit finaler URL, Seitentitel, DOM-basiertem Abschnitt, kurzem
+   Originaltext, Abrufzeit und SHA-256 des sichtbaren Quelltexts über
+   `oxyd-cli evidence --text "…" --json` erfassen. Das versionierte Schema
+   `oxyd.evidence.v2` enthält zusätzlich Sprache, Kontext und optionalen
+   Selektor. `results` liefert Suchtreffer als `oxyd.results.v1`.
+   Suchvorschauen dienen nur zur Auswahl.
 4. Der Agent ordnet Belege den Aussagen zu, unterscheidet offizielle
    Unterstützung von technischer Kompatibilität und benennt offene Punkte.
 
@@ -62,7 +64,8 @@ verdecktem, deaktiviertem oder mehrdeutigem Ziel entsteht kein falscher Klick.
 - `click` und `fill` verwenden dieselben Rollen und Namen; CSS-Selektoren
   bleiben als Alternative verfügbar.
 - Fehler sind eindeutig und werden als nicht gefunden, deaktiviert, verdeckt
-  oder mehrdeutig beschrieben.
+  oder mehrdeutig beschrieben. `--json-errors` liefert stabile Fehlercodes
+  für die automatische Auswertung.
 
 **Abnahme:** Ein Agent kann ein lokales Suchformular ohne Koordinaten oder
 eigenes JavaScript ausfüllen und das Ergebnis auslesen. Der Recherche-Test
@@ -113,6 +116,7 @@ Offen für spätere Meilensteine:
 
 ## 6 · Qualität und Release
 
-**Status: in Arbeit.** Der Recherche-Test ist Teil der CI. Danach folgen die
-übrigen Integrations- und Desktoptests sowie die Vorbereitung eines
+**Status: in Arbeit.** Die CI führt Recherche-, Extraktions-, Sitzungs-,
+Desktop- und Werbeblocker-Tests aus. Offen bleiben die vollständige
+Testabdeckung des Release-Workflows und die Vorbereitung eines
 v0.2-Releases.

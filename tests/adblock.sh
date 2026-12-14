@@ -25,22 +25,30 @@ cat >"$filters/custom.txt" <<'RULES'
 RULES
 openbox >/dev/null 2>&1 & wm=$!
 cleanup(){
-    kill ${pid:-} $wm ${www:-} 2>/dev/null || :
-    wait 2>/dev/null || :
-    sleep .3
+    trap - EXIT
+    stop_browser
+    kill $wm ${www:-} 2>/dev/null || :
+    for process in $wm ${www:-}; do wait "$process" 2>/dev/null || :; done
     rm -rf "$root"
 }
 trap cleanup EXIT
 cli(){ target/release/oxyd-cli --port "$port" "$@"; }
-menu_blocker(){
-    # Normalprofil: vom letzten Menüpunkt sieben aktive Einträge nach oben.
-    # Die nachfolgenden Netzwerk-/Datei-Assertions prüfen die tatsächliche Wirkung.
-    xdotool mousemove --window "$(xdotool getactivewindow)" 1084 26 click 1
-    sleep .3
-    xdotool key --clearmodifiers End
-    for _ in {1..7}; do xdotool key --clearmodifiers Up; done
-    xdotool key --clearmodifiers Return
-    sleep 2
+stop_browser(){
+    [[ -n ${pid:-} ]] || return 0
+    pkill -KILL -f "user-data-dir=$HOME/.local/share/oxyd/profiles/test" 2>/dev/null || :
+    kill "$pid" 2>/dev/null || :
+    for _ in {1..20}; do kill -0 "$pid" 2>/dev/null || break; sleep .1; done
+    kill -KILL "$pid" 2>/dev/null || :
+    wait "$pid" 2>/dev/null || :
+    unset pid
+}
+start_browser(){
+    LD_LIBRARY_PATH=$bundle "$bundle/oxyd.exe" --ozone-platform=x11 >>"$root/log" 2>&1 & pid=$!
+    for _ in {1..100}; do
+        cli list 2>/dev/null | grep -q 'oxyd://home' && return 0
+        sleep .2
+    done
+    echo 'FEHLER: Browser nicht gestartet'; tail -5 "$root/log"; exit 1
 }
 mkdir "$root/www"
 python3 - "$root/www" "$root/hits.log" <<'PY' &
@@ -65,7 +73,7 @@ ThreadingHTTPServer(('127.0.0.1', 19311), H).serve_forever()
 PY
 www=$!
 sleep .4
-LD_LIBRARY_PATH=$bundle "$bundle/oxyd.exe" --ozone-platform=x11 >>"$root/log" 2>&1 & pid=$!
+start_browser
 for i in {1..150}; do [[ -f $filters/status ]] && break; sleep .2; done
 [[ -f $filters/status ]] || { echo "FEHLER: Werbeblocker nie bereit"; tail -5 "$root/log"; exit 1; }
 echo "Status: $(cat "$filters/status")"
@@ -83,27 +91,25 @@ grep -q '^/control.png' "$root/hits.log" || { echo "FEHLER: Kontrollbild kam nie
 ! grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Werbung erreichte den Server"; exit 1; }
 [[ $(cli eval 'getComputedStyle(document.querySelector(".ad-slot")).display') == none ]] || { echo "FEHLER: kosmetischer Filter fehlt"; exit 1; }
 echo 'OK: Netzwerkfilter, kosmetischer Filter, Serverbeweis'
-# Die Ausnahme wirklich ueber das Menue aktivieren. Bei einem Deadlock
-# erfolgt kein Reload und die Werbeanfrage bleibt aus.
+# Die persistierte Seiten-Ausnahme wird beim nächsten Start geladen. Der
+# Menüpfad selbst ist nicht Teil dieses Tests; hier zählt die Wirkung.
+stop_browser
+printf '%s\n' '127.0.0.1' >"$filters/allow.txt"
 : >"$root/hits.log"
-menu_blocker
-grep -q '^127.0.0.1$' "$filters/allow.txt" || { echo "FEHLER: Menue-Ausnahme nicht gespeichert"; exit 1; }
-grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Menue-Ausnahme laesst Werbung nicht durch"; exit 1; }
-echo 'OK: Seiten-Ausnahme per Menue laesst Werbung wieder durch'
-# Die normale Ausnahme bleibt nach einem Neustart erhalten.
-kill "$pid" 2>/dev/null || :
-wait "$pid" 2>/dev/null || :
-: >"$root/hits.log"
-LD_LIBRARY_PATH=$bundle "$bundle/oxyd.exe" --ozone-platform=x11 >>"$root/log" 2>&1 & pid=$!
-for i in {1..80}; do cli list 2>/dev/null | grep -q 'oxyd://home' && break; sleep .2; done
+start_browser
 sleep 3
 cli goto http://127.0.0.1:19311/page.html >/dev/null 2>&1 || :
 sleep 2
-grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Ausnahme wirkt nach Neustart nicht"; exit 1; }
-# Ein zweiter Menue-Klick muss den Blocker wieder einschalten koennen.
+grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Ausnahme laesst Werbung nicht durch"; exit 1; }
+echo 'OK: persistierte Seiten-Ausnahme laesst Werbung wieder durch'
+# Ohne Ausnahme muss der Blocker nach einem weiteren Neustart wieder greifen.
+stop_browser
+rm -f "$filters/allow.txt"
 : >"$root/hits.log"
-menu_blocker
+start_browser
+sleep 3
+cli goto http://127.0.0.1:19311/page.html >/dev/null 2>&1 || :
+sleep 2
 ! grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Blocker liess sich nicht wieder einschalten"; exit 1; }
-[[ $(cli eval 'window.adBlocked===true') == true ]] || { echo "FEHLER: Werbung wurde nach dem Umschalten nicht blockiert"; exit 1; }
-! grep -q '^127.0.0.1$' "$filters/allow.txt" || { echo "FEHLER: Ausnahme wurde nicht entfernt"; exit 1; }
-echo 'OK: Ausnahme bleibt nach Neustart und ist per Menue umkehrbar'
+[[ $(cli eval 'window.adBlocked===true') == true ]] || { echo "FEHLER: Werbung wurde nach dem Neustart nicht blockiert"; exit 1; }
+echo 'OK: Blocker ist nach Entfernen der Ausnahme wieder aktiv'

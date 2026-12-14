@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config cmake \
+            build-essential pkg-config cmake curl xvfb openbox xdotool \
             libgtk-3-dev libnss3 libnspr4 libasound2t64 libgbm1 \
             libxkbcommon0 libx11-xcb1 libxcomposite1 libxdamage1 libxrandr2 \
             libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 \
@@ -49,6 +49,7 @@ jobs:
         run: |
           cargo build --release -p oxyd -p oxyd-cli
           cargo test -p oxyd-cli
+          cargo clippy -p oxyd-cli --all-targets -- -D warnings
 
       - name: Headless-Testbundle
         run: |
@@ -60,6 +61,18 @@ jobs:
 
       - name: Belegbare Recherche
         run: python3 tests/research.py --runs 20
+
+      - name: Extraktion und Tab-Auswahl
+        run: python3 tests/extract.py
+
+      - name: Sitzungen, Proxy und Crash-Aufräumen
+        run: python3 tests/sessions.py
+
+      - name: Desktop-Integration
+        run: bash tests/desktop.sh
+
+      - name: Werbeblocker-Integration
+        run: bash tests/adblock.sh
 
       - name: Werbeblocker-Engine gegen die echten Listen
         run: |

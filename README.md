@@ -115,26 +115,51 @@ ein versioniertes Schema (`oxyd.extract.v1`) aus: zusätzlich `retrieved_at`,
 `lang`, die Überschriftenliste (`headings`) und Quellenmetadaten (`meta`) mit
 Canonical-URL, Beschreibung, Open-Graph-Angaben und Veröffentlichungsdatum.
 
+### Suchtreffer strukturiert lesen
+
+`results` liest die aktuell geöffnete Suchseite und liefert JSON mit Rang,
+Titel, URL, Snippet, Suchanfrage und erkannter Suchmaschine:
+
+```sh
+oxyd-cli results --max-results 20
+```
+
+Das Schema `oxyd.results.v1` ist auch für lokale oder unbekannte
+Suchmaschinen nutzbar. Die Treffer bleiben nach Dokumentreihenfolge sortiert;
+doppelte URLs werden nur einmal ausgegeben.
+
 ### Belegstellen erfassen
 
 `evidence` macht aus einer geöffneten Quelle eine überprüfbare Belegstelle:
 
 ```sh
 oxyd-cli evidence --text "Ubuntu 22.04 und 24.04" --json
+oxyd-cli evidence --text "Ubuntu 22.04 und 24.04" --selector 'main' --json
 ```
 
-Das Zitat muss exakt und eindeutig im sichtbaren Hauptinhalt vorkommen.
-`--json` liefert das Schema `oxyd.evidence.v1` mit finaler URL, Seitentitel,
-Abrufzeit, Sprache, Abschnitt, Originalzitat und kurzem Kontext. Ohne `--json`
-steht das Zitat auf stdout; Quellenmetadaten gehen auf stderr. Fehlende
-Treffer (`not_found`) und mehrdeutige Zitate (`ambiguous`) sind Fehler und
-erzeugen keinen Beleg. Suchvorschauen allein sind daher keine Belegquelle:
-Erst die ursprüngliche Seite öffnen, dann `evidence` ausführen.
+Das Zitat muss eindeutig im sichtbaren Hauptinhalt vorkommen; Whitespace wird
+beim Vergleich normalisiert, ausgegeben wird das Originalzitat der Seite.
+`--json` liefert das Schema `oxyd.evidence.v2` mit finaler URL, Seitentitel,
+Abrufzeit, Sprache, DOM-basiertem Abschnitt, Originalzitat, Kontext, optionalem
+Selektor und SHA-256 des sichtbaren Quelltexts. Ohne `--json` steht das Zitat
+auf stdout; Quellenmetadaten und Hash gehen auf stderr.
+
+Fehlende Treffer (`not_found`), mehrdeutige Zitate (`ambiguous`), fehlende
+Selektoren (`selector_not_found`) und unsichtbare Inhalte (`no_content`)
+erzeugen keinen Beleg. Mit der globalen Option `--json-errors` werden Fehler
+als JSON mit stabiler `code` und `message` auf stderr ausgegeben:
+
+```sh
+oxyd-cli evidence --text "kein Treffer" --json-errors
+```
+
+Suchvorschauen allein sind keine Belegquelle: Erst die ursprüngliche Seite
+öffnen, dann `evidence` ausführen.
 
 Der deterministische Offline-Test `python3 tests/research.py --runs 20`
-prüft den vollständigen Ablauf: lokale Suche mit veraltetem Snippet, Öffnen
-und Lesen der Originalquelle, Redirect, verzögerten Inhalt sowie fehlende,
-mehrdeutige und versteckte Belege.
+prüft den vollständigen Ablauf: lokale Suche mit veraltetem Snippet,
+strukturierte Trefferliste, Öffnen und Lesen der Originalquelle, Redirect,
+verzögerten Inhalt sowie fehlende, mehrdeutige und versteckte Belege.
 
 ## Fenster und private Sitzungen (Linux)
 

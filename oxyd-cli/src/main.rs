@@ -18,9 +18,11 @@ use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
 mod evidence;
+mod results;
 mod web;
 
 static INSTANCE_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
+static JSON_ERRORS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 const DEFAULT_PORT: u16 = 9222;
 const DEFAULT_DISPLAY: &str = ":99";
 const DEFAULT_SCREEN: &str = "1280x800x24";
@@ -29,13 +31,57 @@ const READ_POLL: Duration = Duration::from_millis(500);
 
 fn main() {
     if let Err(err) = run() {
-        eprintln!("oxyd-cli: {err}");
+        if JSON_ERRORS.get().copied().unwrap_or(false) {
+            eprintln!(
+                "{}",
+                json!({"error": {"code": error_code(&err), "message": err}})
+            );
+        } else {
+            eprintln!("oxyd-cli: {err}");
+        }
         std::process::exit(1);
     }
 }
 
+fn error_code(message: &str) -> &'static str {
+    let lower = message.to_ascii_lowercase();
+    for code in [
+        "selector_not_found",
+        "not_found",
+        "no_content",
+        "no_results",
+        "ambiguous",
+        "invalid_argument",
+        "timeout",
+        "navigation_error",
+        "cdp_error",
+    ] {
+        if lower.contains(code) {
+            return code;
+        }
+    }
+    if lower.contains("zeitlimit") || lower.contains("timeout") {
+        return "timeout";
+    }
+    if lower.contains("mehrdeutig") {
+        return "ambiguous";
+    }
+    if lower.contains("nicht gefunden") || lower.contains("kein tab") {
+        return "not_found";
+    }
+    if lower.contains("ungültig") || lower.contains("ungueltig") || lower.contains("nutzung") {
+        return "invalid_argument";
+    }
+    if lower.contains("cdp") {
+        return "cdp_error";
+    }
+    "error"
+}
+
 fn run() -> Result<(), String> {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let json_errors = take_flag(&mut args, "--json-errors");
+    let _ = JSON_ERRORS.set(json_errors);
 
     // Globale Flags duerfen vor oder nach dem Befehl stehen.
     let mut port = std::env::var("OXYD_AGENT_PORT")
@@ -91,6 +137,7 @@ fn run() -> Result<(), String> {
         "type" => cmd_type(args, port, page),
         "snapshot" | "wait" | "fill" | "click" | "extract" => web::run(&cmd, args, port, page),
         "evidence" => evidence::run(args, port, page),
+        "results" => results::run(args, port, page),
         "eval" => cmd_eval(args, port, page),
         "close" => {
             no_positional(&args, "close")?;
@@ -180,6 +227,7 @@ fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
         )
     })?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let read_deadline = Instant::now() + Duration::from_secs(15);
 
     let request =
         format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
@@ -196,10 +244,10 @@ fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             break pos;
         }
-        match stream.read(&mut chunk) {
+        match read_retry(&mut stream, &mut chunk, read_deadline) {
             Ok(0) => return Err("HTTP-Verbindung ohne vollstaendigen Kopf geschlossen".into()),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) => return Err(format!("HTTP-Lesen fehlgeschlagen: {e}")),
+            Err(error) => return Err(error),
         }
     };
 
@@ -219,21 +267,53 @@ fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
 
     if let Some(len) = content_length {
         body.truncate(len);
-        if body.len() < len {
+        while body.len() < len {
             let mut rest = vec![0u8; len - body.len()];
-            stream
-                .read_exact(&mut rest)
-                .map_err(|e| format!("HTTP-Lesen fehlgeschlagen: {e}"))?;
+            match read_retry(&mut stream, &mut rest, read_deadline) {
+                Ok(0) => return Err("HTTP-Verbindung waehrend des Bodys geschlossen".into()),
+                Ok(n) => rest.truncate(n),
+                Err(error) => return Err(error),
+            }
             body.extend_from_slice(&rest);
         }
     } else {
-        let _ = stream.read_to_end(&mut body);
+        loop {
+            match read_retry(&mut stream, &mut chunk, read_deadline) {
+                Ok(0) => break,
+                Ok(n) => body.extend_from_slice(&chunk[..n]),
+                Err(error) => return Err(error),
+            }
+        }
         if head.contains("transfer-encoding: chunked") {
             body = dechunk(&body)?;
         }
     }
 
     Ok((status, body))
+}
+
+fn read_retry(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> Result<usize, String> {
+    loop {
+        match stream.read(buf) {
+            Ok(read) => return Ok(read),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(format!("HTTP-Lesen fehlgeschlagen: {error}"));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => return Err(format!("HTTP-Lesen fehlgeschlagen: {error}")),
+        }
+    }
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -396,13 +476,12 @@ fn pick_target(port: u16, explicit: Option<&str>) -> Result<Value, String> {
     if let Some(query) = explicit {
         return select_explicit_target(&pages, query);
     }
-    if let Some(saved) = load_state_page() {
-        if let Some(t) = pages
+    if let Some(saved) = load_state_page()
+        && let Some(t) = pages
             .iter()
             .find(|t| t.get("id").and_then(|v| v.as_str()) == Some(saved.as_str()))
-        {
-            return Ok(t.clone());
-        }
+    {
+        return Ok(t.clone());
     }
     Ok(pages.last().unwrap().clone())
 }
@@ -438,7 +517,7 @@ impl Cdp {
     fn send_raw(&mut self, value: &Value) -> Result<(), String> {
         let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
         self.ws
-            .send(Message::Text(text.into()))
+            .send(Message::Text(text))
             .map_err(|e| format!("WebSocket-Send fehlgeschlagen: {e}"))
     }
 
@@ -949,10 +1028,10 @@ fn cmd_shot(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<()
         .map_err(|e| format!("PNG-Decode fehlgeschlagen: {e}"))?;
 
     let path = PathBuf::from(&path);
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {parent:?}: {e}"))?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {parent:?}: {e}"))?;
     }
     std::fs::write(&path, &png).map_err(|e| format!("schreiben {path:?}: {e}"))?;
     println!("{}", path.display());
@@ -983,17 +1062,18 @@ fn insert(cdp: &mut Cdp, text: &str, enter: bool) -> Result<(), String> {
     cdp.request("Input.insertText", json!({ "text": text }))?;
     if enter {
         for event_type in ["keyDown", "keyUp"] {
-            cdp.request(
-                "Input.dispatchKeyEvent",
-                json!({
-                    "type": event_type,
-                    "key": "Enter",
-                    "text": if event_type == "keyDown" { "\r" } else { "" },
-                    "code": "Enter",
-                    "windowsVirtualKeyCode": 13,
-                    "nativeVirtualKeyCode": 13,
-                }),
-            )?;
+            let mut params = json!({
+                "type": event_type,
+                "key": "Enter",
+                "code": "Enter",
+                "windowsVirtualKeyCode": 13,
+                "nativeVirtualKeyCode": 13,
+            });
+            if event_type == "keyDown" {
+                params["text"] = json!("\r");
+                params["unmodifiedText"] = json!("\r");
+            }
+            cdp.request("Input.dispatchKeyEvent", params)?;
         }
     }
 
@@ -1318,15 +1398,14 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     if private && profile.is_some() {
         return Err("Private Sitzungen erlauben kein --profile".into());
     }
-    if let Some(name) = &profile {
-        if name.is_empty()
+    if let Some(name) = &profile
+        && (name.is_empty()
             || name.len() > 64
             || !name
                 .bytes()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
-        {
-            return Err("Profil: 1-64 Zeichen (a-z, A-Z, 0-9, _ oder -)".into());
-        }
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')))
+    {
+        return Err("Profil: 1-64 Zeichen (a-z, A-Z, 0-9, _ oder -)".into());
     }
     // Ohne --url zeigt oxyd seine eigene Startseite (oxyd://home).
     let url = take_opt(&mut args, "--url")?.map(|u| normalize_url(&u));
@@ -1419,18 +1498,15 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         env_remove.push("OXYD_PROFILE");
     }
     let mut xvfb_pid: Option<u32> = None;
-    let mode_label;
-    let window_desc;
 
-    match &mode {
+    let (mode_label, window_desc) = match &mode {
         UpMode::Headless { viewport } => {
             envs.push(("OXYD_HEADLESS", "1".into()));
             envs.push(("OXYD_VIEWPORT", viewport.clone()));
             // Garantiert kein Weg zur Desktop-Session.
             env_remove.push("DISPLAY");
             env_remove.push("WAYLAND_DISPLAY");
-            mode_label = format!("headless {viewport}");
-            window_desc = viewport.clone();
+            (format!("headless {viewport}"), viewport.clone())
         }
         UpMode::Windowed {
             display,
@@ -1484,10 +1560,9 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
             // Der virtuelle Screen ist X11 -- sonst gewinnt Wayland aus der
             // Session und das Fenster landet auf dem echten Desktop.
             env_remove.push("WAYLAND_DISPLAY");
-            mode_label = format!("fenster {display}");
-            window_desc = desc.clone();
+            (format!("fenster {display}"), desc.clone())
         }
-    }
+    };
 
     let mut browser_args = Vec::new();
     if tor {
@@ -1625,10 +1700,10 @@ fn cmd_down(port: u16) -> Result<(), String> {
     if !read_pid(&browser_pid_file).is_some_and(process_alive) && cdp_ready(port) {
         return Err("Kein eigener Oxyd-Daemon für diesen CDP-Port".into());
     }
-    if let Ok(saved) = std::fs::read_to_string(dir.join("port.txt")) {
-        if saved.trim() != port.to_string() {
-            return Err(format!("Daemon läuft auf Port {saved}; --port angeben"));
-        }
+    if let Ok(saved) = std::fs::read_to_string(dir.join("port.txt"))
+        && saved.trim() != port.to_string()
+    {
+        return Err(format!("Daemon läuft auf Port {saved}; --port angeben"));
     }
     if cdp_ready(port) {
         // CEF OSR exits its message loop when the last browser closes.
@@ -1695,7 +1770,7 @@ fn close_browser_via_cdp(port: u16) -> Result<(), String> {
     let (mut ws, _) = tungstenite::connect(url)
         .map_err(|e| format!("WebSocket-Verbindung fehlgeschlagen: {e}"))?;
     let _ = ws.send(Message::Text(
-        r#"{"id":1,"method":"Browser.close"}"#.to_string().into(),
+        r#"{"id":1,"method":"Browser.close"}"#.to_string(),
     ));
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
@@ -1736,7 +1811,8 @@ Seite
   oxyd-cli eval <javascript>
   oxyd-cli snapshot [--role <rolle>] [--name <exakt>]
   oxyd-cli extract [--max-chars N] [--json]
-  oxyd-cli evidence --text <zitat> [--json]
+  oxyd-cli results [--max-results N] [--json]
+  oxyd-cli evidence --text <zitat> [--selector <css>] [--json]
   oxyd-cli wait --selector <css> [--timeout-ms 5000]
 
 Eingabe
@@ -1748,6 +1824,7 @@ Eingabe
 Global
   --port <port>   CDP-Port (Default 9222 oder OXYD_AGENT_PORT)
   --page <id>     Tab (eindeutiges ID-Prefix/Titel-Teilstring); Default: letzter Tab
+  --json-errors   Fehler als JSON mit code und message auf stderr
 
 Beispiele
   oxyd-cli up --url about:blank
@@ -1762,11 +1839,20 @@ Beispiele
 #[cfg(test)]
 mod tests {
     use super::{
-        bundle_candidates, identity_matches, navigation_load_matches, process_identity,
+        bundle_candidates, error_code, identity_matches, navigation_load_matches, process_identity,
         same_display, select_explicit_target, take_opt,
     };
     use serde_json::{Value, json};
     use std::path::Path;
+
+    #[test]
+    fn json_error_codes_are_stable() {
+        assert_eq!(error_code("evidence: not_found: Zitat fehlt"), "not_found");
+        assert_eq!(error_code("evidence: ambiguous: 2 Treffer"), "ambiguous");
+        assert_eq!(error_code("results: invalid_argument: Grenze"), "invalid_argument");
+        assert_eq!(error_code("CDP Runtime.evaluate: Timeout"), "timeout");
+        assert_eq!(error_code("unbekannter Fehler"), "error");
+    }
 
     #[test]
     fn bundle_candidates_include_the_debian_installation() {

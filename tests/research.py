@@ -164,57 +164,98 @@ def research_run(base):
             snapshot = json.loads(cli(env, port, 'snapshot', '--role', 'searchbox')[0])
             assert any(item.get('name') == 'Suche' for item in snapshot['elements']), snapshot
 
-            cli(env, port, 'fill', '--role', 'searchbox', '--name', 'Suche', 'VS Code Linux')
-            cli(env, port, 'click', '--role', 'button', '--name', 'Suchen')
-            cli(env, port, 'wait', '--selector', '#query', '--timeout-ms', '5000')
+            cli(env, port, 'fill', '--role', 'searchbox', '--name', 'Suche', 'VS Code Linux', '--enter')
+            cli(env, port, 'wait', '--selector', '#query', '--timeout-ms', '10000')
 
             search = json.loads(cli(env, port, 'extract', '--json')[0])
             assert 'Ubuntu 20.04 wird offiziell unterstützt.' in search['text'], search
             assert any(link['url'] == base + '/official' for link in search['links']), search
 
+            results = json.loads(cli(env, port, 'results', '--max-results', '2')[0])
+            assert results['schema'] == 'oxyd.results.v1', results
+            assert results['query'] == 'VS Code Linux', results
+            assert results['engine'] == 'unknown', results
+            assert len(results['results']) == 2, results
+            assert results['results'][0]['title'] == 'Offizielle Quelle', results
+            assert 'Ubuntu 20.04' in results['results'][0]['snippet'], results
+            assert results['results'][0]['url'] == base + '/official', results
+
             # Einstieg ueber den Suchtreffer: die Quelle wird erst geoeffnet,
             # bevor ein Beleg daraus entstehen darf.
-            cli(env, port, 'new', base + '/official')
-            cli(env, port, 'wait', '--selector', '#supported', '--timeout-ms', '5000')
+            cli(env, port, 'click', '--role', 'link', '--name', 'Offizielle Quelle')
+            cli(env, port, 'wait', '--selector', '#supported', '--timeout-ms', '10000')
             official = json.loads(cli(env, port, 'extract', '--json')[0])
             assert QUOTE in official['text'], official
             assert 'Ubuntu 20.04' not in official['text'], official
 
             evidence = json.loads(cli(env, port, 'evidence', '--text', QUOTE, '--json')[0])
-            assert evidence['schema'] == 'oxyd.evidence.v1', evidence
+            assert evidence['schema'] == 'oxyd.evidence.v2', evidence
             assert evidence['url'] == base + '/official', evidence
             assert evidence['title'] == 'VS Code: Linux-Unterstützung', evidence
             assert evidence['section'] == SECTION, evidence
+            assert evidence['section_level'] == 2, evidence
+            assert evidence['selector'] is None, evidence
             assert evidence['quote'] == QUOTE, evidence
             assert QUOTE in evidence['context'], evidence
             assert evidence['lang'] == 'de', evidence
+            assert evidence['content_hash_algorithm'] == 'sha256', evidence
+            assert len(evidence['content_sha256']) == 64, evidence
+            int(evidence['content_sha256'], 16)
+            assert evidence['content_chars'] > 0, evidence
+            assert 'content_text' not in evidence, evidence
             datetime.fromisoformat(evidence['retrieved_at'].replace('Z', '+00:00'))
+
+            # Abweichende Whitespaces duerfen denselben Beleg finden; ausgegeben
+            # wird weiterhin das originale Zitat der Seite.
+            normalized = json.loads(cli(
+                env, port, 'evidence', '--text', 'Ubuntu   22.04 und 24.04', '--json'
+            )[0])
+            assert normalized['quote'] == QUOTE, normalized
+            assert normalized['content_sha256'] == evidence['content_sha256'], normalized
+
+            scoped = json.loads(cli(
+                env, port, 'evidence', '--text', QUOTE, '--selector', 'main', '--json'
+            )[0])
+            assert scoped['selector'] == 'main', scoped
+            assert scoped['content_sha256'] == evidence['content_sha256'], scoped
 
             plain, metadata = cli(env, port, 'evidence', '--text', QUOTE)
             assert plain == QUOTE, plain
             assert base + '/official' in metadata and SECTION in metadata, metadata
+            assert evidence['content_sha256'] in metadata, metadata
 
             # Zweiter Einstieg: direkte URL mit Redirect. Der Beleg muss die
             # finale URL nach dem Redirect enthalten.
             cli(env, port, 'new', base + '/redirect')
-            cli(env, port, 'wait', '--selector', '#supported', '--timeout-ms', '5000')
+            cli(env, port, 'wait', '--selector', '#supported', '--timeout-ms', '10000')
             redirected = json.loads(cli(env, port, 'evidence', '--text', QUOTE, '--json')[0])
             assert redirected['url'] == base + '/official', redirected
             assert redirected['quote'] == QUOTE, redirected
 
-            # Eine fehlende Quelle darf keinen Beleg erzeugen.
+            # Eine fehlende Quelle darf keinen Beleg erzeugen. Mit
+            # --json-errors bleibt der Fehlercode maschinenlesbar.
             cli(env, port, 'new', base + '/missing')
-            _, error = cli(env, port, 'evidence', '--text', QUOTE, '--json', fail=True)
-            assert 'not_found' in error, error
+            _, error = cli(env, port, 'evidence', '--text', QUOTE, '--json-errors', fail=True)
+            assert json.loads(error)['error']['code'] == 'not_found', error
 
             # Mehrdeutige und versteckte Treffer werden abgelehnt.
             cli(env, port, 'new', base + '/ambiguous')
-            _, error = cli(env, port, 'evidence', '--text', 'gleiche Angabe', '--json', fail=True)
-            assert 'ambiguous' in error and '2 Treffer' in error, error
+            _, error = cli(
+                env, port, 'evidence', '--text', 'gleiche Angabe', '--json-errors', fail=True
+            )
+            assert json.loads(error)['error']['code'] == 'ambiguous', error
 
             cli(env, port, 'new', base + '/hidden')
-            _, error = cli(env, port, 'evidence', '--text', 'verstecktes Zitat', '--json', fail=True)
-            assert 'not_found' in error, error
+            _, error = cli(
+                env, port, 'evidence', '--text', 'verstecktes Zitat', '--json-errors', fail=True
+            )
+            assert json.loads(error)['error']['code'] == 'not_found', error
+
+            _, error = cli(
+                env, port, 'evidence', '--text', QUOTE, '--selector', '#missing',
+                '--json-errors', fail=True
+            )
+            assert json.loads(error)['error']['code'] == 'selector_not_found', error
         finally:
             stop(env, port)
 

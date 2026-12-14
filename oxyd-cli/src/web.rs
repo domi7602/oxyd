@@ -78,6 +78,20 @@ const PROBE: &str = r#"function(action) {
     return root.activeElement===el || 'Fokus verloren';
 }"#;
 
+fn transient_cdp_error(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    [
+        "could not find node with given id",
+        "cannot find context with specified id",
+        "execution context was destroyed",
+        "inspected target navigated or closed",
+        "no frame for given id",
+        "target closed",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
+}
+
 fn probe(
     cdp: &mut Cdp,
     cmd: &str,
@@ -233,13 +247,24 @@ pub(super) fn run(
     }
     let deadline = Instant::now() + Duration::from_millis(timeout.into());
     loop {
-        let result = probe(
+        let result = match probe(
             &mut cdp,
             cmd,
             selector.as_deref(),
             role.as_deref(),
             name.as_deref(),
-        )?;
+        ) {
+            Ok(result) => result,
+            Err(error) if transient_cdp_error(&error) => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return Err(error);
+                }
+                std::thread::sleep(left.min(Duration::from_millis(150)));
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if let Some(reason) = result.as_str() {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -258,5 +283,24 @@ pub(super) fn run(
             "wait" if result == true => Ok(()),
             _ => Err("Element nicht verfügbar".into()),
         };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::transient_cdp_error;
+
+    #[test]
+    fn navigation_races_are_retryable() {
+        assert!(transient_cdp_error(
+            "CDP DOM.querySelectorAll: Could not find node with given id"
+        ));
+        assert!(transient_cdp_error(
+            "CDP Runtime.callFunctionOn: Execution context was destroyed"
+        ));
+        assert!(!transient_cdp_error("Mehrdeutig: 2 Treffer"));
+        assert!(!transient_cdp_error(
+            "CDP DOM.querySelectorAll: Invalid selector"
+        ));
     }
 }
