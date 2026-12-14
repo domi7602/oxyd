@@ -7,6 +7,7 @@ use std::io;
 type Entries = Vec<(String, String)>; // (title, URL)
 const DROP_WIDTH: i32 = 160;
 
+#[derive(Clone)]
 pub(super) struct Bar {
     pub panel: Panel,
     layout: BoxLayout,
@@ -236,11 +237,17 @@ pub(super) fn sync_preferences() {
 }
 
 fn change(edit: impl FnOnce(&mut Entries)) -> io::Result<()> {
-    // Don't overwrite a damaged or unreadable file.
-    let mut entries = load()?;
-    edit(&mut entries);
     let path = path()?;
     std::fs::create_dir_all(path.parent().unwrap())?;
+    // Lock a stable inode: the JSON file itself is replaced on each edit.
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path.with_extension("lock"))?;
+    lock.lock()?;
+    let mut entries = load()?;
+    edit(&mut entries);
     let temp = path.with_extension("tmp");
     let mut options = std::fs::OpenOptions::new();
     options.create(true).truncate(true).write(true);
@@ -250,13 +257,23 @@ fn change(edit: impl FnOnce(&mut Entries)) -> io::Result<()> {
     serde_json::to_writer_pretty(&mut file, &entries)?;
     file.sync_all()?;
     std::fs::rename(temp, path)?;
-    UI.with_borrow_mut(|state| {
-        if let Some(ui) = state {
-            ui.bookmarks.entries = entries;
-            ui.bookmarks.rebuild();
-        }
+    drop(lock);
+    // CEF layout callbacks can re-enter the window registry.
+    let bars = super::WINDOWS.with_borrow_mut(|windows| {
+        windows
+            .iter_mut()
+            .map(|(&id, ui)| {
+                ui.bookmarks.entries.clone_from(&entries);
+                (id, ui.bookmarks.clone())
+            })
+            .collect::<Vec<_>>()
     });
-    sync_preferences();
+    for (id, bar) in bars {
+        super::in_window(id, || {
+            bar.rebuild();
+            sync_preferences();
+        });
+    }
     Ok(())
 }
 
@@ -266,7 +283,11 @@ pub(super) fn toggle() {
     if !allowed(&url) {
         return;
     }
-    save(url, current_title(), true);
+    // Apply the intent shown by the star, even if another writer edited the file.
+    let saved = UI.with_borrow(|ui| {
+        ui.is_some_and(|ui| ui.bookmarks.entries.iter().any(|(_, link)| link == &url))
+    });
+    save(url, current_title(), saved);
 }
 
 fn current_title() -> String {
@@ -278,13 +299,11 @@ fn current_title() -> String {
     .unwrap_or_default()
 }
 
-fn save(url: String, title: String, toggle: bool) {
+fn save(url: String, title: String, remove: bool) {
     if let Err(e) = change(|entries| {
-        if entries.iter().any(|(_, link)| link == &url) {
-            if toggle {
-                entries.retain(|(_, link)| link != &url);
-            }
-        } else {
+        if remove {
+            entries.retain(|(_, link)| link != &url);
+        } else if !entries.iter().any(|(_, link)| link == &url) {
             let title = if title.is_empty() || title == "Oxyd" {
                 url.clone()
             } else {
@@ -297,19 +316,12 @@ fn save(url: String, title: String, toggle: bool) {
     }
 }
 
-fn open(index: usize) {
-    let url = UI.with_borrow(|s| {
-        s.as_ref()?
-            .bookmarks
-            .entries
-            .get(index)
-            .map(|(_, url)| url.clone())
-    });
-    if let (Some(view), Some(url)) = (active(), url) {
-        if allowed(&url) {
-            navigate(&view, &url);
-            view.request_focus();
-        }
+fn open(url: &str) {
+    if let Some(view) = active()
+        && allowed(url)
+    {
+        navigate(&view, url);
+        view.request_focus();
     }
 }
 
@@ -320,15 +332,12 @@ enum Action {
     Remove(usize),
 }
 
-fn remove(index: usize) {
-    let url = UI.with_borrow(|s| Some(s?.bookmarks.entries.get(index)?.1.clone()));
-    if let Some(url) = url {
-        // Erst nach dem Klick neu aufbauen: Der auslösende Button wird dabei entfernt.
-        post_task(
-            ThreadId::UI,
-            Some(&mut RemoveBookmark::new(super::CURRENT.get(), url)),
-        );
-    }
+fn remove(url: String) {
+    // Erst nach dem Klick neu aufbauen: Der auslösende Button wird dabei entfernt.
+    post_task(
+        ThreadId::UI,
+        Some(&mut RemoveBookmark::new(super::CURRENT.get(), url)),
+    );
 }
 
 wrap_task! {
@@ -355,11 +364,16 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, button: Option<&mut Button>) {
-            match self.action {
-                Action::Open(i) => open(i),
-                Action::Remove(i) => remove(i),
-                Action::Menu => if let Some(button) = button { show_all(button); },
-            }
+            let Some(button) = button else { return };
+            let Some(window) = button.window() else { return };
+            super::in_window(window.id(), || {
+                let url = |i: usize| UI.with_borrow(|s| Some(s?.bookmarks.entries.get(i)?.1.clone()));
+                match self.action {
+                    Action::Open(i) => if let Some(link) = url(i) { open(&link); },
+                    Action::Remove(i) => if let Some(link) = url(i) { remove(link); },
+                    Action::Menu => show_all(button),
+                }
+            });
         }
     }
 }
@@ -410,16 +424,15 @@ fn add_link(panel: &Panel, action: Action, label: &str, tooltip: &str) -> Option
 }
 
 wrap_menu_model_delegate! {
-    struct BookmarkMenu;
+    struct BookmarkMenu { window_id: i32, entries: Entries, }
     impl MenuModelDelegate {
         fn execute_command(&self, _model: Option<&mut MenuModel>, id: i32, _flags: EventFlags) {
             if id < 1 { return; }
             let index = ((id - 1) / 2) as usize;
-            if id % 2 == 1 {
-                open(index);
-            } else {
-                remove(index);
-            }
+            let Some((_, url)) = self.entries.get(index) else { return };
+            super::in_window(self.window_id, || {
+                if id % 2 == 1 { open(url); } else { remove(url.clone()); }
+            });
         }
     }
 }
@@ -428,7 +441,11 @@ fn show_all(button: &Button) {
     let Some(window) = button.window() else {
         return;
     };
-    let Some(mut model) = menu_model_create(Some(&mut BookmarkMenu::new())) else {
+    let Some(entries) = UI.with_borrow(|ui| Some(ui?.bookmarks.entries.clone())) else {
+        return;
+    };
+    let Some(mut model) = menu_model_create(Some(&mut BookmarkMenu::new(window.id(), entries)))
+    else {
         return;
     };
     let Some(remove) = model.add_sub_menu(0, Some(&CefString::from("Lesezeichen entfernen")))

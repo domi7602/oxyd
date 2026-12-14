@@ -1269,17 +1269,29 @@ fn spawn_detached(
     Ok(child.id())
 }
 
-fn viewport_from_size(size: &str) -> String {
-    let mut parts = size.split(['x', 'X']);
-    let width = parts
-        .next()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(1280);
-    let height = parts
-        .next()
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(800);
-    format!("{width}x{height}")
+#[path = "../../viewport.rs"]
+mod viewport;
+
+fn screen_size(size: &str) -> Result<(String, String), String> {
+    let (dimensions, depth) = match size.rsplit_once(['x', 'X']) {
+        Some((dims, depth)) if dims.contains(['x', 'X']) => (dims, depth),
+        _ => (size, "24"),
+    };
+    if !matches!(depth, "16" | "24" | "30") {
+        return Err("--size: Farbtiefe muss 16, 24 oder 30 sein".into());
+    }
+    let (w, h) = viewport::parse(dimensions)
+        .ok_or("--size: Breite x Höhe, je 1–8192, maximal 16777216 Pixel")?;
+    Ok((format!("{w}x{h}"), format!("{w}x{h}x{depth}")))
+}
+
+#[test]
+fn screen_size_validates_depth_and_normalizes_xvfb() {
+    assert_eq!(screen_size("800X600").unwrap().1, "800x600x24");
+    assert_eq!(screen_size("800x600x16").unwrap().0, "800x600");
+    for bad in ["800x600x", "800x600x0", "800x600x32", "800x600x24x24", "0x0x24"] {
+        assert!(screen_size(bad).is_err());
+    }
 }
 
 enum UpMode {
@@ -1317,6 +1329,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     // Ohne --url zeigt oxyd seine eigene Startseite (oxyd://home).
     let url = take_opt(&mut args, "--url")?.map(|u| normalize_url(&u));
     let size = take_opt(&mut args, "--size")?.unwrap_or_else(|| DEFAULT_SCREEN.into());
+    let (viewport, desc) = screen_size(&size)?;
     let display_opt = take_opt(&mut args, "--display")?;
     let _ = take_flag(&mut args, "--headless");
     let force_xvfb = take_flag(&mut args, "--xvfb");
@@ -1375,13 +1388,11 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         }
         UpMode::Windowed {
             display,
-            desc: size.clone(),
+            desc,
             xvfb: true,
         }
     } else {
-        UpMode::Headless {
-            viewport: viewport_from_size(&size),
-        }
+        UpMode::Headless { viewport }
     };
 
     let ld_path = match std::env::var("LD_LIBRARY_PATH") {

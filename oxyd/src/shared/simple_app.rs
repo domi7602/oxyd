@@ -424,7 +424,7 @@ pub fn manager(host: &BrowserHost, url: &str) {
     window_create_top_level(Some(&mut window));
 }
 
-pub fn new_window(host: &BrowserHost) {
+pub fn new_window(host: &BrowserHost) -> Option<Window> {
     let url = super::chrome::home_url();
     let mut delegate = SimpleBrowserViewDelegate::new(RuntimeStyle::ALLOY);
     let Some(view) = browser_view_create(
@@ -435,7 +435,7 @@ pub fn new_window(host: &BrowserHost) {
         host.request_context().as_mut(),
         Some(&mut delegate),
     ) else {
-        return;
+        return None;
     };
     let mut window = SimpleWindowDelegate::new(
         RefCell::new(Some(view)),
@@ -444,7 +444,7 @@ pub fn new_window(host: &BrowserHost) {
         Some(url),
         Vec::new(),
     );
-    window_create_top_level(Some(&mut window));
+    window_create_top_level(Some(&mut window))
 }
 
 #[cfg(test)]

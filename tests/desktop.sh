@@ -42,6 +42,21 @@ start
 url=http://127.0.0.1:$OXYD_AGENT_PORT/json
 journal=$root/.config/oxyd/test.session.json
 cli goto "$url/version"
+# Both windows start with an empty star. Add from the second window and
+# remove from the first without navigating or reloading it.
+bookmarks=$root/.config/oxyd/test.bookmarks.json
+first=$(xdotool getactivewindow)
+key ctrl+n
+[[ $(xdotool getactivewindow) != "$first" ]]
+key ctrl+l
+xdotool type "$url/version"
+key Return
+key ctrl+d
+grep -Fq "$url/version" "$bookmarks"
+key alt+F4
+[[ $(xdotool getactivewindow) == "$first" ]]
+key ctrl+d
+[[ $(cat "$bookmarks") == '[]' ]]
 cli eval 'window.events=[];for(const e of ["freeze","resume"]) document.addEventListener(e,()=>events.push(e));true'
 key ctrl+t
 key ctrl+shift+y
@@ -56,6 +71,12 @@ key ctrl+w
 ! grep -Fq "$url/list" "$journal" || exit 1
 key ctrl+shift+t
 cli list |grep -Fq "$url/list"
+key ctrl+n
+key ctrl+l
+xdotool type "$url/protocol"
+key Return
+grep -Fq "$url/protocol" "$journal"
+cp "$journal" "$root/before-crash"
 kill -KILL "$pid"
 wait "$pid" 2>/dev/null || :
 sleep .6
@@ -63,6 +84,10 @@ start
 key ctrl+shift+t
 pages=$(cli list)
 [[ "$pages" == *"$url/version"* && "$pages" == *"$url/list"* ]]
+[[ "$pages" == *"$url/protocol"* ]]
+cmp "$root/before-crash" "$journal"
+key alt+F4
+! grep -Fq "$url/protocol" "$journal" || exit 1
 # Der native Werbeblocker baut seine Engine auf einem Hintergrundthread.
 [[ -f $HOME/.local/share/oxyd/filters/status ]]
 key ctrl+h
@@ -89,4 +114,4 @@ sleep .2
 xdotool key --clearmodifiers alt+F4
 ! grep -q panicked "$root/log"
 wait "$pid"; unset pid
-echo 'OK: freeze/resume, reopen, crash restore, history, downloads, Werbeblocker-Menue, private isolation'
+echo 'OK: multi-window bookmarks, freeze/resume, reopen, crash restore, history, downloads, Werbeblocker-Menue, private isolation'

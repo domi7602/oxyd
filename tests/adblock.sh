@@ -6,6 +6,7 @@ if [[ ${1:-} != --inside ]]; then
     exec xvfb-run -a -s '-screen 0 1280x900x24' bash tests/adblock.sh --inside
 fi
 root=$(mktemp -d)
+bundle=${OXYD_BUNDLE:-$PWD/target/bundle}
 export HOME=$root XDG_RUNTIME_DIR=$root GTK_USE_PORTAL=0 OXYD_PROFILE=test
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$root/none
 unset WAYLAND_DISPLAY OXYD_HEADLESS OXYD_SESSION_DIR
@@ -34,7 +35,7 @@ cli(){ target/release/oxyd-cli --port "$port" "$@"; }
 menu_blocker(){
     # Normalprofil: vom letzten Menüpunkt sieben aktive Einträge nach oben.
     # Die nachfolgenden Netzwerk-/Datei-Assertions prüfen die tatsächliche Wirkung.
-    xdotool mousemove 1084 26 click 1
+    xdotool mousemove --window "$(xdotool getactivewindow)" 1084 26 click 1
     sleep .3
     xdotool key --clearmodifiers End
     for _ in {1..7}; do xdotool key --clearmodifiers Up; done
@@ -64,7 +65,7 @@ ThreadingHTTPServer(('127.0.0.1', 19311), H).serve_forever()
 PY
 www=$!
 sleep .4
-LD_LIBRARY_PATH=$PWD/target/bundle target/bundle/oxyd.exe --ozone-platform=x11 >>"$root/log" 2>&1 & pid=$!
+LD_LIBRARY_PATH=$bundle "$bundle/oxyd.exe" --ozone-platform=x11 >>"$root/log" 2>&1 & pid=$!
 for i in {1..150}; do [[ -f $filters/status ]] && break; sleep .2; done
 [[ -f $filters/status ]] || { echo "FEHLER: Werbeblocker nie bereit"; tail -5 "$root/log"; exit 1; }
 echo "Status: $(cat "$filters/status")"
@@ -93,7 +94,7 @@ echo 'OK: Seiten-Ausnahme per Menue laesst Werbung wieder durch'
 kill "$pid" 2>/dev/null || :
 wait "$pid" 2>/dev/null || :
 : >"$root/hits.log"
-LD_LIBRARY_PATH=$PWD/target/bundle target/bundle/oxyd.exe --ozone-platform=x11 >>"$root/log" 2>&1 & pid=$!
+LD_LIBRARY_PATH=$bundle "$bundle/oxyd.exe" --ozone-platform=x11 >>"$root/log" 2>&1 & pid=$!
 for i in {1..80}; do cli list 2>/dev/null | grep -q 'oxyd://home' && break; sleep .2; done
 sleep 3
 cli goto http://127.0.0.1:19311/page.html >/dev/null 2>&1 || :

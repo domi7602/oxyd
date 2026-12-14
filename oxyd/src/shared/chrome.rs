@@ -253,27 +253,16 @@ pub fn update_title(browser: &Browser, title: &str) -> bool {
 
 /// Ladezustand eines Tabs aktualisieren (fuer das Symbol in der Tab-Leiste).
 pub fn set_loading(browser: &Browser, loading: bool) {
-    let id = browser.identifier();
-    UI.with_borrow_mut(|state| {
-        let Some(ui) = state else { return };
-        if let Some(tab) = ui
-            .tabs
-            .iter_mut()
-            .find(|tab| tab.view.browser().is_some_and(|b| b.identifier() == id))
-        {
-            tab.loading = loading;
-        }
-    });
+    let Some((index, current, _)) = tab_position(browser.identifier()) else {
+        return;
+    };
+    if UI.with_borrow_mut(|state| {
+        std::mem::replace(&mut state.unwrap().tabs[index].loading, loading) == loading
+    }) {
+        return;
+    }
     refresh_tabs();
-    let active = UI.with_borrow(|state| {
-        state.as_ref().is_some_and(|ui| {
-            ui.tabs
-                .get(ui.current)
-                .and_then(|tab| tab.view.browser())
-                .is_some_and(|browser| browser.identifier() == id)
-        })
-    });
-    if active {
+    if index == current {
         set_reload_loading(loading);
     }
 }
@@ -316,6 +305,7 @@ fn sleep_background() {
             UI.with_borrow_mut(|ui| ui.unwrap().tabs[i].sleeping = true);
         }
     }
+    refresh_tabs();
 }
 
 fn switch(index: usize) {
@@ -345,8 +335,12 @@ fn switch(index: usize) {
 }
 
 pub fn new_tab(url: &str) {
+    try_new_tab(url);
+}
+
+fn try_new_tab(url: &str) -> bool {
     let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) else {
-        return;
+        return false;
     };
     let mut delegate = super::simple_app::SimpleBrowserViewDelegate::new(RuntimeStyle::ALLOY);
     let Some(view) = browser_view_create(
@@ -357,11 +351,13 @@ pub fn new_tab(url: &str) {
         host.request_context().as_mut(),
         Some(&mut delegate),
     ) else {
-        return;
+        return false;
     };
-    if attach_tab(&view) && is_home(url) {
+    let attached = attach_tab(&view);
+    if attached && is_home(url) {
         focus_address();
     }
+    attached
 }
 
 // Keep the original BrowserView: OAuth popups rely on their opener and session.
@@ -380,7 +376,7 @@ pub fn attach_tab(view: &BrowserView) -> bool {
             title: "Oxyd".into(),
             url: String::new(),
             sleeping: false,
-            loading: false,
+            loading: view.browser().is_some_and(|b| b.is_loading() != 0),
         });
         ui.tabs.len() - 1
     });
@@ -514,7 +510,7 @@ pub fn command(id: i32) {
     match id {
         WINDOW => {
             if let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) {
-                super::simple_app::new_window(&host);
+                let _ = super::simple_app::new_window(&host);
             }
         }
         PRIVATE => super::session::open(false, None),
@@ -1050,7 +1046,24 @@ wrap_button_delegate! {
     impl ButtonDelegate {}
 }
 
-fn tab_label(title: &str, loading: bool, sleeping: bool) -> String {
+const SPINNER: [char; 4] = ['◐', '◓', '◑', '◒'];
+
+wrap_task! {
+    struct SpinTab { button: LabelButton, label: String, phase: usize, }
+    impl Task {
+        fn execute(&self) {
+            // A state change rebuilds the strip, detaching the old button.
+            if self.button.window().is_none() { return; }
+            let text = format!("{}  {}", SPINNER[self.phase], self.label);
+            self.button.set_text(Some(&CefString::from(text.as_str())));
+            let next = (self.phase + 1) % SPINNER.len();
+            let mut task = SpinTab::new(self.button.clone(), self.label.clone(), next);
+            post_delayed_task(ThreadId::UI, Some(&mut task), 150);
+        }
+    }
+}
+
+fn tab_label(title: &str, sleeping: bool) -> String {
     // Das Branding (" — Oxyd") steht nur im Fenstertitel, nicht in der Leiste.
     let title = title.strip_suffix(" — Oxyd").unwrap_or(title);
     let base = if title.is_empty() { "Oxyd" } else { title };
@@ -1060,8 +1073,6 @@ fn tab_label(title: &str, loading: bool, sleeping: bool) -> String {
     }
     if sleeping {
         format!("❄  {label}")
-    } else if loading {
-        format!("↻  {label}")
     } else {
         label
     }
@@ -1131,7 +1142,7 @@ fn refresh_tabs() {
             return;
         }
 
-        let label = tab_label(title, *loading, *sleeping);
+        let label = tab_label(title, *sleeping);
         let mut delegate = TabButton::new(*id);
         let Some(button) =
             label_button_create(Some(&mut delegate), Some(&CefString::from(label.as_str())))
@@ -1152,6 +1163,10 @@ fn refresh_tabs() {
             height: theme::TAB_HEIGHT,
         }));
         button.set_tooltip_text(Some(&CefString::from(label.as_str())));
+        if *loading && !sleeping {
+            let mut task = SpinTab::new(button.clone(), label, 0);
+            post_task(ThreadId::UI, Some(&mut task));
+        }
         button.set_ink_drop_enabled(1);
         let mut child = View::from(&button);
         panel.add_child_view(Some(&mut child));

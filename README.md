@@ -287,7 +287,8 @@ Ein normaler Start (`./target/bundle/oxyd.exe`) öffnet das eigene Fenster:
 - Die Lesezeichenleiste bleibt auch ohne Einträge sichtbar. Mit Strg+L die
   Adresse markieren und in die Leiste ziehen. Ein Klick auf den Titel öffnet
   die Seite, das × daneben entfernt das Lesezeichen. Stern oder Strg+D
-  schaltet das Lesezeichen für die aktuelle Seite um.
+  schaltet das Lesezeichen für die aktuelle Seite um. Leiste und Stern werden
+  in allen offenen Fenstern desselben Profils aktualisiert.
 - **…** enthält Startseiten- und Sucheinstellungen, im Standardmodus auch die Erweiterungen.
 - Links mit `target=_blank` und Webseiten-Pop-ups öffnen sich als Tabs mit Adressleiste.
 
@@ -336,7 +337,10 @@ target/release/oxyd-cli down
 - `up` startet headless (OSR, kein X, kein Fenster). Das aktuelle
   Desktop-Display lehnt die CLI ab.
 - Fenster gibt es nur auf einem virtuellen Display: `up --xvfb` (Xvfb `:99`,
-  unsichtbar). `--size 1280x800x24` setzt den Screen.
+  unsichtbar). `--size 1280x800x24` setzt den Screen. Ohne Farbtiefe wird
+  24 verwendet. Für Xvfb und Headless gelten 1–8192 Pixel pro Seite und
+  höchstens 16.777.216 Pixel insgesamt. Ungültige `--size`-Werte lehnt die CLI
+  ab; bei ungültigem `OXYD_VIEWPORT` nutzt der Browser 1280×800.
 - Der aktuelle Tab wird in `~/.cache/oxyd/cli-state.json` gemerkt; mit
   `--page <id|titel>` wählt man gezielt einen anderen. ID-Präfix oder
   Titel-Teilstring müssen eindeutig sein; eine vollständige ID gewinnt immer.

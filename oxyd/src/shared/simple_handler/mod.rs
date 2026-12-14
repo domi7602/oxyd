@@ -363,12 +363,12 @@ impl SimpleHandler {
     }
 }
 
+#[path = "../../../../viewport.rs"]
+mod viewport;
+
 fn headless_viewport() -> (i32, i32) {
     let raw = std::env::var("OXYD_VIEWPORT").unwrap_or_default();
-    let mut parts = raw.split(['x', 'X']);
-    let width = parts.next().and_then(|v| v.parse().ok()).unwrap_or(1280);
-    let height = parts.next().and_then(|v| v.parse().ok()).unwrap_or(800);
-    (width, height)
+    viewport::parse(&raw).unwrap_or((1280, 800))
 }
 
 wrap_render_handler! {
@@ -531,7 +531,9 @@ wrap_load_handler! {
             _can_go_forward: ::std::os::raw::c_int,
         ) {
             if let Some(browser) = browser {
-                super::chrome::set_loading(browser, is_loading != 0);
+                super::chrome::for_browser(browser.identifier(), || {
+                    super::chrome::set_loading(browser, is_loading != 0);
+                });
             }
         }
 
@@ -541,9 +543,7 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _http_status_code: i32,
         ) {
-            if let Some(browser) = browser.as_ref() {
-                super::chrome::set_loading(browser, false);
-            }
+            // on_load_end fires for each frame, even while others are loading.
             if let Some(frame) = frame.as_ref() {
                 brand_manager(frame);
                 if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
