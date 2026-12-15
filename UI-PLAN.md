@@ -96,10 +96,12 @@ Ziel: konsistente Basis, ohne derzeitige Funktion zu ändern.
 
 ### P1 · Struktur: echte Tab-Leiste (L)
 
-**Stand:** Kern umgesetzt (Dezember 2026) – kompakte Segmente mit Titel,
-Schließen-Button, „+" am Rand, aktiver Tab farblich abgehoben, Lade- und
-Pausier-Symbol; Leiste blendet sich bei einem Tab aus. Verbleibend: Favicons,
-Ziehen zum Umsortieren, aufgewertetes Tabs-Menü.
+**Stand:** Tab-Leiste umgesetzt (Dezember 2026). Eine interne BrowserView
+(`chrome/tabs.rs`, `resources/tabs.html`) zeigt Titel, Favicons, Lade- und
+Pausensymbol, Schließen-Button und „+“. Ziehen und Strg+Umschalt+BildAuf/BildAb
+ändern die Reihenfolge, ohne den aktiven Browser auszutauschen. Bei vielen
+Tabs scrollt die Leiste horizontal. Offen: Vorschauen im Tabs-Menü und
+Favicon in der nativen Titelleiste.
 
 Ziel: das größte strukturelle und visuelle Upgrade – deckt Roadmap-Abschnitt 3
 (zusammen mit Session-Wiederherstellung).
@@ -108,8 +110,8 @@ Ziel: das größte strukturelle und visuelle Upgrade – deckt Roadmap-Abschnitt
   Favicon, Titel, Ladeindikator und Schließen-Button; aktiver Tab farblich
   abgehoben; inaktive Tabs gedämpft.
 - **Interaktion:** Klick zum Aktivieren, Mittelklick/`Strg+W` schließt,
-  Ziehen zum Umsortieren, „Neuer Tab“-Button am Rand, leerer Zustand mit
-  Hinweis, wenn nur ein Tab offen ist (Leiste dann ausblenden).
+  Ziehen zum Umsortieren und „Neuer Tab“-Button am Rand. Die Leiste bleibt
+  auch bei einem einzelnen Tab sichtbar.
 - **Tabs-Menü als Auswahlhilfe behalten**, aber mit Favicons, Vorschautext
   und Kennzeichnung pausierter Tabs aufwerten.
 - **Fenster-Titel:** aktiven Tab-Titel und Favicon in der nativen Titelleiste
@@ -123,12 +125,18 @@ Ziel: das größte strukturelle und visuelle Upgrade – deckt Roadmap-Abschnitt
 
 ### P2 · Adressfeld und Seitenfeedback (M)
 
-**Stand:** Teilweise umgesetzt (Dezember 2026) – Schloss-Indikator vor der
-Adressleiste (HTTPS grün, HTTP rot), dauerhafter Werbeblocker-Zähler, Reload
-wechselt während des Ladens zum Stopp-Button. Die Omnibox hat jetzt einen
-eigenen Flächencontainer und ein Vorschlags-Dropdown aus Verlauf,
-Lesezeichen und offenen Tabs inklusive Tastaturnavigation. Offen:
-Ladebalken, Favicon sowie Host-/Pfad-Hervorhebung im Textfeld (cef-rs-Grenze).
+**Stand:** Teilweise umgesetzt (Dezember 2026) – Brave-artige Kopfzeile mit
+zentraler Omnibox, Lesezeichen-Button links, Schloss-Indikator in der
+Adressleiste (HTTPS grün, HTTP rot) und Shield mit kompaktem
+Werbeblocker-Zähler rechts. Das Shield zeigt pro Tab die Blockierungen der
+Seite, häufige Hosts, Sitzungssumme und die Ausnahme für die Website.
+Reload wechselt während des Ladens zum
+Stopp-Button. Die Omnibox hat einen eigenen Flächencontainer und ein
+Vorschlags-Dropdown aus Verlauf, Lesezeichen und offenen Tabs inklusive
+Tastaturnavigation und direktem Tab-Wechsel. Die Lesezeichenleiste unterstützt
+Favicons aus dem Sitzungscache, Drag-and-drop und ein natives Kontextmenü.
+Offen: Ladebalken, Favicon sowie Host-/Pfad-Hervorhebung
+im Textfeld (cef-rs-Grenze).
 
 - **Adressfeld-Design:** Favicon/Schloss links, Host in kräftigerer Farbe,
   Pfad gedämpft; Sicherheitsfarbe bei HTTP; Reload wird zum Stopp-Icon
@@ -137,12 +145,22 @@ Ladebalken, Favicon sowie Host-/Pfad-Hervorhebung im Textfeld (cef-rs-Grenze).
   mit Tastaturnavigation; Treffer hervorheben.
 - **Status-Badges in der Toolbar:** Werbeblocker-Zähler und Tor-/Privat-Status
   dauerhaft sichtbar (Tooltip mit Details), nicht nur im Menü.
+- **Lesezeichenleiste:** interne CEF-Overlay-Fläche ohne sichtbares
+  Eingabefeld; URLs lassen sich aus der Adressleiste hineinziehen, vom
+  Lesezeichen-Icon herausziehen und per Rechtsklick-Menü umbenennen, bearbeiten,
+  kopieren oder löschen.
 - **Ladeverlauf:** schmaler Fortschrittsbalken unter der Toolbar oder als
   Füllung im Reload-Button.
 - **Abnahme:** Beim Navigieren sind Laden, Blockieren und Sicherheitszustand
   sofort lesbar; die Adressleiste zeigt nie eine irreführende URL.
 
 ### P3 · Startseite und Identität (M)
+
+**Stand:** Die Startseite kombiniert Suche, lokale Schnellzugriffe und
+„Zuletzt geschlossen“. Einzelne Websites lassen sich für die Sitzung ausblenden.
+Private Fenster zeigen den Modus statt persönlicher Links. Die internen Seiten
+für Einstellungen, Arbeitsbereiche und Recherche haben eine gemeinsame
+Navigation und passen sich hellen, dunklen und schmalen Fenstern an.
 
 - **Startseite erweitern:** Speed-Dial mit Top-Seiten (Favicons, entfernen),
   Bereich „Zuletzt geschlossen“, Hinweis bei privater/Tor-Sitzung; optional
@@ -174,8 +192,8 @@ P1 ist das sichtbarste Ergebnis und baut auf P0 auf.
 ## Offene Entscheidungen
 
 1. Native Titelleiste behalten oder später eigene Fensterdekoration?
-2. Tab-Leiste immer sichtbar oder nur ab zwei Tabs?
-3. Startseite: nur Suche (wie jetzt) oder Speed-Dial mit Top-Seiten?
+2. Tab-Leiste immer sichtbar oder nur ab zwei Tabs? → Entschieden: immer sichtbar.
+3. Startseite → Entschieden: Schnellzugriffe, wahlweise nur Suche oder leer.
 4. Eigene Icon-Bibliothek (z. B. Lucide/Phosphor) vs. eigene Zeichnung?
 
 ## Risiken

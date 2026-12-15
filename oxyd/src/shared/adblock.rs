@@ -7,17 +7,21 @@
 //! Fail-open: until the engine is built (first start, list download) requests
 //! pass through unchanged. Tor sessions never filter; private sessions filter
 //! without persisting their per-site exceptions.
-use cef::*;
 use ::adblock::Engine;
 use ::adblock::lists::{FilterSet, ParseOptions};
 use ::adblock::request::Request;
+use cef::*;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const SOURCES: [(&str, &str); 4] = [
     ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
-    ("easyprivacy.txt", "https://easylist.to/easylist/easyprivacy.txt"),
+    (
+        "easyprivacy.txt",
+        "https://easylist.to/easylist/easyprivacy.txt",
+    ),
     (
         "badware.txt",
         "https://ublockorigin.github.io/uAssets/filters/badware.txt",
@@ -39,6 +43,53 @@ struct State {
 static STATE: OnceLock<Mutex<State>> = OnceLock::new();
 static BLOCKED: AtomicU64 = AtomicU64::new(0);
 static READY: AtomicBool = AtomicBool::new(false);
+
+// Network decisions happen on the IO thread; Views only read snapshots.
+// Retain hostnames, never paths, query strings or a cross-navigation log.
+#[derive(Default, Clone)]
+pub struct PageBlocks {
+    pub total: u64,
+    pub domains: BTreeMap<String, u64>,
+}
+
+static PAGES: Mutex<BTreeMap<i32, PageBlocks>> = Mutex::new(BTreeMap::new());
+
+pub fn reset_page(id: i32) {
+    PAGES
+        .lock()
+        .expect("page blocks")
+        .insert(id, PageBlocks::default());
+}
+
+pub fn page_blocks(id: i32) -> PageBlocks {
+    PAGES
+        .lock()
+        .expect("page blocks")
+        .get(&id)
+        .cloned()
+        .unwrap_or_default()
+}
+
+pub fn page_count(id: i32) -> u64 {
+    PAGES
+        .lock()
+        .expect("page blocks")
+        .get(&id)
+        .map_or(0, |p| p.total)
+}
+
+pub fn record_block(id: i32, url: &str) {
+    let mut pages = PAGES.lock().expect("page blocks");
+    let Some(page) = pages.get_mut(&id) else {
+        return;
+    };
+    page.total += 1;
+    if let Some(host) = host_of(url)
+        && (page.domains.len() < 128 || page.domains.contains_key(&host))
+    {
+        *page.domains.entry(host).or_default() += 1;
+    }
+}
 
 fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
@@ -448,7 +499,9 @@ fn observer_for(browser: &mut cef::Browser) -> bool {
     if OBSERVERS.with(|map| map.borrow().contains_key(&id)) {
         return true;
     }
-    let Some(host) = browser.host() else { return false };
+    let Some(host) = browser.host() else {
+        return false;
+    };
     let Some(registration) = host.add_dev_tools_message_observer(Some(&mut Cosmetic::new())) else {
         return false;
     };
@@ -458,6 +511,7 @@ fn observer_for(browser: &mut cef::Browser) -> bool {
 
 /// Drop the DevTools registration when a browser goes away.
 pub fn forget_browser(id: i32) {
+    PAGES.lock().expect("page blocks").remove(&id);
     OBSERVERS.with(|map| {
         map.borrow_mut().remove(&id);
     });
@@ -485,11 +539,20 @@ pub fn inject_cosmetic(browser: Option<&mut cef::Browser>, frame: Option<&mut ce
         return;
     }
     let Some(host) = browser.host() else { return };
-    let Some(mut params) = cef::dictionary_value_create() else { return };
-    params.set_string(Some(&CefString::from("expression")), Some(&CefString::from(COLLECT_JS)));
+    let Some(mut params) = cef::dictionary_value_create() else {
+        return;
+    };
+    params.set_string(
+        Some(&CefString::from("expression")),
+        Some(&CefString::from(COLLECT_JS)),
+    );
     params.set_bool(Some(&CefString::from("returnByValue")), 1);
     let _ = host.execute_dev_tools_method(0, Some(&CefString::from("Runtime.enable")), None);
-    let message = host.execute_dev_tools_method(0, Some(&CefString::from("Runtime.evaluate")), Some(&mut params));
+    let message = host.execute_dev_tools_method(
+        0,
+        Some(&CefString::from("Runtime.evaluate")),
+        Some(&mut params),
+    );
     if message > 0 {
         pending(message, page);
     }
@@ -498,6 +561,26 @@ pub fn inject_cosmetic(browser: Option<&mut cef::Browser>, frame: Option<&mut ce
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_counts_are_separate_and_last_for_one_document() {
+        reset_page(101);
+        reset_page(102);
+        record_block(101, "https://ads.example/banner?ref=one");
+        record_block(101, "https://ads.example/pixel");
+        record_block(102, "https://tracker.example/script.js");
+        assert_eq!(
+            page_blocks(101).domains,
+            BTreeMap::from([("ads.example".into(), 2)])
+        );
+        reset_page(101);
+        assert_eq!(page_count(101), 0);
+        assert_eq!(page_count(102), 1);
+        forget_browser(102);
+        record_block(102, "https://example.com/late");
+        assert_eq!(page_count(102), 0);
+        forget_browser(101);
+    }
 
     #[test]
     fn site_exception_can_be_toggled_repeatedly() {
@@ -571,10 +654,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "oxyd-filter-lock-{}-{unique}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("oxyd-filter-lock-{}-{unique}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".easylist.txt.lock");
         let first = download_lock(&path).unwrap();
@@ -584,7 +665,10 @@ mod tests {
             let _second = download_lock(&second_path).unwrap();
             tx.send(()).unwrap();
         });
-        assert!(rx.recv_timeout(std::time::Duration::from_millis(75)).is_err());
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(75))
+                .is_err()
+        );
         drop(first);
         rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
@@ -623,7 +707,10 @@ mod tests {
         let advertisement_blocked = engine.check_network_request(&advertisement).should_block();
         std::fs::remove_dir_all(dir).unwrap();
 
-        assert!(!exception_blocked, "allow.txt wurde als Blockierliste geladen");
+        assert!(
+            !exception_blocked,
+            "allow.txt wurde als Blockierliste geladen"
+        );
         assert!(advertisement_blocked, "custom.txt wurde nicht geladen");
     }
 }

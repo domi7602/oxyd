@@ -16,7 +16,7 @@ fn path() -> Option<PathBuf> {
     Some(Preferences::path()?.with_extension("session.json"))
 }
 
-fn safe(url: &str) -> bool {
+pub(super) fn safe(url: &str) -> bool {
     url.len() <= 8192
         && url::Url::parse(url).is_ok_and(|u| {
             matches!(u.scheme(), "http" | "https")
@@ -26,7 +26,7 @@ fn safe(url: &str) -> bool {
         })
 }
 
-fn sanitize(selected: usize, urls: Vec<String>) -> Option<(usize, Vec<String>)> {
+pub(super) fn sanitize(selected: usize, urls: Vec<String>) -> Option<(usize, Vec<String>)> {
     let mut kept = Vec::new();
     let mut index = 0;
     for (i, url) in urls.into_iter().enumerate() {
@@ -71,6 +71,12 @@ pub(super) fn load() {
 
 pub(super) fn count() -> usize {
     PENDING.with_borrow(|windows| windows.iter().map(|(_, urls)| urls.len()).sum())
+}
+
+pub(super) fn discard() {
+    PENDING.replace(Vec::new());
+    checkpoint();
+    super::refresh_recovery_bars();
 }
 
 pub(super) fn checkpoint() {
@@ -168,4 +174,5 @@ pub(super) fn restore() {
     }
     RESTORING.set(false);
     checkpoint();
+    super::refresh_recovery_bars();
 }

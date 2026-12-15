@@ -33,8 +33,18 @@ fn cosmetic_rule_is_reported() {
 #[test]
 fn easylist_style_rules_work_offline() {
     let e = engine("||doubleclick.net^");
-    assert!(blocked(&e, "https://ad.doubleclick.net/x.gif", "https://example.com/", "image"));
-    assert!(!blocked(&e, "https://example.com/x.gif", "https://example.com/", "image"));
+    assert!(blocked(
+        &e,
+        "https://ad.doubleclick.net/x.gif",
+        "https://example.com/",
+        "image"
+    ));
+    assert!(!blocked(
+        &e,
+        "https://example.com/x.gif",
+        "https://example.com/",
+        "image"
+    ));
 }
 
 /// The lists Oxyd actually ships and updates.
@@ -57,10 +67,17 @@ fn shipped_lists_block_known_trackers() {
     }
     // Genau wie im Browser: Grundliste plus die Dateien aus dem Verzeichnis.
     let mut set = FilterSet::new(false);
-    let bootstrap = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/bootstrap-filters.txt");
-    set.add_filter_list(std::fs::read_to_string(bootstrap).unwrap(), ParseOptions::default());
+    let bootstrap =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/bootstrap-filters.txt");
+    set.add_filter_list(
+        std::fs::read_to_string(bootstrap).unwrap(),
+        ParseOptions::default(),
+    );
     for list in lists {
-        set.add_filter_list(std::fs::read_to_string(&list).unwrap(), ParseOptions::default());
+        set.add_filter_list(
+            std::fs::read_to_string(&list).unwrap(),
+            ParseOptions::default(),
+        );
     }
     let e = Engine::new_with_filter_set(set);
     // Neutraler Ausgangspunkt: EasyList hat bewusst site-spezifische Ausnahmen
@@ -68,8 +85,14 @@ fn shipped_lists_block_known_trackers() {
     let source = "https://example.com/";
     let mut missed = Vec::new();
     for (url, kind) in [
-        ("https://securepubads.g.doubleclick.net/tag/js/gpt.js", "script"),
-        ("https://www.googletagmanager.com/gtm.js?id=GTM-XYZ", "script"),
+        (
+            "https://securepubads.g.doubleclick.net/tag/js/gpt.js",
+            "script",
+        ),
+        (
+            "https://www.googletagmanager.com/gtm.js?id=GTM-XYZ",
+            "script",
+        ),
         ("https://criteo.com/dis/dis.aspx?rtb=1", "xmlhttprequest"),
         ("https://static.criteo.net/js/ld/publishertag.js", "script"),
         ("https://www.google-analytics.com/analytics.js", "script"),
@@ -85,6 +108,9 @@ fn shipped_lists_block_known_trackers() {
         "https://example.com/static/app.js",
         "https://upload.wikimedia.org/wikipedia/commons/a/a9/Example.jpg",
     ] {
-        assert!(!blocked(&e, url, source, "script"), "faelschlich blockiert: {url}");
+        assert!(
+            !blocked(&e, url, source, "script"),
+            "faelschlich blockiert: {url}"
+        );
     }
 }

@@ -94,7 +94,8 @@ Der Desktop-Test `bash tests/desktop.sh` prüft diese Zusammenarbeit.
   Agentenprofile und CLI-Zustand pro CDP-Port sind vorhanden.
 - Der eingebaute Werbeblocker filtert Netzwerk- und kosmetische Regeln im
   Browserprozess. Private Sitzungen filtern ebenfalls, Tor-Sitzungen nicht.
-- Blockierungen sind sichtbar, Ausnahmen können pro Website aktiviert werden.
+- Das Shield zeigt Blockierungen je Seite, die häufigsten blockierten Hosts
+  und die Sitzungssumme. Ausnahmen lassen sich pro Website umschalten.
 - CDP bleibt beim normalen Desktop-Start aus und horcht nur auf Loopback.
 
 **Abnahme:** `tests/sessions.py`, `tests/adblock.sh` und
@@ -103,21 +104,31 @@ Filterwirkung und Ausnahmen.
 
 ## 5 · Browser-UX und Alltag
 
-**Status: teilweise umgesetzt.** P0 und P1 aus `UI-PLAN.md` sind weitgehend
-fertig: Theme-System, Hell/Dunkel, Icon-Baseline, Tab-Leiste, Lade- und
-Pausier-Symbole sowie Synchronisierung von Lesezeichen und Ladezuständen.
-Die Omnibox bietet Vorschläge aus Verlauf, Lesezeichen und offenen Tabs mit
-Tastaturnavigation.
+**Status: Ausbau für v0.2 umgesetzt.**
 
-Offen für spätere Meilensteine:
+- Tab-Leiste mit Favicons, Lade- und Pausensymbolen, Mittelklick und
+  Umsortieren per Maus oder Tastatur. Die Omnibox wechselt zu offenen Tabs.
+- Startseite mit lokalen Schnellzugriffen und „Zuletzt geschlossen“.
+  `oxyd://settings` bündelt Suche, Startseite, Akzente, Cookies und Verlauf.
+- `oxyd://workspaces` speichert Web-Tabs eines Fensters mit Reihenfolge
+  und Auswahl und öffnet sie in einem neuen Fenster.
+- „Als Quelle speichern“ übernimmt markierte Textstellen nach denselben
+  Regeln wie die CLI. `oxyd://research` zeigt Belege und exportiert Markdown.
 
-- Ladebalken und aufgewertetes Tabs-Menü.
-- Favicons und Ziehen zum Umsortieren der Tab-Leiste.
-- Startseite mit Top-Seiten und „Zuletzt geschlossen“.
+**Abnahme:** `tests/desktop.sh` prüft unter anderem die Tab-Reihenfolge,
+den Wechsel ohne Neuladen, Arbeitsbereiche und die Übereinstimmung von
+Desktop- und CLI-Belegen. `tests/adblock.sh` schaltet die Ausnahme im Shield.
+
+Offen für spätere Meilensteine: Ladebalken und aufgewertetes Tabs-Menü.
 
 ## 6 · Qualität und Release
 
-**Status: in Arbeit.** Die CI führt Recherche-, Extraktions-, Sitzungs-,
-Desktop- und Werbeblocker-Tests aus. Offen bleiben die vollständige
-Testabdeckung des Release-Workflows und die Vorbereitung eines
-v0.2-Releases.
+**Status: Release-Vorbereitung abgeschlossen.** Die CI führt Recherche-,
+Extraktions-, Sitzungs-, Desktop- und Werbeblocker-Tests aus. Die lokalen
+Praxisprüfungen umfassen zusätzlich native Wayland-Eingaben für Tab-Wechsel,
+Tab-Verschieben und das Recherche-Kontextmenü. `CHANGELOG.md` und die
+Paketversion sind auf 0.2.0 vorbereitet.
+
+Offen bleiben Commit, Tag und die Veröffentlichung über den Release-Workflow.
+Ein lokaler `.deb`-Bau ist auf dieser CachyOS-Umgebung nicht möglich, weil
+`dpkg-deb` fehlt; der Paketbau läuft in der Ubuntu-CI.

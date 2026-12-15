@@ -4,6 +4,8 @@ use cef::*;
 
 pub mod adblock;
 pub mod chrome;
+#[cfg(unix)]
+pub mod control;
 pub mod icons;
 pub mod resources;
 pub mod session;
@@ -179,7 +181,10 @@ mod tests {
             positional_url("https://example.com"),
             Some("https://example.com/".to_owned())
         );
-        assert_eq!(positional_url("about:blank"), Some("about:blank".to_owned()));
+        assert_eq!(
+            positional_url("about:blank"),
+            Some("about:blank".to_owned())
+        );
         assert_eq!(
             positional_url("/tmp/Oxyd Test.html"),
             Some("file:///tmp/Oxyd%20Test.html".to_owned())

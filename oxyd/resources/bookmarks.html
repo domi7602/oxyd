@@ -1,0 +1,145 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'">
+<title>Oxyd Lesezeichen</title>
+<style>
+  :root {
+    color-scheme:dark;
+    --bg:#1e2024; --text:#a4a8b1; --hover:#2a2d33; --accent:#eda677;
+  }
+  :root[data-theme="light"] {
+    color-scheme:light;
+    --bg:#fff; --text:#566477; --hover:#e3e9f1; --accent:#b84e20;
+  }
+  * { box-sizing:border-box }
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:var(--bg) }
+  body { color:var(--text); font:12px/1 system-ui; user-select:none }
+  #bar {
+    display:flex; align-items:center; gap:2px; width:100%; height:100%;
+    padding:0 8px; overflow-x:auto; overflow-y:hidden; scrollbar-width:none;
+  }
+  #bar::-webkit-scrollbar { display:none }
+  #bar.dragover { background:color-mix(in srgb, var(--accent) 10%, var(--bg)) }
+  .bookmark {
+    flex:none; display:flex; align-items:center; gap:6px; max-width:220px;
+    height:26px; padding:0 8px; border-radius:5px; color:var(--text);
+    text-decoration:none; cursor:default; outline:none;
+  }
+  .bookmark:hover, .bookmark:focus-visible { background:var(--hover); color:var(--accent) }
+  .bookmark svg { width:14px; height:14px; flex:none; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+  .bookmark img { width:15px; height:15px; flex:none; pointer-events:none }
+  .bookmark .title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .hint {
+    flex:none; display:flex; align-items:center; gap:6px; margin-left:auto; padding:0 6px;
+    color:var(--text); opacity:.72; white-space:nowrap; pointer-events:none;
+  }
+  .hint svg { width:14px; height:14px; flex:none; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+  #bar.dragover .hint { color:var(--accent); opacity:1 }
+</style>
+<main id="bar" aria-label="Lesezeichen"></main>
+<script>
+  document.documentElement.dataset.theme = '__THEME__';
+  const bar = document.getElementById('bar');
+  const icon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4z"/></svg>';
+  const addIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4z"/><path d="M12 8v6M9 11h6"/></svg>';
+
+  function showIcon(link, src) {
+    const img = document.createElement('img');
+    img.src = src;
+    img.alt = '';
+    link.firstChild.replaceWith(img);
+  }
+  window.setIcon = (origin, src) => {
+    for (const link of bar.querySelectorAll('a')) if (link.origin === origin) showIcon(link, src);
+  };
+
+  window.renderBookmarks = bookmarks => {
+    bar.replaceChildren();
+    for (let i = 0; i < bookmarks.length; i++) {
+      const [title, url, favicon] = bookmarks[i];
+      const link = document.createElement('a');
+      link.className = 'bookmark';
+      link.href = url;
+      link.draggable = true;
+      link.dataset.index = String(i);
+      link.title = `${title}\n${url}`;
+      link.innerHTML = icon;
+      if (favicon) showIcon(link, favicon);
+      const label = document.createElement('span');
+      label.className = 'title';
+      label.textContent = title || url;
+      link.append(label);
+      bar.append(link);
+    }
+    const hint = document.createElement('span');
+    hint.className = 'hint';
+    hint.innerHTML = addIcon;
+    const hintLabel = document.createElement('span');
+    hintLabel.textContent = bookmarks.length
+      ? 'URL hierher ziehen'
+      : 'URL hierher ziehen oder mit Strg+D merken';
+    hint.append(hintLabel);
+    bar.append(hint);
+  };
+
+  function send(action, params = {}) {
+    const query = new URLSearchParams(params).toString();
+    location.href = `oxyd-bookmark:${action}${query ? '?' + query : ''}`;
+  }
+
+  bar.addEventListener('click', event => {
+    const link = event.target.closest('.bookmark');
+    if (!link || event.button !== 0) return;
+    event.preventDefault();
+    send('open', { index: link.dataset.index });
+  });
+
+  bar.addEventListener('auxclick', event => {
+    const link = event.target.closest('.bookmark');
+    if (!link || event.button !== 1) return;
+    event.preventDefault();
+    send('new', { index: link.dataset.index });
+  });
+
+  bar.addEventListener('contextmenu', event => {
+    event.preventDefault();
+    const link = event.target.closest('.bookmark');
+    if (!link) return;
+    send('context', {
+      index: link.dataset.index,
+      x: Math.round(event.clientX),
+      y: Math.round(event.clientY),
+    });
+  });
+
+  bar.addEventListener('dragstart', event => {
+    const link = event.target.closest('.bookmark');
+    if (!link) return;
+    const url = link.getAttribute('href');
+    event.dataTransfer.effectAllowed = 'copy';
+    event.dataTransfer.setData('text/uri-list', url);
+    event.dataTransfer.setData('text/plain', url);
+  });
+
+  bar.addEventListener('dragover', event => {
+    event.preventDefault();
+    event.dataTransfer.dropEffect = 'copy';
+    bar.classList.add('dragover');
+  });
+
+  bar.addEventListener('dragleave', () => bar.classList.remove('dragover'));
+
+  bar.addEventListener('drop', event => {
+    event.preventDefault();
+    bar.classList.remove('dragover');
+    const uriList = event.dataTransfer.getData('text/uri-list');
+    const url = (uriList.split(/\r?\n/).find(line => line && !line.startsWith('#')) ||
+                 event.dataTransfer.getData('text/plain')).trim();
+    if (url) send('add', { url, title: '' });
+  });
+
+  window.renderBookmarks([]);
+</script>
+</html>

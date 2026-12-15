@@ -2,7 +2,10 @@
 //! direkte Suche/Adresse. Private Sitzungen bleiben vollstaendig fluechtig.
 use super::bookmarks;
 use super::theme;
-use super::{PREFS, UI, WINDOWS, active, home_url, is_home, navigate, percent_encode};
+use super::{
+    PREFS, PanelKind, UI, WINDOWS, active, home_url, is_home, navigate, percent_encode,
+    themed_panel,
+};
 use cef::*;
 use serde_json::Value;
 use std::fs;
@@ -19,7 +22,7 @@ const PANEL_PADDING: i32 = 4;
 enum Kind {
     History,
     Bookmark,
-    Tab,
+    Tab(i32),
     Search,
     Url,
 }
@@ -29,7 +32,7 @@ impl Kind {
         match self {
             Self::History => "Verlauf",
             Self::Bookmark => "Lesezeichen",
-            Self::Tab => "Offener Tab",
+            Self::Tab(_) => "Zum Tab wechseln",
             Self::Search => "Suche",
             Self::Url => "Adresse",
         }
@@ -87,6 +90,16 @@ fn load_history() -> Vec<Visit> {
         })
         .take(MAX_HISTORY)
         .collect()
+}
+
+pub(super) fn recent() -> impl Iterator<Item = (String, String)> {
+    load_history()
+        .into_iter()
+        .map(|visit| (visit.title, visit.url))
+}
+
+pub(super) fn clear_history() -> io::Result<()> {
+    save_history(&[])
 }
 
 fn save_history(history: &[Visit]) -> io::Result<()> {
@@ -260,18 +273,22 @@ fn suggest(query: &str) -> Vec<Suggestion> {
         for ui in windows.borrow().values() {
             for tab in &ui.tabs {
                 let rank = score(&tab.title, &tab.url, &lower);
-                if rank == 0 || tab.url.is_empty() || is_home(&tab.url) {
+                if rank == 0 || tab.url.is_empty() || super::pages::identify(&tab.url).is_some() {
                     continue;
                 }
+                let Some(browser) = tab.view.browser() else {
+                    continue;
+                };
+                let kind = Kind::Tab(browser.identifier());
                 items.push(Suggestion {
                     title: if tab.title.trim().is_empty() {
                         pretty_url(&tab.url)
                     } else {
                         tab.title.clone()
                     },
-                    subtitle: format!("{} · {}", Kind::Tab.label(), pretty_url(&tab.url)),
+                    subtitle: format!("{} · {}", kind.label(), pretty_url(&tab.url)),
                     url: tab.url.clone(),
-                    kind: Kind::Tab,
+                    kind,
                 });
             }
         }
@@ -293,7 +310,7 @@ fn suggest(query: &str) -> Vec<Suggestion> {
 fn kind_bonus(kind: Kind) -> u32 {
     match kind {
         Kind::Bookmark => 40,
-        Kind::Tab => 30,
+        Kind::Tab(_) => 50,
         Kind::History => 20,
         Kind::Url | Kind::Search => 1000,
     }
@@ -316,8 +333,7 @@ pub(super) struct Omnibox {
 
 impl Omnibox {
     pub(super) fn new(window: &Window, _address: &Textfield) -> Option<Self> {
-        let panel = panel_create(None)?;
-        panel.set_background_color(theme::palette().surface);
+        let panel = themed_panel(PanelKind::Surface)?;
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
             between_child_spacing: 0,
@@ -331,7 +347,7 @@ impl Omnibox {
             ..Default::default()
         }))?;
         let mut view = View::from(&panel);
-        let controller = window.add_overlay_view(Some(&mut view), DockingMode::TOP_LEFT, 0)?;
+        let controller = window.add_overlay_view(Some(&mut view), DockingMode::CUSTOM, 0)?;
         controller.set_visible(0);
         Some(Self {
             panel,
@@ -351,12 +367,6 @@ impl Omnibox {
         self.controller.set_visible(0);
         self.visible = false;
         self.selected = None;
-    }
-
-    pub(super) fn selected_url(&self) -> Option<&str> {
-        self.selected
-            .and_then(|index| self.suggestions.get(index))
-            .map(|item| item.url.as_str())
     }
 
     pub(super) fn move_selection(&mut self, delta: i32) {
@@ -423,7 +433,10 @@ impl Omnibox {
         let x = screen.x - client.x;
         let y = screen.y + screen.height - client.y + 2;
         let available = client.height - y - 8;
-        let desired = self.rows.len() as i32 * ROW_HEIGHT + PANEL_PADDING * 2;
+        // Preferred height follows the actual row labels; ROW_HEIGHT is only a
+        // fallback because label fonts can vary with the desktop theme.
+        let preferred = View::from(&self.panel).preferred_size().height;
+        let desired = preferred.max(self.rows.len() as i32 * ROW_HEIGHT + PANEL_PADDING * 2);
         if available < ROW_HEIGHT {
             self.hide();
             return;
@@ -442,8 +455,7 @@ impl Omnibox {
 }
 
 fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
-    let panel = panel_create(None)?;
-    View::from(&panel).set_background_color(theme::palette().surface);
+    let panel = themed_panel(PanelKind::Surface)?;
     panel.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 0,
         between_child_spacing: 0,
@@ -457,7 +469,7 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
         ..Default::default()
     }))?;
 
-    let mut title_delegate = SuggestionButton::new(item.url.clone());
+    let mut title_delegate = SuggestionButton::new(item.url.clone(), item.kind);
     let title = label_button_create(
         Some(&mut title_delegate),
         Some(&CefString::from(item.title.as_str())),
@@ -471,7 +483,7 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
     }));
     View::from(&title).set_background_color(theme::palette().surface);
 
-    let mut subtitle_delegate = SuggestionButton::new(item.url.clone());
+    let mut subtitle_delegate = SuggestionButton::new(item.url.clone(), item.kind);
     let subtitle = label_button_create(
         Some(&mut subtitle_delegate),
         Some(&CefString::from(item.subtitle.as_str())),
@@ -495,17 +507,42 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
 }
 
 wrap_button_delegate! {
-    struct SuggestionButton { url: String, }
-    impl ViewDelegate {}
+    struct SuggestionButton { url: String, kind: Kind, }
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(theme::palette().surface);
+            }
+        }
+    }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            activate_url(&self.url);
+            activate_url(&self.url, self.kind);
         }
     }
 }
 
-fn activate_url(url: &str) {
+fn activate_url(url: &str, kind: Kind) {
     hide();
+    if let Kind::Tab(id) = kind {
+        let target = WINDOWS.with_borrow(|windows| {
+            windows.values().find_map(|ui| {
+                let index = ui.tabs.iter().position(|tab| {
+                    tab.url == url && tab.view.browser().is_some_and(|b| b.identifier() == id)
+                })?;
+                Some((ui.tabs[index].view.window()?, index))
+            })
+        });
+        if let Some((window, index)) = target {
+            if let Some(view) = active() {
+                super::display_url(&super::current_url(&view));
+            }
+            window.activate();
+            super::activate(&window);
+            super::switch(index);
+            return;
+        }
+    }
     if let Some(view) = active() {
         navigate(&view, url);
         view.request_focus();
@@ -545,8 +582,16 @@ pub(super) fn move_selection(delta: i32) {
     });
 }
 
-pub(super) fn selected_url() -> Option<String> {
-    UI.with_borrow(|ui| ui.and_then(|ui| ui.omnibox.selected_url().map(str::to_owned)))
+pub(super) fn submit(text: &str) {
+    let selected = UI.with_borrow(|ui| {
+        let omnibox = &ui?.omnibox;
+        omnibox.suggestions.get(omnibox.selected?).cloned()
+    });
+    if let Some(item) = selected {
+        activate_url(&item.url, item.kind);
+    } else {
+        activate_url(&super::resolve_input(text, &home_url()), Kind::Url);
+    }
 }
 
 #[cfg(test)]

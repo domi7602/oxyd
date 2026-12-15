@@ -32,7 +32,26 @@ cleanup(){
     rm -rf "$root"
 }
 trap cleanup EXIT
-cli(){ target/release/oxyd-cli --port "$port" "$@"; }
+cli(){ "${OXYD_TEST_CLI:-target/release/oxyd-cli}" --port "$port" "$@"; }
+toggle_shield(){
+    local window width
+    window=$(xdotool getactivewindow) || return 1
+    width=$(xdotool getwindowgeometry --shell "$window" | sed -n 's/^WIDTH=//p') || return 1
+    xdotool mousemove --window "$window" "$((width - 112))" 64 click 1 \
+        key --delay 100 Home Return || return 1
+    for _ in {1..40}; do
+        if [[ -f $filters/allow.txt ]]; then
+            if grep -Fxq '127.0.0.1' "$filters/allow.txt"; then
+                [[ $1 == off ]] && return 0
+            elif [[ $1 == on ]]; then
+                return 0
+            fi
+        fi
+        sleep .1
+    done
+    echo "FEHLER: Shield konnte die Ausnahme nicht umschalten ($1)"
+    return 1
+}
 stop_browser(){
     [[ -n ${pid:-} ]] || return 0
     pkill -KILL -f "user-data-dir=$HOME/.local/share/oxyd/profiles/test" 2>/dev/null || :
@@ -91,10 +110,12 @@ grep -q '^/control.png' "$root/hits.log" || { echo "FEHLER: Kontrollbild kam nie
 ! grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Werbung erreichte den Server"; exit 1; }
 [[ $(cli eval 'getComputedStyle(document.querySelector(".ad-slot")).display') == none ]] || { echo "FEHLER: kosmetischer Filter fehlt"; exit 1; }
 echo 'OK: Netzwerkfilter, kosmetischer Filter, Serverbeweis'
-# Die persistierte Seiten-Ausnahme wird beim nächsten Start geladen. Der
-# Menüpfad selbst ist nicht Teil dieses Tests; hier zählt die Wirkung.
+# Über das Shield ausschalten: sofort neu laden und die Ausnahme beim
+# nächsten Start beibehalten.
+toggle_shield off || exit 1
+for _ in {1..40}; do grep -q '^/ad-banner.png' "$root/hits.log" && break; sleep .1; done
+grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Shield lud die Seite nicht neu"; exit 1; }
 stop_browser
-printf '%s\n' '127.0.0.1' >"$filters/allow.txt"
 : >"$root/hits.log"
 start_browser
 sleep 3
@@ -103,8 +124,8 @@ sleep 2
 grep -q '^/ad-banner.png' "$root/hits.log" || { echo "FEHLER: Ausnahme laesst Werbung nicht durch"; exit 1; }
 echo 'OK: persistierte Seiten-Ausnahme laesst Werbung wieder durch'
 # Ohne Ausnahme muss der Blocker nach einem weiteren Neustart wieder greifen.
+toggle_shield on || exit 1
 stop_browser
-rm -f "$filters/allow.txt"
 : >"$root/hits.log"
 start_browser
 sleep 3

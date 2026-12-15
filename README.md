@@ -5,6 +5,7 @@
 Ein eigener Browser für Linux: Rust, CEF und Chromium 158.
 
 - **Werbeblocker eingebaut** – Brave's `adblock-rust` im Browserprozess, keine Erweiterung
+- **Arbeitsbereiche und Recherche** – Tab-Gruppen lokal speichern und Zitate mit Quellenangabe als Markdown exportieren
 - **Private Fenster** mit eigenem Prozess und temporärem Profil
 - **Tor-Modus** ohne Systemdienst, inklusive Snowflake-Brücke
 - **Agenten-Steuerung** über das DevTools-Protokoll, headless per Default
@@ -16,7 +17,8 @@ Status: Alltagstauglich auf Ubuntu/GNOME (Wayland und X11), aber jung.
 
 ## Installieren (Ubuntu amd64)
 
-Fertige Pakete liegen unter [Releases](https://github.com/domi7602/oxyd/releases):
+Fertige Pakete liegen unter [Releases](https://github.com/domi7602/oxyd/releases);
+die Änderungen stehen im [Changelog](CHANGELOG.md):
 
 ```sh
 sudo apt install ./oxyd_<version>_amd64.deb
@@ -227,6 +229,7 @@ Hostnamen, Loopback, UDP/STUN und Proxy-Ausfall, nicht das öffentliche Tor-Netz
 
 | Aktion | Tastenkürzel |
 | --- | --- |
+| Aktiven Tab nach links / rechts verschieben | Strg+Umschalt+BildAuf / BildAb |
 | Tab wieder öffnen / nach Absturz Sitzung wiederherstellen | Strg+Umschalt+T |
 | Inaktive Tabs pausieren | Strg+Umschalt+Y |
 | Verlauf durchsuchen | Strg+H |
@@ -239,8 +242,9 @@ garantiert aber keine Speicherfreigabe. Die letzten 25 geschlossenen URLs
 bleiben pro Fenster im Arbeitsspeicher. Normale, benannte Desktop-Profile
 speichern offene HTTP(S)-URLs mit Fensterzuordnung und Tab-Auswahl in
 `~/.config/oxyd/<profil>.session.json` (0600). Beim normalen Beenden wird
-die Datei entfernt. Nach einem Absturz steht im **…**-Menü die Wiederherstellung
-bereit. Die URLs können Suchparameter enthalten. Formulare, Datei-URLs, private
+die Datei entfernt. Nach einem Absturz erscheint unter der Lesezeichenleiste
+ein Hinweis mit „Sitzung wiederherstellen“ und „Verwerfen“; die Wiederherstellung
+steht zusätzlich im **…**-Menü bereit. Die URLs können Suchparameter enthalten. Formulare, Datei-URLs, private
 Fenster und Tor-Sitzungen werden nicht in die Sitzungsdatei übernommen.
 
 **…** öffnet Chromiums Passwortmanager, Autofill und Leistungseinstellungen im
@@ -255,6 +259,28 @@ das Auslesen von Canvas ein. Das kann einzelne Webseiten beeinträchtigen.
 **Neue Tor-Identität** öffnet einen getrennten Tor-Prozess mit leerem Profil;
 das bisherige Fenster bleibt geöffnet. Eine andere Exit-IP ist nicht garantiert.
 **Tor-Verbindung prüfen** öffnet die offizielle Prüfseite im Tor-Fenster.
+
+### Arbeitsbereiche und Recherche
+
+Über die Startseite, das **…**-Menü oder die Adressleiste:
+
+- **`oxyd://workspaces`**: Einen Namen eingeben und das aktuelle Fenster
+  speichern. „In neuem Fenster öffnen“ stellt Reihenfolge und zuletzt ausgewählten
+  Web-Tab wieder her. „Aktualisieren“ ersetzt den gespeicherten Stand durch die
+  Tabs des aktuellen Fensters. Gespeichert werden HTTP(S)-Adressen einschließlich
+  Suchparametern. Interne Seiten, lokale Dateien, `.onion`-Adressen und URLs
+  mit Zugangsdaten sind ausgeschlossen.
+- **`oxyd://research`**: Auf einer Webseite Text markieren und per Rechtsklick
+  **Als Quelle speichern** wählen. Das Zitat muss im sichtbaren Hauptinhalt
+  eindeutig sein. Oxyd erfasst URL, Titel, Abschnitt, Abrufzeit, Kontext und
+  SHA-256 des sichtbaren Hauptinhalts wie `oxyd-cli evidence`. Der vollständige
+  Seitentext wird dafür nicht gespeichert. **Als Markdown exportieren** schreibt
+  die Sammlung in eine Datei deiner Wahl.
+
+Beide Sammlungen liegen lokal in `~/.config/oxyd/<profil>.library.json`
+(0600). Sie stehen in normalen Desktop-Profilen zur Verfügung. Private
+Fenster und Tor-Sitzungen greifen darauf nicht zu. Die Recherche auf dem
+Desktop benötigt keinen freigeschalteten Debug-Port.
 
 ## Lokale Laufzeit-Updates (Ubuntu amd64)
 
@@ -290,9 +316,12 @@ dort wird als zusätzliche Filterliste gelesen, eigene Regeln also einfach
 hineinschreiben. Die mitgelieferte Grundliste (`oxyd/resources/bootstrap-filters.txt`)
 greift sofort, auch bevor die vollen Listen einmal geladen wurden.
 
-**…** zeigt oben `Werbung: N blockiert` und darunter den Schalter
-**Werbeblocker auf dieser Seite**. Ein Klick lädt die Seite neu und merkt sich
-den Host in `filters/allow.txt`.
+Die Zahl am **Shield** rechts neben der Adresse gilt für die aktuelle Seite
+im aktiven Tab. Ein Klick zeigt die häufigsten blockierten Hosts (bis zu zehn)
+und die Summe der blockierten Anfragen in dieser Sitzung. Die Statistik bleibt
+im Arbeitsspeicher. **Werbeblocker auf dieser Seite** schaltet die Ausnahme
+um und lädt die Seite neu. Normale Sitzungen speichern die Ausnahme in
+`filters/allow.txt`.
 
 Aktiv in normalen **und** privaten Fenstern. Im Tor-Modus bleibt der Blocker
 aus: zusätzliche Filtermuster würden nur eine weitere Erkennungsfläche bieten.
@@ -324,20 +353,34 @@ ausgelieferten Listen gegen bekannte Tracker (ohne Netzzugriff).
 
 Ein normaler Start (`./target/bundle/oxyd.exe`) öffnet das eigene Fenster:
 
-- Zurück, Vorwärts, Neu laden, Startseite, Adressleiste und kompaktes Tab-Menü.
+- Zurück, Vorwärts, Neu laden, Adressleiste, Lesezeichen-Button und kompaktes Tab-Menü; Startseite im Menü.
 - Brave-ähnliche Omnibox: Vorschläge aus Verlauf, Lesezeichen und offenen Tabs
   sowie direkte Suche/Adresse. Pfeiltasten wählen, Enter öffnet, Esc schließt.
-- Tab-Leiste mit Titel, Schließen-Button und „+" (sichtbar ab zwei Tabs).
+  **Zum Tab wechseln** aktiviert den vorhandenen Tab, auch in anderen Fenstern.
+- Tab-Leiste mit Favicons, Lade- und Pausensymbol, Schließen-Button und „+“.
+  Ziehen sortiert Tabs um, Mittelklick schließt. Favicons werden für besuchte
+  Seiten im Arbeitsspeicher zwischengespeichert. Die Lesezeichenleiste und die
+  Startseite lösen dafür keine eigenen Website-Aufrufe aus.
 - Schloss-Symbol vor der Adressleiste (grün für HTTPS, rot für HTTP) und ein
-  dauerhaft sichtbarer Werbeblocker-Zähler in der Toolbar.
+  dauerhaft sichtbares Werbeblocker-Shield mit Zähler in der Toolbar.
 - Neu laden wird während des Ladens zum Stopp-Button.
 - Strg+T öffnet einen Tab, Strg+Tab wechselt, Strg+W schließt und Strg+L fokussiert die Adresse.
 - Die Lesezeichenleiste bleibt auch ohne Einträge sichtbar. Mit Strg+L die
-  Adresse markieren und in die Leiste ziehen. Ein Klick auf den Titel öffnet
-  die Seite, das × daneben entfernt das Lesezeichen. Stern oder Strg+D
-  schaltet das Lesezeichen für die aktuelle Seite um. Leiste und Stern werden
-  in allen offenen Fenstern desselben Profils aktualisiert.
-- **…** enthält Startseiten- und Sucheinstellungen, im Standardmodus auch die Erweiterungen.
+  Adresse markieren und auf die Leiste ziehen, um ein Lesezeichen anzulegen.
+  Ein Klick auf den Titel öffnet die Seite; Mittelklick öffnet einen neuen Tab.
+  Das Lesezeichen-Icon ist ziehbar und kopiert dabei die URL. Rechtsklick
+  bietet Öffnen, Umbenennen, URL bearbeiten, Kopieren und Löschen. Den Stern
+  gedrückt halten und in die Lesezeichenleiste ziehen legt die aktuelle Seite
+  als Lesezeichen ab; ein Klick auf den Stern oder Strg+D schaltet das
+  Lesezeichen um. Leiste und Stern werden in allen offenen Fenstern desselben
+  Profils aktualisiert.
+- **`oxyd://home`** zeigt in normalen Desktop-Profilen bis zu sechs Schnellzugriffe
+  aus Lesezeichen und Verlauf sowie bis zu fünf zuletzt geschlossene Web-Tabs
+  des Fensters. Das × an einer Kachel blendet die Website für diese Sitzung aus.
+- **… → Einstellungen** (`oxyd://settings`) bietet Suchmaschine, Akzentfarbe,
+  leere Startseite, Ausblenden der Schnellzugriffe und geschlossenen Tabs sowie
+  Sitzungscookies und Verlauf. Der Verlauf der Adressleiste lässt sich getrennt
+  vom Chromium-Verlauf löschen.
 - Links mit `target=_blank` und Webseiten-Pop-ups öffnen sich als Tabs mit Adressleiste.
 
 Der Omnibox-Verlauf wird pro Profil in
@@ -387,7 +430,9 @@ target/release/oxyd-cli down
 ```
 
 - `up` startet headless (OSR, kein X, kein Fenster). Das aktuelle
-  Desktop-Display lehnt die CLI ab.
+  Desktop-Display lehnt die CLI ab. Im Headless-Modus sind Erweiterungen
+  deaktiviert, damit systemweite Desktop-Helfer ohne Wayland/X11 nicht starten
+  und abstürzen.
 - Fenster gibt es nur auf einem virtuellen Display: `up --xvfb` (Xvfb `:99`,
   unsichtbar). `--size 1280x800x24` setzt den Screen. Ohne Farbtiefe wird
   24 verwendet. Für Xvfb und Headless gelten 1–8192 Pixel pro Seite und

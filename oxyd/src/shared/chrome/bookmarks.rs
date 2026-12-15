@@ -1,18 +1,35 @@
 //! Per-profile bookmarks for the desktop toolbar.
-use super::theme::{self, Mode};
+//!
+//! Die Lesezeichenleiste ist eine kleine interne CEF-BrowserView. Damit
+//! unterstuetzt sie natives Drag-and-drop; das Rechtsklick-Menü wird ueber eine
+//! interne Aktion an Rust gemeldet und native gezeichnet.
+use super::theme;
 use super::{PREFS, Preferences, UI, active, current_url, navigate};
 use cef::*;
+use std::collections::HashMap;
 use std::io;
+use std::process::Command;
 
 type Entries = Vec<(String, String)>; // (title, URL)
-const DROP_WIDTH: i32 = 160;
+
+thread_local! {
+    // Keep profile data and the (possibly large) set of icons out of data: URLs.
+    static BAR: String = super::super::html_data_url(
+        &include_str!("../../../resources/bookmarks.html").replace("__THEME__", theme::mode().class())
+    );
+    static STAR: String = star_html_url();
+}
 
 #[derive(Clone)]
 pub(super) struct Bar {
     pub panel: Panel,
-    layout: BoxLayout,
     pub star: LabelButton,
+    view: BrowserView,
+    overlay: OverlayController,
+    star_view: BrowserView,
+    star_overlay: Option<OverlayController>,
     entries: Entries,
+    dirty: bool,
 }
 
 fn path() -> io::Result<std::path::PathBuf> {
@@ -39,178 +56,185 @@ fn allowed(url: &str) -> bool {
         .any(|prefix| url.starts_with(prefix))
 }
 
+pub(super) fn update_icon(origin: &url::Origin, icon: &str) {
+    let views = super::WINDOWS.with_borrow(|windows| {
+        windows
+            .values()
+            .filter(|ui| {
+                ui.bookmarks
+                    .entries
+                    .iter()
+                    .any(|(_, link)| url::Url::parse(link).is_ok_and(|url| url.origin() == *origin))
+            })
+            .map(|ui| ui.bookmarks.view.clone())
+            .collect::<Vec<_>>()
+    });
+    let script = format!(
+        "window.setIcon?.({}, {})",
+        serde_json::json!(origin.ascii_serialization()),
+        serde_json::json!(icon)
+    );
+    for view in views {
+        if let Some(frame) = view.browser().and_then(|b| b.main_frame()) {
+            frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+        }
+    }
+}
+
+fn star_state(url: &str, saved: bool, allowed: bool, cool: bool) -> String {
+    serde_json::json!({
+        "url": url,
+        "saved": saved,
+        "allowed": allowed,
+        "cool": cool,
+    })
+    .to_string()
+}
+
+fn star_html_url() -> String {
+    let state = star_state("", false, false, false);
+    let html = include_str!("../../../resources/star.html")
+        .replace("__STAR_STATE__", &state)
+        .replace("__THEME__", theme::mode().class());
+    super::super::html_data_url(&html)
+}
+
 impl Bar {
-    pub fn new(star: LabelButton) -> Option<Self> {
-        let panel = panel_create(Some(&mut BookmarkPanel::new()))?;
-        panel.set_background_color(theme::palette().toolbar);
-        let light = theme::mode() == Mode::Light;
-        let side = if light {
-            theme::SPACE_LG
-        } else {
-            theme::SPACE_MD
-        };
-        let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 1,
-            between_child_spacing: theme::SPACE_SM,
-            inside_border_insets: Insets {
-                top: if light { theme::SPACE_XS } else { 0 },
-                bottom: theme::SPACE_SM,
-                left: side,
-                right: side,
-            },
-            cross_axis_alignment: AxisAlignment::CENTER,
-            ..Default::default()
-        }))?;
+    pub fn new(star: LabelButton, window: &Window) -> Option<Self> {
         let entries = load().unwrap_or_else(|e| {
             eprintln!("Lesezeichen: {e}");
             Vec::new()
         });
-        let bar = Self {
+        let mut client = BookmarkClient::new(window.id());
+        let mut delegate = BookmarkBrowserViewDelegate::new();
+        let view = browser_view_create(
+            Some(&mut client),
+            Some(&BAR.with(|url| CefString::from(url.as_str()))),
+            Some(&BrowserSettings::default()),
+            None,
+            None,
+            Some(&mut delegate),
+        )?;
+        view.set_prefer_accelerators(1);
+        view.set_visible(1);
+
+        let mut overlay_view = View::from(&view);
+        let overlay = window.add_overlay_view(Some(&mut overlay_view), DockingMode::CUSTOM, 0)?;
+        overlay.set_visible(0);
+
+        let mut star_client = BookmarkClient::new(window.id());
+        let mut star_delegate = BookmarkBrowserViewDelegate::new();
+        let star_view = browser_view_create(
+            Some(&mut star_client),
+            Some(&STAR.with(|url| CefString::from(url.as_str()))),
+            Some(&BrowserSettings::default()),
+            None,
+            None,
+            Some(&mut star_delegate),
+        )?;
+        star_view.set_prefer_accelerators(0);
+        star_view.set_visible(1);
+
+        let panel = panel_create(Some(&mut BookmarkPanelDelegate::new(overlay.clone())))?;
+        panel.set_background_color(theme::palette().toolbar);
+        panel.set_visible(1);
+        let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 0,
+            inside_border_insets: Insets::default(),
+            cross_axis_alignment: AxisAlignment::CENTER,
+            ..Default::default()
+        }))?;
+        let mut spacer_delegate = BookmarkSpacerDelegate::new();
+        let spacer = label_button_create(Some(&mut spacer_delegate), Some(&CefString::from("")))?;
+        spacer.set_focusable(0);
+        spacer.set_minimum_size(Some(&Size {
+            width: 0,
+            height: theme::BOOKMARK_BAR_HEIGHT,
+        }));
+        spacer.set_maximum_size(Some(&Size {
+            width: i32::MAX,
+            height: theme::BOOKMARK_BAR_HEIGHT,
+        }));
+        View::from(&spacer).set_background_color(theme::palette().toolbar);
+        let mut spacer_view = View::from(&spacer);
+        panel.add_child_view(Some(&mut spacer_view));
+        layout.set_flex_for_view(Some(&mut spacer_view), 1);
+
+        Some(Self {
             panel,
-            layout,
             star,
+            view,
+            overlay,
+            star_view,
+            star_overlay: None,
             entries,
+            dirty: false,
+        })
+    }
+
+    pub(super) fn attach_star_overlay(&mut self, window: &Window) {
+        if self.star_overlay.is_some() {
+            return;
+        }
+        let mut overlay_view = View::from(&self.star_view);
+        if let Some(overlay) =
+            window.add_overlay_view(Some(&mut overlay_view), DockingMode::CUSTOM, 0)
+        {
+            overlay.set_visible(0);
+            self.star_overlay = Some(overlay);
+        }
+    }
+
+    pub(super) fn sync_overlay(&self) {
+        self.overlay.set_bounds(Some(&self.panel.bounds()));
+        self.overlay.set_visible(1);
+        let Some(star_overlay) = &self.star_overlay else {
+            return;
         };
-        bar.rebuild();
-        Some(bar)
-    }
-
-    fn rebuild(&self) {
-        self.panel.remove_all_child_views();
-        if !self.entries.is_empty() {
-            add_link(&self.panel, Action::Menu, "»", "Alle Lesezeichen");
-            for (index, (title, url)) in self.entries.iter().enumerate() {
-                let mut label = title.chars().take(24).collect::<String>();
-                if label.len() < title.len() {
-                    label.push('…');
-                }
-                add_link(
-                    &self.panel,
-                    Action::Open(index),
-                    &label,
-                    &format!("{title}\n{url}"),
-                );
-                add_link(
-                    &self.panel,
-                    Action::Remove(index),
-                    "×",
-                    &format!("„{title}“ entfernen"),
-                );
+        if let Some(window) = self.star.window() {
+            let screen = self.star.bounds_in_screen();
+            let client = window.client_area_bounds_in_screen();
+            if screen.width > 0 && screen.height > 0 {
+                star_overlay.set_bounds(Some(&Rect {
+                    x: screen.x - client.x,
+                    y: screen.y - client.y,
+                    width: screen.width,
+                    height: screen.height,
+                }));
+                star_overlay.set_visible(1);
             }
         }
-        // Native Textfelder nehmen auch markierte URLs aus der Adressleiste an.
-        if let Some(field) = textfield_create(Some(&mut DropTarget::new())) {
-            let hint = if self.entries.is_empty() {
-                "URL hierher ziehen oder mit Strg+D ein Lesezeichen hinzufügen"
-            } else {
-                "URL hierher ziehen"
-            };
-            field.set_placeholder_text(Some(&CefString::from(hint)));
-            field.set_accessible_name(Some(&CefString::from("URL als Lesezeichen ablegen")));
-            let mut view = View::from(&field);
-            self.panel.add_child_view(Some(&mut view));
-            self.layout.set_flex_for_view(Some(&mut view), 1);
-        }
-        // Die Lesezeichenleiste ist bewusst permanent sichtbar.
-        fit_links(&self.panel, self.panel.bounds().width);
-        self.panel.set_visible(1);
-        self.panel.invalidate_layout();
     }
-}
 
-// Nach dem Menü folgen Titel/×-Paare und zuletzt das flexible Ablagefeld.
-// Überzählige Einträge bleiben über » erreichbar.
-fn fit_links(panel: &Panel, width: i32) {
-    let count = panel.child_view_count() as i32;
-    if count < 4 || width <= 0 {
-        return;
+    pub(super) fn take_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.dirty)
     }
-    let Some(menu) = panel.child_view_at(0) else {
-        return;
-    };
-    let mut left =
-        width - 2 * theme::SPACE_LG - menu.preferred_size().width - theme::SPACE_SM - DROP_WIDTH;
-    for i in (1..count - 2).step_by(2) {
-        let (Some(title), Some(remove)) = (panel.child_view_at(i), panel.child_view_at(i + 1))
-        else {
-            break;
+
+    pub(super) fn rebuild(&self) {
+        let Some(frame) = self.view.browser().and_then(|b| b.main_frame()) else {
+            return;
         };
-        left -= title.preferred_size().width + remove.preferred_size().width + 2 * theme::SPACE_SM;
-        let visible = (left >= 0) as i32;
-        if title.is_visible() != visible {
-            title.set_visible(visible);
-            remove.set_visible(visible);
-        }
-    }
-}
-
-wrap_panel_delegate! {
-    struct BookmarkPanel {}
-    impl ViewDelegate {
-        fn on_layout_changed(&self, view: Option<&mut View>, bounds: Option<&Rect>) {
-            if let (Some(panel), Some(bounds)) = (view.and_then(|v| v.as_panel()), bounds) {
-                fit_links(&panel, bounds.width);
-            }
-        }
-        fn on_theme_changed(&self, view: Option<&mut View>) {
-            if let Some(view) = view {
-                view.set_background_color(theme::palette().toolbar);
-            }
-        }
-    }
-    impl PanelDelegate {}
-}
-
-wrap_textfield_delegate! {
-    struct DropTarget {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: DROP_WIDTH, height: theme::BOOKMARK_HEIGHT + 4 }
-        }
-    }
-    impl TextfieldDelegate {
-        fn on_after_user_action(&self, field: Option<&mut Textfield>) {
-            let Some(field) = field else { return };
-            let text = CefString::from(&field.text()).to_string();
-            if text.is_empty() { return; }
-            field.set_text(Some(&CefString::from("")));
-            let raw = text.trim();
-            if !allowed(raw) || raw.chars().any(char::is_control) { return; }
-            let Ok(url) = url::Url::parse(raw) else { return };
-            let Some(window) = field.window() else { return };
-            post_task(ThreadId::UI, Some(&mut SaveDrop::new(window.id(), url.to_string())));
-        }
-    }
-}
-
-wrap_task! {
-    struct SaveDrop { window_id: i32, url: String, }
-    impl Task {
-        fn execute(&self) {
-            super::in_window(self.window_id, || {
-                let Some(view) = active() else { return };
-                let current = current_url(&view);
-                let title = if self.url == current { current_title() } else { String::new() };
-                save(self.url.clone(), title, false);
-                if self.url == current {
-                    if let Some(address) = super::address() {
-                        address.set_text(Some(&CefString::from(current.as_str())));
-                    }
-                }
-            });
-        }
+        let entries = self
+            .entries
+            .iter()
+            .map(|(title, url)| (title, url, super::tabs::cached_icon(url)))
+            .collect::<Vec<_>>();
+        let script = format!("window.renderBookmarks?.({})", serde_json::json!(entries));
+        frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
     }
 }
 
 pub(super) fn refresh(url: &str) {
-    UI.with_borrow(|state| {
-        let Some(ui) = state else { return };
+    let update = UI.with_borrow(|state| {
+        let ui = state?;
         let bar = &ui.bookmarks;
         let saved = bar.entries.iter().any(|(_, link)| link == url);
+        let cool = PREFS.with_borrow(|p| p.cool);
         let icon = if !saved {
             crate::shared::icons::bookmark_outline()
         } else {
-            crate::shared::icons::bookmark_saved(PREFS.with_borrow(|p| p.cool))
+            crate::shared::icons::bookmark_saved(cool)
         };
         if let Some(mut image) = image_create() {
             image.add_png(2.0, Some(icon));
@@ -224,18 +248,31 @@ pub(super) fn refresh(url: &str) {
         });
         bar.star.set_tooltip_text(Some(&label));
         bar.star.set_accessible_name(Some(&label));
+        let state = star_state(url, saved, allowed(url), cool);
+        let script = format!(
+            "window.__oxydStar={state};window.applyStar&&window.applyStar(window.__oxydStar);"
+        );
+        Some((bar.star_view.clone(), script))
     });
+    if let Some((view, script)) = update
+        && let Some(frame) = view.browser().and_then(|b| b.main_frame())
+    {
+        frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+    }
 }
 
 pub(super) fn sync_preferences() {
     let Some(view) = active() else { return };
-    UI.with_borrow(|state| {
-        if let Some(ui) = state {
-            ui.bookmarks.panel.set_visible(1);
-        }
+    let bar = UI.with_borrow(|state| {
+        let ui = state?;
+        ui.bookmarks.panel.set_visible(1);
+        Some(ui.bookmarks.clone())
     });
     if let Some(window) = view.window() {
         window.layout();
+    }
+    if let Some(bar) = bar {
+        bar.sync_overlay();
     }
     refresh(&current_url(&view));
 }
@@ -260,15 +297,22 @@ fn change(edit: impl FnOnce(&mut Entries)) -> io::Result<()> {
     let mut file = options.open(&temp)?;
     serde_json::to_writer_pretty(&mut file, &entries)?;
     file.sync_all()?;
-    std::fs::rename(temp, path)?;
+    std::fs::rename(temp, &path)?;
     drop(lock);
-    // CEF layout callbacks can re-enter the window registry.
+    // CEF layout callbacks can re-enter the window registry. Only the active
+    // window reloads its overlay now; background windows catch up on focus.
+    let current = super::CURRENT.get();
     let bars = super::WINDOWS.with_borrow_mut(|windows| {
         windows
             .iter_mut()
-            .map(|(&id, ui)| {
+            .filter_map(|(&id, ui)| {
                 ui.bookmarks.entries.clone_from(&entries);
-                (id, ui.bookmarks.clone())
+                if id == current {
+                    Some((id, ui.bookmarks.clone()))
+                } else {
+                    ui.bookmarks.dirty = true;
+                    None
+                }
             })
             .collect::<Vec<_>>()
     });
@@ -278,6 +322,7 @@ fn change(edit: impl FnOnce(&mut Entries)) -> io::Result<()> {
             sync_preferences();
         });
     }
+    super::pages::refresh_all();
     Ok(())
 }
 
@@ -308,7 +353,7 @@ fn save(url: String, title: String, remove: bool) {
         if remove {
             entries.retain(|(_, link)| link != &url);
         } else if !entries.iter().any(|(_, link)| link == &url) {
-            let title = if title.is_empty() || title == "Oxyd" {
+            let title = if title.trim().is_empty() || title == "Oxyd" {
                 url.clone()
             } else {
                 title
@@ -329,36 +374,275 @@ fn open(url: &str) {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Action {
-    Menu,
-    Open(usize),
-    Remove(usize),
+fn complete_dropped_url(dropped: &str, current: &str) -> String {
+    if !dropped.is_empty() && current.len() > dropped.len() && current.starts_with(dropped) {
+        current.to_owned()
+    } else {
+        dropped.to_owned()
+    }
 }
 
-fn remove(url: String) {
-    // Erst nach dem Klick neu aufbauen: Der auslösende Button wird dabei entfernt.
-    post_task(
-        ThreadId::UI,
-        Some(&mut RemoveBookmark::new(super::CURRENT.get(), url)),
-    );
+#[derive(Clone, Debug)]
+enum BookmarkAction {
+    Open(usize),
+    New(usize),
+    Context { index: usize, x: i32, y: i32 },
+    Rename { index: usize, title: String },
+    Edit { index: usize, url: String },
+    Delete(usize),
+    Add { url: String, title: String },
+    Toggle,
+}
+
+fn parse_action(raw: &str) -> Option<BookmarkAction> {
+    let rest = raw.strip_prefix("oxyd-bookmark:")?;
+    let (name, query) = rest.split_once('?').unwrap_or((rest, ""));
+    let params: HashMap<String, String> = url::form_urlencoded::parse(query.as_bytes())
+        .into_owned()
+        .collect();
+    let index = || params.get("index").and_then(|value| value.parse().ok());
+    match name {
+        "open" => Some(BookmarkAction::Open(index()?)),
+        "new" => Some(BookmarkAction::New(index()?)),
+        "context" => Some(BookmarkAction::Context {
+            index: index()?,
+            x: params.get("x")?.parse().ok()?,
+            y: params.get("y")?.parse().ok()?,
+        }),
+        "rename" => Some(BookmarkAction::Rename {
+            index: index()?,
+            title: params.get("title")?.clone(),
+        }),
+        "edit" => Some(BookmarkAction::Edit {
+            index: index()?,
+            url: params.get("url")?.clone(),
+        }),
+        "delete" => Some(BookmarkAction::Delete(index()?)),
+        "add" => Some(BookmarkAction::Add {
+            url: params.get("url")?.clone(),
+            title: params.get("title").cloned().unwrap_or_default(),
+        }),
+        "toggle" => Some(BookmarkAction::Toggle),
+        _ => None,
+    }
+}
+
+fn entry(index: usize) -> Option<(String, String)> {
+    UI.with_borrow(|ui| ui?.bookmarks.entries.get(index).cloned())
+}
+
+fn handle_action(window_id: i32, action: &BookmarkAction) {
+    match action {
+        BookmarkAction::Open(index) => {
+            if let Some((_, url)) = entry(*index) {
+                open(&url);
+            }
+        }
+        BookmarkAction::New(index) => {
+            if let Some((_, url)) = entry(*index) {
+                super::new_tab(&url);
+            }
+        }
+        BookmarkAction::Context { index, x, y } => {
+            show_context_menu(window_id, *index, *x, *y);
+        }
+        BookmarkAction::Rename { index, title } => {
+            let title = title.trim().to_string();
+            if title.is_empty() {
+                return;
+            }
+            if let Err(e) = change(|items| {
+                if let Some(item) = items.get_mut(*index) {
+                    item.0 = title.clone();
+                }
+            }) {
+                eprintln!("Lesezeichen: {e}");
+            }
+        }
+        BookmarkAction::Edit { index, url } => {
+            if !allowed(url) || url.chars().any(char::is_control) {
+                return;
+            }
+            let Ok(parsed) = url::Url::parse(url) else {
+                return;
+            };
+            let url = parsed.to_string();
+            if let Err(e) = change(|items| {
+                if let Some(item) = items.get_mut(*index) {
+                    item.1 = url.clone();
+                }
+            }) {
+                eprintln!("Lesezeichen: {e}");
+            }
+        }
+        BookmarkAction::Delete(index) => {
+            if let Err(e) = change(|items| {
+                if *index < items.len() {
+                    items.remove(*index);
+                }
+            }) {
+                eprintln!("Lesezeichen: {e}");
+            }
+        }
+        BookmarkAction::Add { url, title } => {
+            let current = active().map(|view| current_url(&view)).unwrap_or_default();
+            let url = complete_dropped_url(url, &current);
+            if !allowed(&url) || url.chars().any(char::is_control) {
+                return;
+            }
+            let Ok(parsed) = url::Url::parse(&url) else {
+                return;
+            };
+            let title = if title.trim().is_empty() {
+                current_title()
+            } else {
+                title.clone()
+            };
+            save(parsed.to_string(), title, false);
+        }
+        BookmarkAction::Toggle => toggle(),
+    }
+}
+
+fn post_action(window_id: i32, action: BookmarkAction) {
+    let mut task = BookmarkActionTask::new(window_id, action);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+fn bookmark_index(url: &str) -> Option<usize> {
+    UI.with_borrow(|ui| {
+        ui?.bookmarks
+            .entries
+            .iter()
+            .position(|(_, candidate)| candidate == url)
+    })
+}
+
+fn show_context_menu(window_id: i32, index: usize, x: i32, y: i32) {
+    super::in_window(window_id, || {
+        let Some(origin) =
+            UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.bookmarks.view.bounds_in_screen()))
+        else {
+            return;
+        };
+        let Some(window) = active().and_then(|view| view.window()) else {
+            return;
+        };
+        let Some(mut model) =
+            menu_model_create(Some(&mut BookmarkContextMenuActions::new(window_id, index)))
+        else {
+            return;
+        };
+        model.add_item(1, Some(&CefString::from("Öffnen")));
+        model.add_item(2, Some(&CefString::from("In neuem Tab öffnen")));
+        model.add_separator();
+        model.add_item(3, Some(&CefString::from("Umbenennen")));
+        model.add_item(4, Some(&CefString::from("URL bearbeiten")));
+        model.add_item(5, Some(&CefString::from("Adresse kopieren")));
+        model.add_separator();
+        model.add_item(6, Some(&CefString::from("Löschen")));
+        for (kind, color) in theme::menu_colors() {
+            model.set_color_at(-1, kind, color);
+        }
+        window.show_menu(
+            Some(&mut model),
+            Some(&Point {
+                x: origin.x + x,
+                y: origin.y + y,
+            }),
+            MenuAnchorPosition::TOPLEFT,
+        );
+    });
+}
+
+fn handle_context_command(window_id: i32, index: usize, command_id: i32) {
+    super::in_window(window_id, || match command_id {
+        1 => post_action(window_id, BookmarkAction::Open(index)),
+        2 => post_action(window_id, BookmarkAction::New(index)),
+        3 => edit_with_zenity(window_id, index, false),
+        4 => edit_with_zenity(window_id, index, true),
+        5 => copy_url(window_id, index),
+        6 => post_action(window_id, BookmarkAction::Delete(index)),
+        _ => {}
+    });
+}
+
+fn copy_url(window_id: i32, index: usize) {
+    super::in_window(window_id, || {
+        let Some((_, url)) = entry(index) else { return };
+        let Some(view) = UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.bookmarks.view.clone()))
+        else {
+            return;
+        };
+        let Some(browser) = view.browser() else {
+            return;
+        };
+        let Some(frame) = browser.main_frame() else {
+            return;
+        };
+        let quoted = serde_json::to_string(&url).unwrap_or_else(|_| "\"\"".to_string());
+        let script = format!(
+            r#"(async()=>{{const text={quoted};try{{await navigator.clipboard.writeText(text)}}catch{{const field=document.createElement('textarea');field.value=text;field.style.position='fixed';field.style.opacity='0';document.body.append(field);field.select();document.execCommand('copy');field.remove();}}}})()"#
+        );
+        frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+    });
+}
+
+fn edit_with_zenity(window_id: i32, index: usize, edit_url: bool) {
+    let Some((title, url)) = entry(index) else {
+        return;
+    };
+    std::thread::spawn(move || {
+        let mut command = Command::new("zenity");
+        if edit_url {
+            command
+                .args(["--entry", "--title=URL bearbeiten", "--text=URL"])
+                .arg(format!("--entry-text={url}"));
+        } else {
+            command
+                .args(["--entry", "--title=Lesezeichen umbenennen", "--text=Name"])
+                .arg(format!("--entry-text={title}"));
+        }
+        match command.output() {
+            Ok(output) => {
+                if !output.status.success() {
+                    let error = String::from_utf8_lossy(&output.stderr);
+                    eprintln!("Lesezeichen-Dialog: {error}");
+                    return;
+                }
+                let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
+                if value.is_empty() {
+                    return;
+                }
+                let action = if edit_url {
+                    BookmarkAction::Edit { index, url: value }
+                } else {
+                    BookmarkAction::Rename {
+                        index,
+                        title: value,
+                    }
+                };
+                post_action(window_id, action);
+            }
+            Err(error) => eprintln!("Lesezeichen-Dialog: {error}"),
+        }
+    });
 }
 
 wrap_task! {
-    struct RemoveBookmark { window_id: i32, url: String, }
+    struct BookmarkActionTask {
+        window_id: i32,
+        action: BookmarkAction,
+    }
     impl Task {
         fn execute(&self) {
-            super::in_window(self.window_id, || {
-                if let Err(e) = change(|items| items.retain(|(_, link)| link != &self.url)) {
-                    eprintln!("Lesezeichen: {e}");
-                }
-            });
+            super::in_window(self.window_id, || handle_action(self.window_id, &self.action));
         }
     }
 }
 
 wrap_button_delegate! {
-    struct BookmarkLink { action: Action, }
+    struct BookmarkSpacerDelegate {}
     impl ViewDelegate {
         fn on_theme_changed(&self, view: Option<&mut View>) {
             if let Some(view) = view {
@@ -366,115 +650,193 @@ wrap_button_delegate! {
             }
         }
     }
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, button: Option<&mut Button>) {
-            let Some(button) = button else { return };
-            let Some(window) = button.window() else { return };
-            super::in_window(window.id(), || {
-                let url = |i: usize| UI.with_borrow(|s| Some(s?.bookmarks.entries.get(i)?.1.clone()));
-                match self.action {
-                    Action::Open(i) => if let Some(link) = url(i) { open(&link); },
-                    Action::Remove(i) => if let Some(link) = url(i) { remove(link); },
-                    Action::Menu => show_all(button),
+    impl ButtonDelegate {}
+}
+
+wrap_panel_delegate! {
+    struct BookmarkPanelDelegate { overlay: OverlayController, }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 0, height: theme::BOOKMARK_BAR_HEIGHT }
+        }
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 0, height: theme::BOOKMARK_BAR_HEIGHT }
+        }
+        fn maximum_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: i32::MAX, height: theme::BOOKMARK_BAR_HEIGHT }
+        }
+        fn on_layout_changed(&self, _view: Option<&mut View>, bounds: Option<&Rect>) {
+            if let Some(bounds) = bounds {
+                self.overlay.set_bounds(Some(bounds));
+            }
+        }
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(theme::palette().toolbar);
+            }
+        }
+    }
+    impl PanelDelegate {}
+}
+
+wrap_request_handler! {
+    struct BookmarkRequestHandler { window_id: i32, }
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            _browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _gesture: i32,
+            _redirect: i32,
+        ) -> i32 {
+            if frame.is_none_or(|frame| frame.is_main() == 0) {
+                return 1;
+            }
+            let Some(request) = request else { return 1 };
+            let url = CefString::from(&request.url()).to_string();
+            if BAR.with(|bar| *bar == url) || STAR.with(|star| *star == url) {
+                return 0;
+            }
+            if let Some(action) = parse_action(&url) {
+                let mut task = BookmarkActionTask::new(self.window_id, action);
+                post_task(ThreadId::UI, Some(&mut task));
+            }
+            1
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct BookmarkLoad { window_id: i32, }
+    impl LoadHandler {
+        fn on_load_end(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>, _status: i32) {
+            let Some(frame) = frame else { return };
+            let url = CefString::from(&frame.url()).to_string();
+            super::in_window(self.window_id, || {
+                if BAR.with(|bar| *bar == url)
+                    && let Some(bar) = UI.with_borrow(|ui| Some(ui?.bookmarks.clone()))
+                {
+                    bar.rebuild();
+                } else if STAR.with(|star| *star == url) && let Some(view) = active() {
+                    refresh(&current_url(&view));
                 }
             });
         }
     }
 }
 
-fn add_link(panel: &Panel, action: Action, label: &str, tooltip: &str) -> Option<LabelButton> {
-    let mut delegate = BookmarkLink::new(action);
-    let button = label_button_create(Some(&mut delegate), Some(&CefString::from(label)))?;
-    button.set_tooltip_text(Some(&CefString::from(tooltip)));
-    button.set_accessible_name(Some(&CefString::from(
-        if matches!(action, Action::Open(_)) {
-            label
-        } else {
-            tooltip
-        },
-    )));
-    let palette = super::theme::palette();
-    let remove = matches!(action, Action::Remove(_));
-    button.set_enabled_text_colors(if remove {
-        palette.text_muted
-    } else {
-        palette.text
-    });
-    for (state, color) in [
-        (
-            ButtonState::HOVERED,
-            if remove {
-                palette.danger
-            } else {
-                palette.accent
-            },
-        ),
-        (ButtonState::PRESSED, palette.accent),
-        (ButtonState::DISABLED, palette.text_muted),
-    ] {
-        button.set_text_color(state, color);
-    }
-    button.set_minimum_size(Some(&Size {
-        width: if remove { 22 } else { 28 },
-        height: super::theme::BOOKMARK_HEIGHT,
-    }));
-    button.set_maximum_size(Some(&Size {
-        width: super::theme::BOOKMARK_MAX_WIDTH,
-        height: 28,
-    }));
-    button.set_ink_drop_enabled(1);
-    panel.add_child_view(Some(&mut View::from(&button)));
-    Some(button)
-}
-
 wrap_menu_model_delegate! {
-    struct BookmarkMenu { window_id: i32, entries: Entries, }
+    struct BookmarkContextMenuActions {
+        window_id: i32,
+        index: usize,
+    }
     impl MenuModelDelegate {
         fn execute_command(&self, _model: Option<&mut MenuModel>, id: i32, _flags: EventFlags) {
-            if id < 1 { return; }
-            let index = ((id - 1) / 2) as usize;
-            let Some((_, url)) = self.entries.get(index) else { return };
-            super::in_window(self.window_id, || {
-                if id % 2 == 1 { open(url); } else { remove(url.clone()); }
-            });
+            handle_context_command(self.window_id, self.index, id);
         }
     }
 }
 
-fn show_all(button: &Button) {
-    let Some(window) = button.window() else {
-        return;
-    };
-    let Some(entries) = UI.with_borrow(|ui| Some(ui?.bookmarks.entries.clone())) else {
-        return;
-    };
-    let Some(mut model) = menu_model_create(Some(&mut BookmarkMenu::new(window.id(), entries)))
-    else {
-        return;
-    };
-    let Some(remove) = model.add_sub_menu(0, Some(&CefString::from("Lesezeichen entfernen")))
-    else {
-        return;
-    };
-    model.add_separator();
-    UI.with_borrow(|state| {
-        let Some(ui) = state else { return };
-        for (i, (title, url)) in ui.bookmarks.entries.iter().enumerate() {
-            let id = i as i32 * 2 + 1;
-            let name = title.chars().take(48).collect::<String>();
-            let host = url.split('/').nth(2).unwrap_or_default();
-            let label = CefString::from(format!("{name}    {host}").replace('&', "&&").as_str());
-            model.add_item(id, Some(&label));
-            remove.add_item(id + 1, Some(&label));
+wrap_context_menu_handler! {
+    struct BookmarkContextMenuHandler { window_id: i32, }
+    impl ContextMenuHandler {
+        fn run_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            params: Option<&mut ContextMenuParams>,
+            _model: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>,
+        ) -> i32 {
+            super::in_window(self.window_id, || {
+                let Some(params) = params else { return 0 };
+                let url = CefString::from(&params.unfiltered_link_url()).to_string();
+                let url = if url.is_empty() {
+                    CefString::from(&params.link_url()).to_string()
+                } else {
+                    url
+                };
+                let Some(index) = bookmark_index(&url) else { return 0 };
+                show_context_menu(self.window_id, index, params.xcoord(), params.ycoord());
+                if let Some(callback) = callback {
+                    callback.cancel();
+                }
+                1
+            })
         }
-    });
-    let r = button.bounds_in_screen();
-    window.show_menu(
-        Some(&mut model),
-        Some(&Point {
-            x: r.x,
-            y: r.y + r.height,
-        }),
-        MenuAnchorPosition::TOPLEFT,
-    );
+    }
+}
+
+wrap_client! {
+    struct BookmarkClient { window_id: i32, }
+    impl Client {
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(BookmarkLoad::new(self.window_id))
+        }
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(BookmarkRequestHandler::new(self.window_id))
+        }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(BookmarkContextMenuHandler::new(self.window_id))
+        }
+    }
+}
+
+wrap_browser_view_delegate! {
+    struct BookmarkBrowserViewDelegate {}
+    impl ViewDelegate {}
+    impl BrowserViewDelegate {
+        fn browser_runtime_style(&self) -> RuntimeStyle {
+            RuntimeStyle::ALLOY
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abgeschnittenen_drag_aus_der_adressleiste_ergaenzen() {
+        assert_eq!(
+            complete_dropped_url(
+                "file:///home/dominik/Dokumente/Sta",
+                "file:///home/dominik/Dokumente/Standardprojekt/oxyd/README.md",
+            ),
+            "file:///home/dominik/Dokumente/Standardprojekt/oxyd/README.md",
+        );
+        assert_eq!(
+            complete_dropped_url("https://example.com/", "https://other.example/"),
+            "https://example.com/",
+        );
+    }
+
+    #[test]
+    fn parsiert_lesezeichen_aktionen() {
+        assert!(matches!(
+            parse_action("oxyd-bookmark:rename?index=2&title=Hallo%20Welt"),
+            Some(BookmarkAction::Rename { index: 2, title }) if title == "Hallo Welt"
+        ));
+        assert!(matches!(
+            parse_action("oxyd-bookmark:edit?index=1&url=https%3A%2F%2Fexample.com%2F"),
+            Some(BookmarkAction::Edit { index: 1, url }) if url == "https://example.com/"
+        ));
+        assert!(matches!(
+            parse_action("oxyd-bookmark:add?url=https%3A%2F%2Fexample.com%2F"),
+            Some(BookmarkAction::Add { url, .. }) if url == "https://example.com/"
+        ));
+        assert!(matches!(
+            parse_action("oxyd-bookmark:context?index=3&x=42&y=17"),
+            Some(BookmarkAction::Context {
+                index: 3,
+                x: 42,
+                y: 17
+            })
+        ));
+        assert!(matches!(
+            parse_action("oxyd-bookmark:toggle"),
+            Some(BookmarkAction::Toggle)
+        ));
+    }
 }

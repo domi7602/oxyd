@@ -905,7 +905,9 @@ dependencies = [
  "adblock",
  "cef",
  "libc",
+ "serde",
  "serde_json",
+ "sha2",
  "url",
  "x11-dl",
 ]

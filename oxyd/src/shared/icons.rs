@@ -40,10 +40,10 @@ themed! {
     back => "back.png";
     bookmark_outline => "star.png";
     forward => "forward.png";
-    home => "home.png";
     menu => "menu.png";
-    new_tab => "new.png";
     reload => "reload.png";
+    search => "search.png";
+    shield => "shield.png";
     stop => "stop.png";
     tabs => "tabs.png";
     security_secure => "lock.png";

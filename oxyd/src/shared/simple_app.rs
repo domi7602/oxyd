@@ -41,6 +41,13 @@ wrap_window_delegate! {
                 height: 800,
             }
         }
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if self.start_url.is_some()
+                && let Some(view) = view
+            {
+                view.set_background_color(super::theme::palette().window);
+            }
+        }
     }
 
     impl PanelDelegate {}
@@ -72,7 +79,6 @@ wrap_window_delegate! {
                 return;
             };
 
-            super::icons::set_window_icons(window);
             if let Some(start_url) = &self.start_url {
                 // Eigene UI: Toolbar oben, BrowserView darunter.
                 super::chrome::build_ui(window, browser_view, start_url);
@@ -87,12 +93,27 @@ wrap_window_delegate! {
 
             if self.initial_show_state != ShowState::HIDDEN {
                 window.show();
+                super::chrome::sync_overlays();
             }
+            super::icons::set_window_icons(window);
         }
 
         fn on_window_activation_changed(&self, window: Option<&mut Window>, active: i32) {
             if self.start_url.is_some() && active != 0 {
                 if let Some(w) = window { super::chrome::activate(w); }
+            }
+        }
+
+        fn on_window_bounds_changed(&self, window: Option<&mut Window>, _new_bounds: Option<&Rect>) {
+            if self.start_url.is_none() {
+                return;
+            }
+            if let Some(window) = window {
+                let id = window.id();
+                super::chrome::in_window(id, || {
+                    window.layout();
+                    super::chrome::sync_overlays();
+                });
             }
         }
 
@@ -337,6 +358,10 @@ wrap_browser_process_handler! {
                         None,
                     );
                 }
+                #[cfg(unix)]
+                if let Some(client) = self.default_client() {
+                    super::control::start(client);
+                }
             } else if use_views {
                 // Create the BrowserView.
                 let url = CefString::from(start_url.as_str());
@@ -425,24 +450,29 @@ pub fn manager(host: &BrowserHost, url: &str) {
 }
 
 pub fn new_window(host: &BrowserHost) -> Option<Window> {
-    let url = super::chrome::home_url();
+    window_with_tabs(host, super::chrome::home_url(), Vec::new())
+}
+
+pub fn window_with_tabs(
+    host: &BrowserHost,
+    url: String,
+    additional: Vec<String>,
+) -> Option<Window> {
     let mut delegate = SimpleBrowserViewDelegate::new(RuntimeStyle::ALLOY);
-    let Some(view) = browser_view_create(
+    let view = browser_view_create(
         host.client().as_mut(),
         Some(&CefString::from(url.as_str())),
         Some(&BrowserSettings::default()),
         None,
         host.request_context().as_mut(),
         Some(&mut delegate),
-    ) else {
-        return None;
-    };
+    )?;
     let mut window = SimpleWindowDelegate::new(
         RefCell::new(Some(view)),
         RuntimeStyle::ALLOY,
         ShowState::NORMAL,
         Some(url),
-        Vec::new(),
+        additional,
     );
     window_create_top_level(Some(&mut window))
 }

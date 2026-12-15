@@ -2,6 +2,7 @@
 <html lang="de">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Oxyd</title>
 <style>
   /* Dunkel ist der Default (kein Flag in #...). Heller Modus per #light. */
@@ -25,14 +26,15 @@
   :root.light.tor { --accent:#6b3fa0; --glow:107 63 160 }
   * { box-sizing:border-box }
   body {
-    margin:0; height:100dvh; display:grid; place-items:center;
+    margin:0; min-height:100dvh; display:grid; place-items:center;
+    color:var(--text); font:14px/1.45 system-ui;
     background:radial-gradient(ellipse 75% 65% at 50% 108%,rgb(var(--glow) / .095),transparent),
                radial-gradient(ellipse at 50% 0%,var(--bg-top),transparent 70%),var(--bg);
     transition:background-color .2s ease;
   }
   form {
-    width:min(580px,86vw); display:flex; align-items:center; gap:14px;
-    padding:8px 10px 8px 20px; border-radius:28px; margin-bottom:7vh;
+    display:flex; align-items:center; gap:14px;
+    padding:8px 10px 8px 20px; border-radius:28px;
     background:var(--field); border:1px solid var(--field-border);
     box-shadow:0 12px 40px #0002; transition:border-color .18s,background .18s;
   }
@@ -40,21 +42,21 @@
   svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
   form>svg { color:var(--muted) }
   input { flex:1; min-width:0; border:none; background:none; outline:none; color:var(--text); font:16px system-ui; caret-color:var(--accent) }
+  input::placeholder { color:var(--muted); opacity:1 }
   button { width:36px; height:36px; display:grid; place-items:center; border:0; border-radius:50%; cursor:pointer; color:var(--accent); background:rgb(var(--glow) / .14) }
   button:hover { background:rgb(var(--glow) / .28) }
-  .brand { display:none }
+  main { width:min(600px,90vw); padding:36px 0 8vh }
   .light body {
     background:radial-gradient(ellipse 75% 65% at 20% 110%,rgb(var(--glow) / .09),transparent),
                linear-gradient(160deg,var(--bg-top),var(--bg));
   }
-  .light main { margin-bottom:8vh }
-  .light .brand {
+  .brand {
     display:flex; align-items:center; justify-content:center; gap:12px;
     margin-bottom:30px; color:var(--text); font:650 42px/1 system-ui; letter-spacing:-.05em;
   }
   .brand svg { width:44px; height:44px; color:var(--accent); stroke:none }
   .light form {
-    margin:0; width:min(600px,92vw); border-radius:32px;
+    border-radius:32px;
     box-shadow:0 2px 6px #20283308,0 12px 32px #2028330d;
     transition:border-color .18s,box-shadow .18s;
   }
@@ -62,11 +64,35 @@
     border-color:var(--accent);
     box-shadow:0 0 0 4px rgb(var(--glow) / .1),0 12px 32px #20283312;
   }
-  .light input::placeholder { color:var(--muted); opacity:1 }
   .light button { flex:none; width:40px; height:40px; background:var(--accent); color:white }
-  .light button:hover { filter:brightness(.9) }
-  .light button:focus-visible { outline:2px solid var(--accent); outline-offset:3px }
-  @media (max-height:300px) { .light .brand { display:none } }
+  button:hover { filter:brightness(.9) }
+  :focus-visible:not(input) { outline:2px solid var(--accent); outline-offset:3px }
+  #mode { text-align:center; color:var(--muted); margin:16px 0 0 }
+  #quick { display:grid; grid-template-columns:repeat(auto-fit,minmax(82px,1fr)); gap:8px; margin-top:24px }
+  a { text-decoration:none; color:var(--muted); border-radius:14px; padding:10px; min-width:0 }
+  a:hover, nav button:hover { background:var(--field); color:var(--text) }
+  a span { display:block; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; font-size:13px }
+  #quick > div { position:relative; min-width:0 }
+  #quick a { display:block; text-align:center }
+  #quick button { width:21px; height:21px; font-size:16px; position:absolute; right:0; top:0;
+    background:var(--field); color:var(--muted); opacity:0 }
+  #quick > div:hover button, #quick button:focus-visible { opacity:1 }
+  #quick button:hover { color:var(--accent); background:var(--field-focus) }
+  @media (hover:none) { #quick button { opacity:1 } }
+  #quick b { display:grid; place-items:center; width:42px; height:42px; margin:0 auto 8px;
+    background:var(--field); border:1px solid var(--field-border); border-radius:14px; color:var(--accent); font-size:19px }
+  #quick img { width:22px; height:22px }
+  #recent { margin:24px 6px 0; border-top:1px solid var(--field-border); padding-top:14px }
+  h2 { font-size:13px; font-weight:600; margin:0 10px 6px }
+  #closed a { display:flex; align-items:center; gap:10px; padding:7px 10px; border-radius:8px }
+  #closed svg { width:16px; height:16px; flex:none }
+  nav { display:flex; justify-content:center; flex-wrap:wrap; gap:6px; margin-top:24px }
+  nav button, .light nav button { display:flex; gap:7px; padding:8px 12px; font:13px system-ui; width:auto;
+    height:auto; border-radius:10px; background:transparent; color:var(--muted) }
+  nav button:hover, .light nav button:hover { background:var(--field); color:var(--accent) }
+  nav svg { width:16px; height:16px }
+  [hidden] { display:none !important }
+  @media (max-height:300px) { .brand { display:none } }
   @media (prefers-reduced-motion:reduce) { body,form,.light form { transition:none } }
   :root.blank main { display:none }
 </style>
@@ -83,31 +109,100 @@
   <input id="q" aria-label="Suche oder Adresse" spellcheck="false">
   <button aria-label="Öffnen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
 </form>
+<div id="mode" hidden></div>
+<div id="quick" aria-label="Schnellzugriff" hidden></div>
+<section id="recent" hidden>
+  <h2>Zuletzt geschlossen</h2>
+  <div id="closed"></div>
+</section>
+<nav hidden>
+  <button data-page="workspaces"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="15" rx="3"/><path d="M7 3h10M3 11h18M10 11v10"/></svg>Arbeitsbereiche</button>
+  <button data-page="research"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v15q5-2 10 1 5-3 10-1V5q-5-2-10 1v15"/></svg>Recherche</button>
+  <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m5 0h8M3 18h10m5 0h3"/><circle cx="10.5" cy="6" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></svg>Einstellungen</button>
+</nav>
 </main>
 <script>
   const input = document.getElementById('q');
-  let prefs;
-  function applyPreferences() {
-    prefs = new URLSearchParams(location.hash.slice(1));
-    const light = prefs.has('light');
-    input.placeholder = light ? 'Suche oder Adresse' : '';
+  const flags = new URLSearchParams(location.hash.slice(1));
+  let google;
+  function applyPreferences(prefs) {
+    const light = prefs.theme === 'light';
+    google = prefs.google;
+    input.placeholder = 'Mit Oxyd suchen oder eine URL eingeben';
     document.documentElement.classList.toggle('light', light);
     document.documentElement.classList.toggle('dark', !light);
-    document.documentElement.classList.toggle('tor', prefs.has('tor'));
-    document.documentElement.classList.toggle('cool', prefs.has('cool'));
-    document.documentElement.classList.toggle('blank', prefs.has('blank'));
+    document.documentElement.classList.toggle('tor', flags.has('tor'));
+    document.documentElement.classList.toggle('cool', prefs.cool);
+    document.documentElement.classList.toggle('blank', prefs.blank);
+    const mode = document.getElementById('mode');
+    mode.hidden = !flags.has('private');
+    mode.textContent = flags.has('tor') ? 'Privates Fenster mit Tor' : 'Privates Fenster';
   }
-  window.addEventListener('hashchange', applyPreferences);
-  applyPreferences();
+  window.renderOxyd = state => {
+    applyPreferences(state);
+    const nav = document.querySelector('nav');
+    nav.hidden = false;
+    for (const button of nav.children) {
+      button.hidden = !state.persistent && button.dataset.page !== 'settings';
+      button.onclick = () => { location.href = `oxyd-ui:${state.key}/go?page=${button.dataset.page}`; };
+    }
+    const quick = document.getElementById('quick');
+    const closed = document.getElementById('closed');
+    quick.replaceChildren();
+    closed.replaceChildren();
+    for (const item of state.links?.quick || []) {
+      const link = document.createElement('a');
+      link.href = item.url;
+      link.title = `${item.title}\n${item.url}`;
+      const icon = document.createElement('b');
+      if (item.icon) {
+        const img = document.createElement('img');
+        img.src = item.icon;
+        img.alt = '';
+        icon.append(img);
+      } else icon.textContent = link.hostname.replace(/^www\./,'').charAt(0).toUpperCase();
+      const label = document.createElement('span');
+      label.textContent = item.title || link.hostname;
+      link.append(icon, label);
+      const tile = document.createElement('div');
+      const hide = document.createElement('button');
+      hide.textContent = '×';
+      hide.title = `${link.host} für diese Sitzung ausblenden`;
+      hide.setAttribute('aria-label', hide.title);
+      hide.onclick = () => {
+        location.href = `oxyd-ui:${state.key}/hide?${new URLSearchParams({site:link.origin})}`;
+      };
+      tile.append(link,hide);
+      quick.append(tile);
+    }
+    for (const url of state.links?.closed || []) {
+      const link = document.createElement('a');
+      link.href = link.title = url;
+      link.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7M12 7v5l3 2"/></svg>';
+      const label = document.createElement('span');
+      label.textContent = link.host + (link.pathname === '/' ? '' : link.pathname);
+      link.append(label);
+      closed.append(link);
+    }
+    quick.hidden = !quick.childElementCount;
+    document.getElementById('recent').hidden = !closed.childElementCount;
+  };
+  // Headless tabs have no desktop controller; the initial flags work there too.
+  applyPreferences({theme:flags.has('light') ? 'light' : 'dark', cool:flags.has('cool'),
+    blank:flags.has('blank'), google:flags.has('google')});
   document.querySelector('form').onsubmit = event => {
     event.preventDefault();
     const value = input.value.trim();
     if (!value) return;
-    if (/^https?:\/\//i.test(value)) location.href = value;
+    if (/^oxyd:/i.test(value)) {
+      const page = value.toLowerCase().replace(/^oxyd:\/\//,'').replace(/\/$/,'');
+      const button = Array.from(document.querySelectorAll('nav button')).find(b => b.dataset.page === page);
+      if (button && !button.hidden) button.click();
+    } else if (/^https?:\/\//i.test(value)) location.href = value;
     else if (/\.onion/i.test(value)) location.href = 'http://' + value;
     else if (/^(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(value)) location.href = 'http://' + value;
     else if (/^[^\s/]+\.[^\s]+$/.test(value)) location.href = 'https://' + value;
-    else location.href = (prefs.has('google') ? 'https://www.google.com/search?q=' : 'https://duckduckgo.com/?q=') + encodeURIComponent(value);
+    else location.href = (google ? 'https://www.google.com/search?q=' : 'https://duckduckgo.com/?q=') + encodeURIComponent(value);
   };
   document.onkeydown = event => {
     if (event.key === '/' && document.activeElement !== input) {

@@ -8,6 +8,7 @@ from contextlib import ExitStack
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import argparse
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -75,7 +76,7 @@ setTimeout(() => {
 
 AMBIGUOUS_PAGE = """<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><title>Mehrdeutig</title></head>
-<body><main><h1>Mehrdeutig</h1><p>gleiche Angabe</p><p>gleiche Angabe</p></main></body>
+<body><main><h1>Mehrdeutig</h1><p>gleiche Angabe</p><p>gleiche Angabe</p><p>ja ja ja</p></main></body>
 </html>
 """
 
@@ -209,9 +210,9 @@ def research_run(base, run_number):
             assert QUOTE in evidence['context'], evidence
             assert evidence['lang'] == 'de', evidence
             assert evidence['content_hash_algorithm'] == 'sha256', evidence
-            assert len(evidence['content_sha256']) == 64, evidence
-            int(evidence['content_sha256'], 16)
-            assert evidence['content_chars'] > 0, evidence
+            content = cli(env, port, 'eval', 'document.querySelector("main").innerText')[0]
+            assert evidence['content_sha256'] == hashlib.sha256(content.encode()).hexdigest(), evidence
+            assert evidence['content_chars'] == len(content), evidence
             assert 'content_text' not in evidence, evidence
             datetime.fromisoformat(evidence['retrieved_at'].replace('Z', '+00:00'))
 
@@ -250,10 +251,11 @@ def research_run(base, run_number):
 
             # Mehrdeutige und versteckte Treffer werden abgelehnt.
             cli(env, port, 'new', base + '/ambiguous')
-            _, error = cli(
-                env, port, 'evidence', '--text', 'gleiche Angabe', '--json-errors', fail=True
-            )
-            assert json.loads(error)['error']['code'] == 'ambiguous', error
+            for ambiguous in ('gleiche Angabe', 'ja ja'):
+                _, error = cli(
+                    env, port, 'evidence', '--text', ambiguous, '--json-errors', fail=True
+                )
+                assert json.loads(error)['error']['code'] == 'ambiguous', error
 
             cli(env, port, 'new', base + '/hidden')
             _, error = cli(

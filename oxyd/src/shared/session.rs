@@ -292,6 +292,12 @@ pub fn restrict_webrtc() -> bool {
         .is_some_and(|v| CefString::from(&v.string()).to_string() == "disable_non_proxied_udp")
 }
 
+fn extensions_disabled(headless: bool, private: bool) -> bool {
+    // Headless hat kein Desktop und lädt sonst systemweite Desktop-Erweiterungen
+    // wie den Plasma-Browser-Helfer, der ohne Wayland/X11 sofort abstürzt.
+    headless || private
+}
+
 pub fn configure(cl: &CommandLine) {
     let flag = |name: &str| cl.append_switch(Some(&CefString::from(name)));
     let value = |name: &str, v: &str| {
@@ -301,9 +307,11 @@ pub fn configure(cl: &CommandLine) {
     if profile().is_some() && !super::headless_requested(cl) {
         value("password-store", "gnome-libsecret");
     }
+    if extensions_disabled(super::headless_requested(cl), private()) {
+        flag("disable-extensions");
+    }
     if private() {
         for name in [
-            "disable-extensions",
             "disable-sync",
             "disable-background-networking",
             "no-first-run",
@@ -447,12 +455,24 @@ fn blocked(url: &str) -> bool {
 wrap_request_handler! {
     pub struct NetworkPolicy;
     impl RequestHandler {
-        fn on_before_browse(&self, _browser: Option<&mut Browser>, frame: Option<&mut Frame>,
+        fn on_before_browse(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>,
             request: Option<&mut Request>, gesture: i32, _redirect: i32) -> i32 {
             let Some(request) = request else { return 0 };
             let url = CefString::from(&request.url()).to_string();
+            if let Some(action) = url.strip_prefix("oxyd-ui:") {
+                if gesture != 0 && _redirect == 0 && let (Some(browser), Some(frame)) = (browser, frame) {
+                    super::chrome::pages::request(browser, frame, action);
+                }
+                return 1;
+            }
             if tor() && url.starts_with("http://") {allow_onion_http(&url);}
-            if !blocked(&url) { return 0; }
+            if !blocked(&url) {
+                // Subresources can reach the IO thread before OnLoadStart.
+                if let Some(browser) = browser && frame.is_some_and(|f| f.is_main() != 0) {
+                    super::adblock::reset_page(browser.identifier());
+                }
+                return 0;
+            }
             if !tor() && onion(&url) && gesture != 0 && frame.is_some_and(|f| f.is_main() != 0)
                 && !super::headless_active() {
                 open(true,Some(&url));
@@ -470,7 +490,11 @@ wrap_request_handler! {
             let frame_url=frame.map(|f|CefString::from(&f.url()).to_string()).unwrap_or_default();
             let source=if frame_url.starts_with("http") {frame_url}
                 else {initiator.map(|i|i.to_string()).unwrap_or_default()};
-            super::adblock::should_block(&url,&source,kind).then(Reject::new)
+            if !super::adblock::should_block(&url,&source,kind) { return None; }
+            if let Some(browser) = browser {
+                super::adblock::record_block(browser.identifier(), &url);
+            }
+            Some(Reject::new())
         }
     }
 }
@@ -482,5 +506,22 @@ wrap_resource_request_handler! {
             _request:Option<&mut Request>,_callback:Option<&mut Callback>)->ReturnValue {
             ReturnValue::CANCEL
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::extensions_disabled;
+
+    #[test]
+    fn headless_and_private_sessions_disable_extensions() {
+        assert!(extensions_disabled(true, false));
+        assert!(extensions_disabled(false, true));
+        assert!(extensions_disabled(true, true));
+    }
+
+    #[test]
+    fn desktop_sessions_keep_extensions_enabled() {
+        assert!(!extensions_disabled(false, false));
     }
 }

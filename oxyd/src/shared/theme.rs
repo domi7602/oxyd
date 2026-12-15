@@ -43,7 +43,6 @@ impl Mode {
 pub struct Palette {
     pub window: u32,
     pub tab_strip: u32,
-    pub inactive_tab: u32,
     pub toolbar: u32,
     pub surface: u32,
     pub surface_hover: u32,
@@ -64,8 +63,7 @@ pub struct Palette {
 
 const DARK: Palette = Palette {
     window: 0xff141518,
-    tab_strip: 0xff141518,
-    inactive_tab: 0xff1e2024,
+    tab_strip: 0xff1e2024,
     toolbar: 0xff1e2024,
     surface: 0xff2a2d33,
     surface_hover: 0xff34383f,
@@ -87,7 +85,6 @@ const DARK: Palette = Palette {
 const LIGHT: Palette = Palette {
     window: 0xffeff2f6,
     tab_strip: 0xffe6eaf0,
-    inactive_tab: 0xffe6eaf0,
     toolbar: 0xffffffff,
     surface: 0xffffffff,
     surface_hover: 0xffe3e9f1,
@@ -122,12 +119,11 @@ pub const TOOLBAR_BUTTON: Size = Size {
     width: 34,
     height: 36,
 };
-pub const BOOKMARK_HEIGHT: i32 = 26;
-pub const BOOKMARK_MAX_WIDTH: i32 = 195;
+pub const BOOKMARK_BAR_HEIGHT: i32 = 32;
 
-pub const TAB_HEIGHT: i32 = 30;
+pub const TAB_HEIGHT: i32 = 34;
 pub const TAB_MAX_WIDTH: i32 = 220;
-pub const TAB_CLOSE: i32 = 24;
+pub const TAB_CLOSE: i32 = 26;
 
 /// Setzt den Alphateil einer 0xAARRGGBB-Farbe (nur fuer Flächen).
 pub fn with_alpha(color: u32, alpha: u8) -> u32 {

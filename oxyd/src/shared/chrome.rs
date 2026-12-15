@@ -1,18 +1,22 @@
 //! One compact toolbar shared by all desktop tabs. CEF Views run on the UI thread.
 mod bookmarks;
 mod omnibox;
+pub(crate) mod pages;
 mod recovery;
+pub(crate) mod research;
+pub(crate) mod tabs;
 use super::theme::{self, Mode};
 use cef::*;
 use std::cell::RefCell;
 use std::path::PathBuf;
+use tabs::refresh_tabs;
 
 const NEW: i32 = 1;
 const CLOSE: i32 = 2;
 const NEXT: i32 = 3;
 const ADDRESS: i32 = 4;
 const EXTENSIONS: i32 = 5;
-const SHOW_HOME: i32 = 6;
+const GO_HOME: i32 = 6;
 const SEARCH: i32 = 7;
 const COOL: i32 = 8;
 const GOOGLE: i32 = 9;
@@ -35,12 +39,18 @@ const RESTORE: i32 = 26;
 const BLOCKER_INFO: i32 = 27;
 const BLOCKER_SITE: i32 = 28;
 const KEEP_SESSION_COOKIES: i32 = 29;
+const MOVE_LEFT: i32 = 30;
+const MOVE_RIGHT: i32 = 31;
+const SETTINGS: i32 = 32;
+const WORKSPACES: i32 = 33;
+const RESEARCH: i32 = 34;
 const FIRST_TAB: i32 = 100;
+const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
 
 #[derive(Default, Clone, Copy)]
 struct Preferences {
-    hide_home: bool,
     blank: bool,
+    hide_links: bool,
     cool: bool,
     google: bool,
     keep_session_cookies: bool,
@@ -66,8 +76,8 @@ impl Preferences {
             .unwrap_or_default();
         let has = |key| data.lines().any(|line| line == key);
         Self {
-            hide_home: has("hide_home"),
             blank: has("blank"),
+            hide_links: has("hide_links"),
             cool: has("cool"),
             google: has("google"),
             keep_session_cookies: has("keep_session_cookies"),
@@ -80,8 +90,8 @@ impl Preferences {
         };
         std::fs::create_dir_all(path.parent().unwrap())?;
         let data = [
-            (self.hide_home, "hide_home"),
             (self.blank, "blank"),
+            (self.hide_links, "hide_links"),
             (self.cool, "cool"),
             (self.google, "google"),
             (self.keep_session_cookies, "keep_session_cookies"),
@@ -119,6 +129,13 @@ impl WindowState {
 
 pub fn activate(window: &Window) {
     CURRENT.set(window.id());
+    let bar = WINDOWS.with_borrow_mut(|all| {
+        let ui = all.get_mut(&window.id())?;
+        ui.bookmarks.take_dirty().then(|| ui.bookmarks.clone())
+    });
+    if let Some(bar) = bar {
+        bar.rebuild();
+    }
 }
 
 pub fn in_window<R>(id: i32, f: impl FnOnce() -> R) -> R {
@@ -150,6 +167,7 @@ pub fn home_url() -> String {
         let mut url = base.clone();
         let flags = [
             (super::session::tor(), "tor"),
+            (super::session::private(), "private"),
             (prefs.blank, "blank"),
             (prefs.cool, "cool"),
             (prefs.google, "google"),
@@ -176,19 +194,25 @@ struct Tab {
     url: String,
     sleeping: bool,
     loading: bool,
+    favicon: Option<String>,
+    icon_request: u64,
 }
 
 struct Ui {
     bookmarks: bookmarks::Bar,
     omnibox: omnibox::Omnibox,
     address: Textfield,
-    home: LabelButton,
     reload: LabelButton,
     security: LabelButton,
+    shield: Option<LabelButton>,
     layout: BoxLayout,
-    tabstrip: Panel,
+    tabstrip: BrowserView,
+    recovery_bar: Panel,
+    recovery_button: LabelButton,
     tabs: Vec<Tab>,
     current: usize,
+    last_web: Option<i32>,
+    notice: String,
     closed: Vec<String>,
 }
 
@@ -212,22 +236,32 @@ fn address() -> Option<Textfield> {
 
 fn display_url(url: &str) {
     update_security(url);
+    if let Some(badge) = UI.with_borrow(|ui| ui?.shield.clone()) {
+        update_shield(&badge);
+    }
     bookmarks::refresh(url);
     if let Some(bar) = address() {
-        bar.set_text(Some(&CefString::from(if is_home(url) { "" } else { url })));
+        bar.set_text(Some(&CefString::from(pages::address(url))));
     }
     omnibox::hide();
 }
 
 pub fn update_address(browser: &Browser, url: &str) {
     if let Some((i, _, _)) = tab_position(browser.identifier()) {
-        let title = UI.with_borrow_mut(|ui| {
+        let (title, same_document) = UI.with_borrow_mut(|ui| {
             let ui = ui.unwrap();
+            let old = &ui.tabs[i].url;
+            let same_document = url.starts_with("data:")
+                && old != url
+                && old.split('#').next() == url.split('#').next();
             ui.tabs[i].url = url.to_owned();
-            ui.tabs[i].title.clone()
+            (ui.tabs[i].title.clone(), same_document)
         });
         omnibox::record(url, &title);
         recovery::checkpoint();
+        if same_document && let Some(frame) = browser.main_frame() {
+            pages::loaded(browser, &frame);
+        }
     }
     if active()
         .and_then(|v| v.browser())
@@ -305,7 +339,7 @@ fn sleep_background() {
             .filter(|(i, t)| {
                 *i != ui.current
                     && !t.sleeping
-                    && !is_home(&t.url)
+                    && pages::identify(&t.url).is_none()
                     && t.view.browser().is_some_and(|b| b.is_loading() == 0)
             })
             .map(|(i, t)| (i, t.view.clone()))
@@ -324,6 +358,9 @@ fn switch(index: usize) {
         let ui = state?;
         let tab = ui.tabs.get(index)?;
         let old = ui.tabs[ui.current].view.clone();
+        if recovery::safe(&ui.tabs[ui.current].url) {
+            ui.last_web = old.browser().map(|b| b.identifier());
+        }
         ui.current = index;
         Some((old, tab.view.clone(), tab.title.clone(), tab.loading))
     }) else {
@@ -334,6 +371,7 @@ fn switch(index: usize) {
     }
     old.set_visible(0);
     view.set_visible(1);
+    view.invalidate_layout();
     set_reload_loading(loading);
     if let Some(window) = view.window() {
         window.set_title(Some(&CefString::from(title.as_str())));
@@ -341,6 +379,7 @@ fn switch(index: usize) {
     }
     display_url(&current_url(&view));
     view.request_focus();
+    pages::refresh();
     refresh_tabs();
     recovery::checkpoint();
 }
@@ -388,6 +427,8 @@ pub fn attach_tab(view: &BrowserView) -> bool {
             url: String::new(),
             sleeping: false,
             loading: view.browser().is_some_and(|b| b.is_loading() != 0),
+            favicon: None,
+            icon_request: 0,
         });
         ui.tabs.len() - 1
     });
@@ -480,6 +521,7 @@ fn remove_tab(id: i32) {
         window.layout();
     }
     refresh_tabs();
+    pages::refresh();
 }
 
 pub fn can_close() -> i32 {
@@ -512,10 +554,11 @@ pub fn clear(id: i32) {
 
 fn focus_address() {
     if let Some(bar) = address() {
-        let text = CefString::from(&bar.text()).to_string();
         bar.request_focus();
         bar.select_all(0);
-        omnibox::show_for_text(&text);
+        // Keep the new-tab shortcuts and bookmark drop targets visible until
+        // the user types or opens suggestions with an arrow key.
+        omnibox::hide();
     }
 }
 
@@ -528,6 +571,9 @@ pub fn command(id: i32) {
         }
         PRIVATE => super::session::open(false, None),
         TOR => super::session::open(true, None),
+        SETTINGS => pages::open("settings"),
+        WORKSPACES => pages::open("workspaces"),
+        RESEARCH => pages::open("research"),
         NEW => new_tab(&home_url()),
         CLOSE => close_tab(),
         REOPEN => {
@@ -539,6 +585,7 @@ pub fn command(id: i32) {
         }
         RESTORE => recovery::restore(),
         SLEEP => sleep_background(),
+        MOVE_LEFT | MOVE_RIGHT => tabs::move_current(id == MOVE_RIGHT),
         NEXT => {
             let i = UI.with_borrow(|s| s.as_ref().map(|ui| (ui.current + 1) % ui.tabs.len()));
             if let Some(i) = i {
@@ -546,6 +593,12 @@ pub fn command(id: i32) {
             }
         }
         ADDRESS => focus_address(),
+        GO_HOME => {
+            if let Some(view) = active() {
+                navigate(&view, &home_url());
+                view.request_focus();
+            }
+        }
         BOOKMARK => bookmarks::toggle(),
         PRINT => {
             if let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) {
@@ -555,7 +608,9 @@ pub fn command(id: i32) {
         BLOCKER_SITE => {
             let Some(view) = active() else { return };
             let url = current_url(&view);
-            let Some(host) = super::adblock::host_of(&url) else { return };
+            let Some(host) = super::adblock::host_of(&url) else {
+                return;
+            };
             super::adblock::toggle_site(&host);
             // Network rules only apply to requests made after the change.
             navigate(&view, &url);
@@ -578,44 +633,19 @@ pub fn command(id: i32) {
             }
         }
         FIRST_TAB.. => switch((id - FIRST_TAB) as usize),
-        _ => {
-            let prefs = PREFS.with_borrow_mut(|p| {
-                match id {
-                    SHOW_HOME => p.hide_home = !p.hide_home,
-                    SEARCH => p.blank = !p.blank,
-                    COOL => p.cool = !p.cool,
-                    KEEP_SESSION_COOKIES => p.keep_session_cookies = !p.keep_session_cookies,
-                    GOOGLE | DUCK => p.google = id == GOOGLE,
-                    _ => {}
-                }
-                *p
-            });
-            if let Err(e) = prefs.save() {
+        SEARCH | COOL | KEEP_SESSION_COOKIES | GOOGLE | DUCK => {
+            let mut prefs = PREFS.with_borrow(|p| *p);
+            match id {
+                SEARCH => prefs.blank = !prefs.blank,
+                COOL => prefs.cool = !prefs.cool,
+                KEEP_SESSION_COOKIES => prefs.keep_session_cookies = !prefs.keep_session_cookies,
+                _ => prefs.google = id == GOOGLE,
+            }
+            if let Err(e) = pages::save_preferences(prefs) {
                 eprintln!("Oxyd: Einstellungen: {e}");
             }
-            if id == KEEP_SESSION_COOKIES {
-                return;
-            }
-            bookmarks::sync_preferences();
-            if let Some((home, views)) = UI.with_borrow(|s| {
-                s.as_ref().map(|ui| {
-                    (
-                        ui.home.clone(),
-                        ui.tabs.iter().map(|t| t.view.clone()).collect::<Vec<_>>(),
-                    )
-                })
-            }) {
-                home.set_visible((!prefs.hide_home) as i32);
-                if let Some(w) = home.window() {
-                    w.layout();
-                }
-                for view in views {
-                    if is_home(&current_url(&view)) {
-                        navigate(&view, &home_url());
-                    }
-                }
-            }
         }
+        _ => {}
     }
 }
 
@@ -628,14 +658,65 @@ wrap_menu_model_delegate! {
     }
 }
 
-fn menu(button: &Button, tabs: bool) {
+fn shield_items(model: &MenuModel, details: bool) {
+    use super::adblock;
+    let Some(view) = active() else { return };
+    let Some(browser) = view.browser() else {
+        return;
+    };
+    let page = adblock::page_blocks(browser.identifier());
+    let host = adblock::host_of(&current_url(&view));
+    let info = |id, text: &str| {
+        model.add_item(id, Some(&CefString::from(text)));
+        model.set_enabled(id, 0);
+    };
+    if details {
+        info(60, host.as_deref().unwrap_or("Oxyd Shield"));
+    }
+    if adblock::ready() {
+        info(
+            BLOCKER_INFO,
+            &format!("Auf dieser Seite: {} blockiert", page.total),
+        );
+    } else {
+        info(BLOCKER_INFO, "Werbeblocker wird geladen …");
+    }
+    if let Some(host) = host {
+        model.add_check_item(
+            BLOCKER_SITE,
+            Some(&CefString::from("Werbeblocker auf dieser Seite")),
+        );
+        model.set_checked(BLOCKER_SITE, (!adblock::site_allowed(&host)) as i32);
+    }
+    if details {
+        model.add_separator();
+        let mut domains: Vec<_> = page.domains.into_iter().collect();
+        domains.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        let mut other = page.total;
+        for (i, (host, count)) in domains.iter().take(10).enumerate() {
+            info(61 + i as i32, &format!("{count} ×   {host}"));
+            other -= count;
+        }
+        if other > 0 {
+            info(71, &format!("{other} weitere Anfragen"));
+        }
+        info(
+            72,
+            &format!("Gesamte Sitzung: {} blockiert", adblock::blocked_count()),
+        );
+    }
+}
+
+fn menu(button: &Button, action: Action) {
     let Some(window) = button.window() else {
         return;
     };
     let Some(mut model) = menu_model_create(Some(&mut MenuActions::new())) else {
         return;
     };
-    if tabs {
+    if matches!(action, Action::Shield) {
+        shield_items(&model, true);
+    } else if matches!(action, Action::Tabs) {
         UI.with_borrow(|s| {
             if let Some(ui) = s {
                 for (i, tab) in ui.tabs.iter().enumerate() {
@@ -711,6 +792,10 @@ fn menu(button: &Button, tabs: bool) {
         );
         if !super::session::private() {
             model.add_separator();
+            if pages::persistent() {
+                model.add_item(WORKSPACES, Some(&CefString::from("Arbeitsbereiche")));
+                model.add_item(RESEARCH, Some(&CefString::from("Recherche · Quellen")));
+            }
             for (id, label) in [
                 (HISTORY, "Verlauf    Strg+H"),
                 (DOWNLOADS, "Downloads    Strg+J"),
@@ -725,21 +810,7 @@ fn menu(button: &Button, tabs: bool) {
             model.add_item(DIAGNOSE, Some(&CefString::from("Tor-Verbindung prüfen")));
         }
         if super::adblock::enabled() {
-            let status = if super::adblock::ready() {
-                format!("Werbung: {} blockiert", super::adblock::blocked_count())
-            } else {
-                "Werbeblocker wird geladen …".to_string()
-            };
-            model.add_item(BLOCKER_INFO, Some(&CefString::from(status.as_str())));
-            model.set_enabled(BLOCKER_INFO, 0);
-            if let Some(host) = active()
-                .map(|view| current_url(&view))
-                .and_then(|url| super::adblock::host_of(&url))
-            {
-                let on = !super::adblock::site_allowed(&host);
-                model.add_check_item(BLOCKER_SITE, Some(&CefString::from("Werbeblocker auf dieser Seite")));
-                model.set_checked(BLOCKER_SITE, on as i32);
-            }
+            shield_items(&model, false);
         }
         for (i, text) in super::simple_handler::download_progress()
             .iter()
@@ -749,10 +820,11 @@ fn menu(button: &Button, tabs: bool) {
             model.add_item(item, Some(&CefString::from(text.as_str())));
             model.set_enabled(item, 0);
         }
+        model.add_item(GO_HOME, Some(&CefString::from("Startseite")));
         model.add_item(PRINT, Some(&CefString::from("Drucken    Strg+P")));
         model.add_separator();
+        model.add_item(SETTINGS, Some(&CefString::from("Einstellungen")));
         for (id, label, on) in [
-            (SHOW_HOME, "Startseiten-Button", !p.hide_home),
             (SEARCH, "Suchfeld auf der Startseite", !p.blank),
             (COOL, "Blaue Akzente", p.cool),
         ] {
@@ -762,7 +834,9 @@ fn menu(button: &Button, tabs: bool) {
         if super::session::profile().is_some() {
             model.add_check_item(
                 KEEP_SESSION_COOKIES,
-                Some(&CefString::from("Sitzungscookies behalten (ab nächstem Start)")),
+                Some(&CefString::from(
+                    "Sitzungscookies behalten (ab nächstem Start)",
+                )),
             );
             model.set_checked(KEEP_SESSION_COOKIES, p.keep_session_cookies as i32);
         }
@@ -793,10 +867,8 @@ fn navigate(browser_view: &BrowserView, url: &str) {
         super::session::open(true, Some(url));
         return;
     }
-    if let Some(browser) = browser_view.browser() {
-        if let Some(frame) = browser.main_frame() {
-            frame.load_url(Some(&CefString::from(url)));
-        }
+    if let Some(frame) = browser_view.browser().and_then(|b| b.main_frame()) {
+        frame.load_url(Some(&CefString::from(url)));
     }
 }
 
@@ -812,7 +884,7 @@ fn resolve_input(input: &str, home_url: &str) -> String {
 
     let lower = value.to_ascii_lowercase();
     if lower.starts_with("oxyd:") {
-        return home_url.to_string();
+        return pages::resolve(&lower).unwrap_or_else(|| home_url.to_string());
     }
     let has_scheme = [
         "http://",
@@ -871,15 +943,19 @@ fn percent_encode(input: &str) -> String {
 wrap_task! {
     struct SelectAllAddress {
         textfield: Textfield,
+        initial: String,
     }
 
     impl Task {
         fn execute(&self) {
-            // Nur, wenn der Fokus wirklich noch in der Adressleiste liegt.
-            if self.textfield.has_focus() != 0 {
+            // Nur, wenn der Fokus wirklich noch in der Adressleiste liegt und
+            // nicht bereits getippt wurde. Sonst löscht die verzögerte Auswahl
+            // bei schneller Eingabe den ersten Buchstaben.
+            if self.textfield.has_focus() != 0
+                && CefString::from(&self.textfield.text()).to_string() == self.initial
+            {
                 self.textfield.select_all(0);
-                let text = CefString::from(&self.textfield.text()).to_string();
-                omnibox::show_for_text(&text);
+                omnibox::hide();
             }
         }
     }
@@ -913,7 +989,7 @@ wrap_task! {
 }
 
 wrap_textfield_delegate! {
-    struct AddressBarDelegate {}
+    struct AddressBarDelegate { last_text: RefCell<String> }
 
     impl ViewDelegate {
         fn on_focus(&self, view: Option<&mut View>) {
@@ -922,7 +998,9 @@ wrap_textfield_delegate! {
             // wieder -- wie in einem echten Browser soll Tippen die alte
             // URL ersetzen.
             if let Some(textfield) = view.and_then(|v| v.as_textfield()) {
-                let mut task = SelectAllAddress::new(textfield.clone());
+                let initial = CefString::from(&textfield.text()).to_string();
+                self.last_text.replace(initial.clone());
+                let mut task = SelectAllAddress::new(textfield.clone(), initial);
                 post_delayed_task(ThreadId::UI, Some(&mut task), 10);
             }
         }
@@ -949,6 +1027,13 @@ wrap_textfield_delegate! {
             if !is_down {
                 return 0;
             }
+            if event.windows_key_code == b'A' as i32
+                && event.modifiers & EVENTFLAG_CONTROL_DOWN != 0
+            {
+                // Auswahl nur markieren; on_after_user_action schliesst die
+                // Vorschlagsliste fuer Drag-and-drop.
+                return 0;
+            }
             let text = CefString::from(&textfield.text()).to_string();
             match event.windows_key_code {
                 27 if omnibox::is_visible() => {
@@ -963,30 +1048,66 @@ wrap_textfield_delegate! {
                     return 1;
                 }
                 13 => {
-                    let url = omnibox::selected_url()
-                        .unwrap_or_else(|| resolve_input(&text, &home_url()));
-                    omnibox::hide();
-                    let Some(view) = active() else { return 0 };
-                    navigate(&view, &url);
-                    // Fokus zurueck in die Seite: beim naechsten Klick in die
-                    // Adressleiste greift on_focus wieder und markiert alles.
-                    view.request_focus();
+                    omnibox::submit(&text);
                     return 1;
                 }
                 _ => {}
             }
-            let mut task = UpdateSuggestions::new(textfield.clone());
-            post_task(ThreadId::UI, Some(&mut task));
             0
         }
 
         fn on_after_user_action(&self, textfield: Option<&mut Textfield>) {
             if let Some(textfield) = textfield {
-                let mut task = UpdateSuggestions::new(textfield.clone());
-                post_task(ThreadId::UI, Some(&mut task));
+                let text = CefString::from(&textfield.text()).to_string();
+                let changed = *self.last_text.borrow() != text;
+                self.last_text.replace(text);
+                if !changed {
+                    // Nur Auswahl/Cursor bewegt: Vorschlaege schliessen,
+                    // damit Drag-and-drop aus der Adressleiste freie Bahn hat.
+                    omnibox::hide();
+                } else {
+                    let mut task = UpdateSuggestions::new(textfield.clone());
+                    post_task(ThreadId::UI, Some(&mut task));
+                }
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum PanelKind {
+    Toolbar,
+    Surface,
+    Border,
+}
+
+impl PanelKind {
+    fn color(self) -> u32 {
+        let palette = theme::palette();
+        match self {
+            Self::Toolbar => palette.toolbar,
+            Self::Surface => palette.surface,
+            Self::Border => palette.border,
+        }
+    }
+}
+
+wrap_panel_delegate! {
+    struct ThemePanel { kind: PanelKind, }
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(self.kind.color());
+            }
+        }
+    }
+    impl PanelDelegate {}
+}
+
+fn themed_panel(kind: PanelKind) -> Option<Panel> {
+    let panel = panel_create(Some(&mut ThemePanel::new(kind)))?;
+    panel.set_background_color(kind.color());
+    Some(panel)
 }
 
 #[derive(Clone, Copy)]
@@ -994,9 +1115,8 @@ enum Action {
     Back,
     Forward,
     Reload,
-    Home,
     Bookmark,
-    New,
+    Shield,
     Tabs,
     Menu,
 }
@@ -1026,11 +1146,9 @@ wrap_button_delegate! {
                         browser.reload();
                     }
                 }
-                Action::Home => navigate(&view, &home_url()),
                 Action::Bookmark => command(BOOKMARK),
-                Action::New => command(NEW),
-                Action::Tabs | Action::Menu => {
-                    if let Some(button) = button { menu(button, matches!(self.action, Action::Tabs)); }
+                Action::Tabs | Action::Menu | Action::Shield => {
+                    if let Some(button) = button { menu(button, self.action); }
                 }
             }
         }
@@ -1076,215 +1194,155 @@ wrap_task! {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tab-Leiste
-// ---------------------------------------------------------------------------
+// Rein anzeigende Buttons ohne Aktion.
+wrap_button_delegate! {
+    struct StatusButton { bg: PanelKind, }
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(self.bg.color());
+            }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryAction {
+    Restore,
+    Dismiss,
+}
+
+fn run_recovery(action: RecoveryAction) {
+    match action {
+        RecoveryAction::Restore => recovery::restore(),
+        RecoveryAction::Dismiss => recovery::discard(),
+    }
+}
+
+wrap_task! {
+    struct RecoveryTask { action: RecoveryAction, }
+    impl Task {
+        fn execute(&self) {
+            run_recovery(self.action);
+        }
+    }
+}
+
+wrap_task! {
+    struct SyncOverlays { window_id: i32, }
+    impl Task {
+        fn execute(&self) {
+            in_window(self.window_id, sync_overlays);
+        }
+    }
+}
 
 wrap_button_delegate! {
-    struct TabButton { id: i32, }
-    impl ViewDelegate {}
+    struct RecoveryButton { action: RecoveryAction, }
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(theme::palette().surface);
+            }
+        }
+    }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            if let Some((index, _, _)) = tab_position(self.id) {
-                switch(index);
+            // Restore/dismiss may rebuild the window; defer until the click
+            // callback has returned.
+            if post_task(ThreadId::UI, Some(&mut RecoveryTask::new(self.action))) == 0 {
+                run_recovery(self.action);
             }
         }
     }
 }
 
-wrap_button_delegate! {
-    struct TabClose { id: i32, }
-    impl ViewDelegate {}
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            handle_close(self.id);
-        }
-    }
+fn recovery_restore_label(count: usize) -> String {
+    format!("Sitzung wiederherstellen ({count} Tabs)")
 }
 
-wrap_button_delegate! {
-    struct NewTabButton { _unused: u8, }
-    impl ViewDelegate {}
-    impl ButtonDelegate {
-        fn on_button_pressed(&self, _button: Option<&mut Button>) {
-            command(NEW);
-        }
-    }
-}
-
-// Rein anzeigende Buttons (Schloss, Werbeblocker-Zaehler) ohne Aktion.
-wrap_button_delegate! {
-    struct StatusButton { _unused: u8, }
-    impl ViewDelegate {}
-    impl ButtonDelegate {}
-}
-
-const SPINNER: [char; 4] = ['◐', '◓', '◑', '◒'];
-
-wrap_task! {
-    struct SpinTab { button: LabelButton, label: String, phase: usize, }
-    impl Task {
-        fn execute(&self) {
-            // A state change rebuilds the strip, detaching the old button.
-            if self.button.window().is_none() { return; }
-            let text = format!("{}  {}", SPINNER[self.phase], self.label);
-            self.button.set_text(Some(&CefString::from(text.as_str())));
-            let next = (self.phase + 1) % SPINNER.len();
-            let mut task = SpinTab::new(self.button.clone(), self.label.clone(), next);
-            post_delayed_task(ThreadId::UI, Some(&mut task), 150);
-        }
-    }
-}
-
-fn tab_label(title: &str, sleeping: bool) -> String {
-    // Das Branding (" — Oxyd") steht nur im Fenstertitel, nicht in der Leiste.
-    let title = title.strip_suffix(" — Oxyd").unwrap_or(title);
-    let base = if title.is_empty() { "Oxyd" } else { title };
-    let mut label = base.chars().take(28).collect::<String>();
-    if label.len() < base.len() {
-        label.push('…');
-    }
-    if sleeping {
-        format!("❄  {label}")
-    } else {
-        label
-    }
-}
-
-/// Baut die Tab-Leiste aus den Tab-Daten neu auf.
-///
-/// Die Leiste wird bei jeder Aenderung (Tabwechsel, Titel, Ladezustand, Neues
-/// oder Schliessen) neu gebaut. Das ist mit wenigen Dutzend Tabs guenstig
-/// genug und vermeidet Darstellungsfehler durch veraltete Referenzen.
-fn refresh_tabs() {
-    let entries = UI.with_borrow(|state| {
-        let ui = state?;
-        Some(
-            ui.tabs
-                .iter()
-                .map(|tab| {
-                    (
-                        tab.view.browser().map(|b| b.identifier()).unwrap_or(-1),
-                        tab.title.clone(),
-                        tab.loading,
-                        tab.sleeping,
-                    )
-                })
-                .collect::<Vec<_>>(),
-        )
-    });
-    let Some(entries) = entries else {
-        return;
-    };
-    let Some((strip, current)) =
-        UI.with_borrow(|state| state.as_ref().map(|ui| (ui.tabstrip.clone(), ui.current)))
-    else {
-        return;
-    };
-    strip.remove_all_child_views();
-    let palette = theme::palette();
-    for (index, (id, title, loading, sleeping)) in entries.iter().enumerate() {
-        let active = index == current;
-        let Some(panel) = panel_create(None) else {
-            return;
-        };
-        panel.set_background_color(if active {
-            palette.surface
-        } else {
-            palette.inactive_tab
-        });
-        if panel
-            .set_to_box_layout(Some(&BoxLayoutSettings {
-                horizontal: 1,
-                between_child_spacing: theme::SPACE_XS,
-                inside_border_insets: Insets {
-                    top: 2,
-                    left: if theme::mode() == Mode::Light {
-                        theme::SPACE_MD
-                    } else {
-                        theme::SPACE_SM
-                    },
-                    bottom: 2,
-                    right: theme::SPACE_XS,
-                },
-                cross_axis_alignment: AxisAlignment::CENTER,
-                ..Default::default()
-            }))
-            .is_none()
-        {
-            return;
-        }
-
-        let label = tab_label(title, *sleeping);
-        let mut delegate = TabButton::new(*id);
-        let Some(button) =
-            label_button_create(Some(&mut delegate), Some(&CefString::from(label.as_str())))
-        else {
-            return;
-        };
-        button.set_enabled_text_colors(if active {
-            palette.text
-        } else {
-            palette.text_muted
-        });
-        button.set_minimum_size(Some(&Size {
-            width: 0,
-            height: theme::TAB_HEIGHT - 6,
-        }));
-        button.set_maximum_size(Some(&Size {
-            width: theme::TAB_MAX_WIDTH,
-            height: theme::TAB_HEIGHT,
-        }));
-        button.set_tooltip_text(Some(&CefString::from(label.as_str())));
-        if *loading && !sleeping {
-            let mut task = SpinTab::new(button.clone(), label, 0);
-            post_task(ThreadId::UI, Some(&mut task));
-        }
-        button.set_ink_drop_enabled(1);
-        let mut child = View::from(&button);
-        panel.add_child_view(Some(&mut child));
-
-        let mut close = TabClose::new(*id);
-        let Some(x) =
-            label_button_create(Some(&mut close), Some(&CefString::from("×")))
-        else {
-            return;
-        };
-        x.set_enabled_text_colors(palette.text_muted);
-        if theme::mode() == Mode::Light {
-            button.set_text_color(ButtonState::HOVERED, palette.text);
-            x.set_text_color(ButtonState::HOVERED, palette.danger);
-            x.set_ink_drop_enabled(1);
-        }
-        x.set_minimum_size(Some(&Size {
-            width: theme::TAB_CLOSE,
-            height: theme::TAB_HEIGHT - 6,
-        }));
-        x.set_tooltip_text(Some(&CefString::from("Tab schliessen (Strg+W)")));
-        let mut xview = View::from(&x);
-        panel.add_child_view(Some(&mut xview));
-
-        let mut pview = View::from(&panel);
-        strip.add_child_view(Some(&mut pview));
-    }
-
-    // „+“ am rechten Rand der Leiste.
-    let mut plus = NewTabButton::new(0);
-    let Some(add) = label_button_create(Some(&mut plus), Some(&CefString::from("+"))) else {
-        return;
-    };
-    add.set_enabled_text_colors(palette.text_muted);
-    add.set_minimum_size(Some(&Size {
-        width: theme::TAB_CLOSE,
-        height: theme::TAB_HEIGHT - 4,
+fn recovery_bar() -> Option<(Panel, LabelButton)> {
+    let bar = themed_panel(PanelKind::Surface)?;
+    let layout = bar.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: theme::SPACE_SM,
+        inside_border_insets: Insets {
+            top: 6,
+            left: theme::SPACE_MD,
+            bottom: 6,
+            right: theme::SPACE_MD,
+        },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        ..Default::default()
+    }))?;
+    let mut note_delegate = StatusButton::new(PanelKind::Surface);
+    let note = label_button_create(
+        Some(&mut note_delegate),
+        Some(&CefString::from("Oxyd wurde nicht sauber beendet.")),
+    )?;
+    View::from(&note).set_background_color(theme::palette().surface);
+    note.set_enabled_text_colors(theme::palette().text);
+    note.set_horizontal_alignment(HorizontalAlignment::LEFT);
+    note.set_focusable(0);
+    note.set_minimum_size(Some(&Size {
+        width: 0,
+        height: 26,
     }));
-    add.set_tooltip_text(Some(&CefString::from("Neuer Tab (Strg+T)")));
-    let mut aview = View::from(&add);
-    strip.add_child_view(Some(&mut aview));
+    let mut note_view = View::from(&note);
+    bar.add_child_view(Some(&mut note_view));
+    layout.set_flex_for_view(Some(&mut note_view), 1);
 
-    strip.set_visible((entries.len() > 1) as i32);
-    strip.invalidate_layout();
-    if let Some(window) = strip.window() {
+    let count = recovery::count();
+    let mut restore_delegate = RecoveryButton::new(RecoveryAction::Restore);
+    let restore = label_button_create(
+        Some(&mut restore_delegate),
+        Some(&CefString::from(recovery_restore_label(count).as_str())),
+    )?;
+    View::from(&restore).set_background_color(theme::palette().surface);
+    restore.set_enabled_text_colors(theme::palette().accent);
+    restore.set_minimum_size(Some(&Size {
+        width: 0,
+        height: 26,
+    }));
+    let mut restore_view = View::from(&restore);
+    bar.add_child_view(Some(&mut restore_view));
+
+    let mut dismiss_delegate = RecoveryButton::new(RecoveryAction::Dismiss);
+    let dismiss = label_button_create(
+        Some(&mut dismiss_delegate),
+        Some(&CefString::from("Verwerfen")),
+    )?;
+    View::from(&dismiss).set_background_color(theme::palette().surface);
+    dismiss.set_enabled_text_colors(theme::palette().text_muted);
+    dismiss.set_minimum_size(Some(&Size {
+        width: 0,
+        height: 26,
+    }));
+    let mut dismiss_view = View::from(&dismiss);
+    bar.add_child_view(Some(&mut dismiss_view));
+
+    bar.set_visible((count > 0) as i32);
+    Some((bar, restore))
+}
+
+pub(super) fn refresh_recovery_bars() {
+    let count = recovery::count();
+    let mut windows = Vec::new();
+    WINDOWS.with_borrow(|all| {
+        for ui in all.values() {
+            ui.recovery_bar.set_visible((count > 0) as i32);
+            if count > 0 {
+                ui.recovery_button.set_text(Some(&CefString::from(
+                    recovery_restore_label(count).as_str(),
+                )));
+            }
+            if let Some(window) = ui.tabs.first().and_then(|tab| tab.view.window()) {
+                windows.push(window);
+            }
+        }
+    });
+    for window in windows {
         window.layout();
     }
 }
@@ -1292,15 +1350,14 @@ fn refresh_tabs() {
 struct Toolbar {
     panel: Panel,
     address: Textfield,
-    home: LabelButton,
     bookmark: LabelButton,
     reload: LabelButton,
     security: LabelButton,
+    shield: Option<LabelButton>,
 }
 
 fn toolbar() -> Option<Toolbar> {
-    let panel = panel_create(None)?;
-    panel.set_background_color(theme::palette().toolbar);
+    let panel = themed_panel(PanelKind::Toolbar)?;
     let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: theme::SPACE_SM,
@@ -1325,14 +1382,12 @@ fn toolbar() -> Option<Toolbar> {
     icon!(Back, "Zurück", back);
     icon!(Forward, "Vorwärts", forward);
     let reload = icon!(Reload, "Neu laden", reload);
-    let home = icon!(Home, "Startseite", home);
-    home.set_visible(PREFS.with_borrow(|p| (!p.hide_home) as i32));
+    let bookmark = icon!(Bookmark, "Lesezeichen (Strg+D)", bookmark_outline);
 
     // Omnibox-Container: Sicherheitsicon und Adressfeld teilen sich eine
     // ruhige Flaeche. Der Text bleibt natives CEF-Text, weil cef-rs 158 die
     // Textfarbe auf Linux nicht verlaessig setzt.
-    let omnibox_panel = panel_create(None)?;
-    omnibox_panel.set_background_color(theme::palette().surface);
+    let omnibox_panel = themed_panel(PanelKind::Surface)?;
     let omnibox_layout = omnibox_panel.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         between_child_spacing: theme::SPACE_XS,
@@ -1346,9 +1401,10 @@ fn toolbar() -> Option<Toolbar> {
         ..Default::default()
     }))?;
     let security = label_button_create(
-        Some(&mut StatusButton::new(0)),
+        Some(&mut StatusButton::new(PanelKind::Surface)),
         Some(&CefString::from("")),
     )?;
+    View::from(&security).set_background_color(theme::palette().surface);
     security.set_minimum_size(Some(&Size {
         width: 28,
         height: 30,
@@ -1357,9 +1413,14 @@ fn toolbar() -> Option<Toolbar> {
     set_security_image(&security, "");
     omnibox_panel.add_child_view(Some(&mut View::from(&security)));
 
-    let address = textfield_create(Some(&mut AddressBarDelegate::new()))?;
-    address.set_background_color(theme::palette().surface);
-    address.set_placeholder_text(Some(&CefString::from("Suche oder Adresse")));
+    let address = textfield_create(Some(&mut AddressBarDelegate::new(RefCell::new(
+        String::new(),
+    ))))?;
+    // Keep CEF's matching foreground/background pair, even when Oxyd's
+    // theme was forced independently of the desktop.
+    address.set_placeholder_text(Some(&CefString::from(
+        "Mit Oxyd suchen oder eine URL eingeben",
+    )));
     address.set_accessible_name(Some(&CefString::from("Adresse oder Suche")));
     let mut field = View::from(&address);
     omnibox_panel.add_child_view(Some(&mut field));
@@ -1367,6 +1428,7 @@ fn toolbar() -> Option<Toolbar> {
     let mut omnibox_view = View::from(&omnibox_panel);
     panel.add_child_view(Some(&mut omnibox_view));
     layout.set_flex_for_view(Some(&mut omnibox_view), 1);
+
     if super::session::private() {
         let label = if super::session::tor() {
             "Tor"
@@ -1391,39 +1453,78 @@ fn toolbar() -> Option<Toolbar> {
         badge.set_focusable(0);
         panel.add_child_view(Some(&mut View::from(&badge)));
     }
-    let bookmark = icon!(Bookmark, "Lesezeichen (Strg+D)", bookmark_outline);
-    icon!(New, "Neuer Tab (Strg+T)", new_tab);
-    icon!(Tabs, "Tabs (Strg+Tab)", tabs);
-    icon!(Menu, "Anpassen und Erweiterungen", menu);
 
-    // Dauerhaft sichtbarer Werbeblocker-Zaehler im Normalmodus. Der Button
-    // gehoert ab hier dem Panel; der Timer haelt seine eigene Referenz.
-    if !super::session::private() && super::adblock::enabled() {
+    // Brave-artiges Shield rechts der Adressleiste. Die Zahl bleibt kompakt,
+    // die ausfuehrliche Beschreibung liefert der Tooltip.
+    let shield = if super::adblock::enabled() {
         let badge = label_button_create(
-            Some(&mut StatusButton::new(0)),
-            Some(&CefString::from("Werbung: 0")),
+            Some(&mut ToolbarButton::new(Action::Shield)),
+            Some(&CefString::from("0")),
         )?;
+        View::from(&badge).set_background_color(theme::palette().toolbar);
+        if let Some(mut image) = image_create() {
+            image.add_png(2.0, Some(super::icons::shield()));
+            badge.set_image(ButtonState::NORMAL, Some(&mut image));
+        }
         badge.set_enabled_text_colors(theme::palette().text_muted);
-        badge.set_focusable(0);
-        badge.set_tooltip_text(Some(&CefString::from(
-            "Blockierte Werbeanfragen. Details im Menü.",
-        )));
+        badge.set_horizontal_alignment(HorizontalAlignment::CENTER);
+        badge.set_minimum_size(Some(&Size {
+            width: 46,
+            height: theme::TOOLBAR_BUTTON.height,
+        }));
+        badge.set_accessible_name(Some(&CefString::from("Blockierte Anfragen dieser Seite")));
         post_delayed_task(
             ThreadId::UI,
             Some(&mut UpdateBlockerBadge::new(badge.clone())),
             500,
         );
         panel.add_child_view(Some(&mut View::from(&badge)));
-    }
+        Some(badge)
+    } else {
+        None
+    };
+
+    icon!(Tabs, "Tabs (Strg+Tab)", tabs);
+    icon!(Menu, "Anpassen und Erweiterungen", menu);
 
     Some(Toolbar {
         panel,
         address,
-        home,
         bookmark,
         reload,
         security,
+        shield,
     })
+}
+
+fn update_shield(button: &LabelButton) {
+    let Some(view) = active() else { return };
+    let Some(browser) = view.browser() else {
+        return;
+    };
+    let disabled = super::adblock::host_of(&current_url(&view))
+        .is_some_and(|host| super::adblock::site_allowed(&host));
+    let (text, tooltip) = if disabled {
+        (
+            "Aus".to_owned(),
+            "Werbeblocker auf dieser Seite ausgeschaltet".to_owned(),
+        )
+    } else if super::adblock::ready() {
+        let n = super::adblock::page_count(browser.identifier());
+        (
+            n.to_string(),
+            format!("Auf dieser Seite: {n} blockiert. Details anzeigen"),
+        )
+    } else {
+        ("…".to_owned(), "Werbeblocker wird geladen …".to_owned())
+    };
+    if CefString::from(&button.text()).to_string() != text {
+        button.set_text(Some(&CefString::from(text.as_str())));
+        if let Some(window) = button.window() {
+            window.layout();
+        }
+    }
+    button.set_tooltip_text(Some(&CefString::from(tooltip.as_str())));
 }
 
 wrap_task! {
@@ -1433,17 +1534,8 @@ wrap_task! {
             if self.button.is_valid() == 0 || self.button.is_attached() == 0 {
                 return;
             }
-            let text = if super::adblock::ready() {
-                format!("Werbung: {}", super::adblock::blocked_count())
-            } else {
-                "Werbung: …".to_string()
-            };
-            if CefString::from(&self.button.text()).to_string() != text {
-                self.button.set_text(Some(&CefString::from(text.as_str())));
-                if let Some(window) = self.button.window() {
-                    window.layout();
-                }
-            }
+            let Some(window) = self.button.window() else { return };
+            in_window(window.id(), || update_shield(&self.button));
             post_delayed_task(
                 ThreadId::UI,
                 Some(&mut UpdateBlockerBadge::new(self.button.clone())),
@@ -1453,22 +1545,29 @@ wrap_task! {
     }
 }
 
-/// Schloss-Symbol je nach Schema; andere Schemas bleiben unsichtbar.
+/// Schloss-Symbol je nach Schema; auf der Startseite ein Suchicon.
 fn set_security_image(button: &LabelButton, url: &str) {
     let secure = url.starts_with("https://");
     let insecure = url.starts_with("http://");
-    let (bytes, tooltip) = if secure {
+    let home = url.is_empty() || is_home(url);
+    let (bytes, tooltip, visible) = if secure {
         (
             super::icons::security_secure(),
             "Verbindung verschlüsselt (HTTPS)",
+            true,
         )
-    } else {
+    } else if insecure {
         (
             super::icons::security_insecure(),
             "Unverschlüsselte Verbindung (HTTP)",
+            true,
         )
+    } else if home {
+        (super::icons::search(), "Suche oder Adresse", true)
+    } else {
+        (super::icons::search(), "", false)
     };
-    button.set_visible((secure || insecure) as i32);
+    button.set_visible(visible as i32);
     button.set_tooltip_text(Some(&CefString::from(tooltip)));
     if let Some(mut image) = image_create() {
         image.add_png(2.0, Some(bytes));
@@ -1494,13 +1593,25 @@ fn set_reload_loading(loading: bool) {
     } else {
         super::icons::reload()
     };
-    let tooltip = if loading { "Laden abbrechen" } else { "Neu laden" };
+    let tooltip = if loading {
+        "Laden abbrechen"
+    } else {
+        "Neu laden"
+    };
     button.set_tooltip_text(Some(&CefString::from(tooltip)));
     button.set_accessible_name(Some(&CefString::from(tooltip)));
     if let Some(mut image) = image_create() {
         image.add_png(2.0, Some(bytes));
         button.set_image(ButtonState::NORMAL, Some(&mut image));
     }
+}
+
+pub fn sync_overlays() {
+    UI.with_borrow(|state| {
+        if let Some(ui) = state {
+            ui.bookmarks.sync_overlay();
+        }
+    });
 }
 
 pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
@@ -1518,45 +1629,24 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
         return;
     };
 
-    // Tab-Leiste ueber der Adresszeile. Ausgeblendet, solange nur ein Tab
-    // offen ist.
-    let Some(tabstrip) = panel_create(None) else {
-        return;
-    };
-    tabstrip.set_background_color(theme::palette().tab_strip);
-    if tabstrip
-        .set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 1,
-            between_child_spacing: theme::SPACE_XS,
-            inside_border_insets: Insets {
-                top: if theme::mode() == Mode::Light {
-                    theme::SPACE_SM
-                } else {
-                    theme::SPACE_XS
-                },
-                left: theme::SPACE_MD,
-                bottom: 0,
-                right: theme::SPACE_MD,
-            },
-            cross_axis_alignment: AxisAlignment::STRETCH,
-            ..Default::default()
-        }))
-        .is_none()
-    {
-        return;
-    }
-
-    let Some(bookmarks) = bookmarks::Bar::new(toolbar.bookmark.clone()) else {
-        return;
-    };
-    let mut row = View::from(&bookmarks.panel);
-    view.set_prefer_accelerators(1);
     let id = NEXT_ID.get();
     if id == 1 {
         recovery::load();
     }
     NEXT_ID.set(id + 1);
     window.set_id(id);
+
+    let Some(tabstrip) = tabs::create(id) else {
+        return;
+    };
+    let Some(bookmarks) = bookmarks::Bar::new(toolbar.bookmark.clone(), window) else {
+        return;
+    };
+    let Some((recovery_bar, recovery_button)) = recovery_bar() else {
+        return;
+    };
+    let mut row = View::from(&bookmarks.panel);
+    view.set_prefer_accelerators(1);
     window.set_background_color(theme::palette().window);
     activate(window);
     WINDOWS.with_borrow_mut(|all| {
@@ -1566,19 +1656,25 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
                 bookmarks,
                 omnibox,
                 address: toolbar.address.clone(),
-                home: toolbar.home.clone(),
                 reload: toolbar.reload.clone(),
                 security: toolbar.security.clone(),
+                shield: toolbar.shield.clone(),
                 layout: layout.clone(),
                 tabstrip: tabstrip.clone(),
+                recovery_bar: recovery_bar.clone(),
+                recovery_button,
                 tabs: vec![Tab {
                     view: view.clone(),
                     title: "Oxyd".into(),
                     url: String::new(),
                     sleeping: false,
                     loading: false,
+                    favicon: None,
+                    icon_request: 0,
                 }],
                 current: 0,
+                last_web: None,
+                notice: String::new(),
                 closed: Vec::new(),
             },
         )
@@ -1588,9 +1684,9 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     window.add_child_view(Some(&mut tabs));
     window.add_child_view(Some(&mut View::from(&toolbar.panel)));
     window.add_child_view(Some(&mut row));
+    window.add_child_view(Some(&mut View::from(&recovery_bar)));
     if theme::mode() == Mode::Light {
-        if let Some(line) = panel_create(None) {
-            line.set_background_color(theme::palette().border);
+        if let Some(line) = themed_panel(PanelKind::Border) {
             line.set_to_box_layout(Some(&BoxLayoutSettings {
                 inside_border_insets: Insets {
                     top: 1,
@@ -1604,13 +1700,29 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     let mut content = View::from(view);
     window.add_child_view(Some(&mut content));
     layout.set_flex_for_view(Some(&mut content), 1);
+    UI.with_borrow_mut(|state| {
+        if let Some(ui) = state {
+            ui.bookmarks.attach_star_overlay(window);
+        }
+    });
     window.layout();
+    UI.with_borrow(|state| {
+        if let Some(ui) = state {
+            ui.bookmarks.sync_overlay();
+        }
+    });
     refresh_tabs();
+    refresh_recovery_bars();
+    // Layout and button bounds settle after the first UI turn; sync the
+    // internal overlays once more.
+    post_delayed_task(ThreadId::UI, Some(&mut SyncOverlays::new(id)), 80);
     if !super::session::private() {
         window.set_accelerator(WINDOW, b'N'.into(), 0, 1, 0, 1);
     }
     window.set_accelerator(REOPEN, b'T'.into(), 1, 1, 0, 1);
     window.set_accelerator(SLEEP, b'Y'.into(), 1, 1, 0, 1);
+    window.set_accelerator(MOVE_LEFT, 0x21, 1, 1, 0, 1);
+    window.set_accelerator(MOVE_RIGHT, 0x22, 1, 1, 0, 1);
     window.set_accelerator(PRIVATE, b'N'.into(), 1, 1, 0, 1);
     window.set_accelerator(TOR, b'N'.into(), 1, 0, 1, 1);
     for (id, key) in [

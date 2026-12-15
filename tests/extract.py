@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import socket
+import struct
 import subprocess
 import tempfile
 import threading
@@ -123,6 +124,14 @@ def main():
         # Zwei gleich betitelte Tabs sind keine eindeutige Zielangabe.
         cli(port, 'new', url)
         assert len(cli(port, 'list').splitlines()) == 2
+        # Neue Headless-Tabs müssen den konfigurierten OSR-Viewport und
+        # einen funktionierenden Screenshot haben.
+        assert cli(port, 'eval', 'innerWidth + "x" + innerHeight') == '1280x800'
+        shot = tmp / 'new-tab.png'
+        cli(port, 'shot', str(shot))
+        header = shot.read_bytes()[:24]
+        assert header[:8] == b'\x89PNG\r\n\x1a\n'
+        assert struct.unpack('>II', header[16:24]) == (1280, 800)
         cli(port, 'eval', 'document.title', '--page', 'Extraktions-Test', fail=True)
         cli(port, 'close', '--page', fail=True)
         assert len(cli(port, 'list').splitlines()) == 2

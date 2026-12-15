@@ -72,15 +72,20 @@ def main():
                                           stdout=subprocess.DEVNULL, stderr=log) as p:
                         try:
                             result = Site.results.get(timeout=15)
-                            subprocess.run(['xdotool', 'search', '--sync', '--onlyvisible',
-                                            '--name', 'Login fixture', 'windowfocus'],
-                                           env=env, check=True, timeout=5)
+                            window = subprocess.check_output(
+                                ['xdotool', 'search', '--sync', '--onlyvisible', '--name', 'Login fixture'],
+                                env=env, text=True, timeout=5).splitlines()[0]
+                            subprocess.run(['xdotool', 'windowfocus', window], env=env, check=True, timeout=5)
                             if toggle:
                                 key = 'keep_session_cookies'
                                 def enabled():
                                     return prefs.exists() and key in prefs.read_text().splitlines()
                                 old = enabled()
-                                subprocess.run(['xdotool', 'mousemove', '1084', '26', 'click', '1',
+                                geometry = subprocess.check_output(
+                                    ['xdotool', 'getwindowgeometry', '--shell', window],
+                                    env=env, text=True, timeout=5)
+                                width = int(dict(line.split('=') for line in geometry.splitlines())['WIDTH'])
+                                subprocess.run(['xdotool', 'mousemove', '--window', window, str(width-26), '64', 'click', '1',
                                                 'key', '--delay', '80', 'End', 'Up', 'Up', 'Return'],
                                                env=env, check=True, timeout=5)
                                 deadline = time.monotonic() + 3

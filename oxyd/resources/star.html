@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<title>Oxyd Lesezeichen-Stern</title>
+<style>
+  :root {
+    color-scheme:dark;
+    --bg:#1e2024; --ink:#a4a8b1; --hover:#2a2d33; --accent:#eda677;
+  }
+  :root[data-theme="light"] {
+    color-scheme:light;
+    --bg:#fff; --ink:#566477; --hover:#e3e9f1; --accent:#b84e20;
+  }
+  * { box-sizing:border-box }
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:var(--bg) }
+  #star {
+    width:100%; height:100%; display:grid; place-items:center; color:var(--ink);
+    cursor:default; user-select:none; outline:none; text-decoration:none;
+    -webkit-user-drag:element;
+  }
+  #star:hover, #star:focus-visible { background:var(--hover); color:var(--accent) }
+  #star.saved { color:var(--accent) }
+  #star.dragging { background:var(--hover); color:var(--accent) }
+  #star.disabled { opacity:.42; pointer-events:none }
+  #star svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.7; stroke-linecap:round; stroke-linejoin:round; pointer-events:none }
+  #star.saved svg { fill:currentColor }
+</style>
+<div id="star" role="button" tabindex="0" draggable="true" aria-label="Lesezeichen hinzufügen (Strg+D)">
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.8 5.7 6.3.9-4.6 4.4 1.1 6.3L12 17.5l-5.6 3 1.1-6.3L2.9 9.8l6.3-.9z"/></svg>
+</div>
+<script>
+  document.documentElement.dataset.theme = '__THEME__';
+  window.__oxydStar = window.__oxydStar || __STAR_STATE__;
+  const DEFAULT = { url: '', saved: false, allowed: false, cool: false };
+  let state = window.__oxydStar || DEFAULT;
+  const star = document.getElementById('star');
+
+  function applyStar(next) {
+    state = next || DEFAULT;
+    const saved = !!state.saved;
+    const allowed = !!state.allowed;
+    star.classList.toggle('saved', saved);
+    star.classList.toggle('disabled', !allowed);
+    star.style.color = saved && state.cool ? '#6aa0d8' : '';
+    const label = saved
+      ? 'Lesezeichen entfernen (Strg+D)'
+      : 'Lesezeichen hinzufügen (Strg+D)';
+    star.title = label;
+    star.setAttribute('aria-label', label);
+    star.draggable = allowed;
+  }
+
+  window.applyStar = applyStar;
+  applyStar(state);
+
+  star.addEventListener('click', event => {
+    event.preventDefault();
+    if (state.allowed) location.href = 'oxyd-bookmark:toggle';
+  });
+  star.addEventListener('keydown', event => {
+    if ((event.key === 'Enter' || event.key === ' ') && state.allowed) {
+      event.preventDefault();
+      location.href = 'oxyd-bookmark:toggle';
+    }
+  });
+  star.addEventListener('dragstart', event => {
+    if (!state.allowed || !state.url) {
+      event.preventDefault();
+      return;
+    }
+    event.dataTransfer.effectAllowed = 'copy';
+    event.dataTransfer.setData('text/uri-list', state.url);
+    event.dataTransfer.setData('text/plain', state.url);
+    star.classList.add('dragging');
+  });
+  star.addEventListener('dragend', () => star.classList.remove('dragging'));
+
+</script>
+</html>

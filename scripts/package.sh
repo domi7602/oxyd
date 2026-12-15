@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Baut ein installierbares .deb aus einem gebauten Browser und einer CEF-Distribution.
 #
-#   scripts/package.sh --cef ~/.local/share/cef --bin target/release/oxyd --version 0.1.0
+#   scripts/package.sh --cef ~/.local/share/cef --bin target/release/oxyd --version 0.2.0
 #
 # Erwartet CEF entweder flach (Linux-Export) oder mit Release/ und Resources/.
 # Strippt libcef.so (nur Debug-Symbole), das spart rund zwei Drittel der Groesse.
 set -euo pipefail
 
-cef="" bin="" version="0.1.0" out="dist" strip=1
+cef="" bin="" version="0.2.0" out="dist" strip=1
 while [[ $# -gt 0 ]]; do
     case $1 in
         --cef) cef=$2; shift 2 ;;

@@ -431,6 +431,10 @@ wrap_client! {
     }
 
     impl Client {
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            super::chrome::pages::persistent().then(super::chrome::research::ResearchMenu::new)
+        }
+
         fn download_handler(&self)->Option<DownloadHandler>{
             if super::headless_active(){return None;}
             Some(DesktopDownloads::new())
@@ -468,6 +472,12 @@ wrap_display_handler! {
     }
 
     impl DisplayHandler {
+        fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, urls: Option<&mut CefStringList>) {
+            if let (Some(browser), Some(urls)) = (browser, urls) {
+                super::chrome::for_browser(browser.identifier(), || super::chrome::tabs::load_icon(browser, urls));
+            }
+        }
+
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             let mut inner = self.inner.lock().expect("Failed to lock inner");
             inner.on_title_change(browser, title);
@@ -494,6 +504,38 @@ wrap_life_span_handler! {
     }
 
     impl LifeSpanHandler {
+        fn on_before_popup(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _popup_id: i32,
+            _target_url: Option<&CefString>,
+            _target_frame_name: Option<&CefString>,
+            _target_disposition: WindowOpenDisposition,
+            _user_gesture: i32,
+            _popup_features: Option<&PopupFeatures>,
+            window_info: Option<&mut WindowInfo>,
+            _client: Option<&mut Option<Client>>,
+            settings: Option<&mut BrowserSettings>,
+            _extra_info: Option<&mut Option<DictionaryValue>>,
+            _no_javascript_access: Option<&mut i32>,
+        ) -> i32 {
+            if super::headless_active() {
+                let (width, height) = headless_viewport();
+                if let Some(info) = window_info {
+                    info.windowless_rendering_enabled = 1;
+                    info.runtime_style = RuntimeStyle::ALLOY;
+                    info.bounds.width = width;
+                    info.bounds.height = height;
+                }
+                if let Some(settings) = settings {
+                    settings.windowless_frame_rate = 30;
+                    settings.background_color = 0xffff_ffff;
+                }
+            }
+            0
+        }
+
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             let mut inner = self.inner.lock().expect("Failed to lock inner");
             inner.on_after_created(browser);
@@ -510,6 +552,7 @@ wrap_life_span_handler! {
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser.as_ref() {
                 super::adblock::forget_browser(browser.identifier());
+                super::chrome::research::forget(browser.identifier());
             }
             let mut inner = self.inner.lock().expect("Failed to lock inner");
             inner.on_before_close(browser);
@@ -523,6 +566,13 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition: TransitionType) {
+            if let Some(browser) = browser && frame.is_some_and(|f| f.is_main() != 0) {
+                let id = browser.identifier();
+                super::chrome::for_browser(id, || super::chrome::tabs::reset_icon(id));
+            }
+        }
+
         fn on_loading_state_change(
             &self,
             browser: Option<&mut Browser>,
@@ -545,6 +595,9 @@ wrap_load_handler! {
         ) {
             // on_load_end fires for each frame, even while others are loading.
             if let Some(frame) = frame.as_ref() {
+                if let Some(browser) = browser.as_ref() {
+                    super::chrome::pages::loaded(browser, frame);
+                }
                 brand_manager(frame);
                 if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
                     if host.runtime_style() == RuntimeStyle::CHROME && frame.is_main() != 0 {

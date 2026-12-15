@@ -1,0 +1,242 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Oxyd</title>
+<style>
+  :root { color-scheme:dark; --bg:#141518; --surface:#1e2024; --fg:#eeeef2; --muted:#a4a8b1;
+    --line:#363941; --accent:#eda677; --on-accent:#261a13 }
+  .light { color-scheme:light; --bg:#f4f6f9; --surface:white; --fg:#202833; --muted:#566477;
+    --line:#dce2ea; --accent:#b84e20; --on-accent:white }
+  .cool { --accent:#97c5eb }
+  .light.cool { --accent:#1f6fb2 }
+  * { box-sizing:border-box }
+  [hidden] { display:none !important }
+  body { margin:0 auto; max-width:1024px; background:var(--bg); color:var(--fg);
+    padding:clamp(20px,5vw,60px) 24px; font:15px/1.5 system-ui; display:grid;
+    grid-template-columns:196px minmax(0,1fr); gap:clamp(24px,6vw,76px) }
+  nav { display:flex; flex-direction:column; gap:5px }
+  button, select, input[type=text] { color:inherit; font:inherit; background:var(--surface);
+    border:1px solid var(--line); padding:8px 14px; border-radius:10px; min-width:0 }
+  button, select { font-size:14px; cursor:pointer }
+  button:hover, select:hover { border-color:var(--accent) }
+  button:disabled { opacity:.5; cursor:default; border-color:var(--line) }
+  .primary { background:var(--accent); color:var(--on-accent); font-weight:600; border-color:transparent }
+  button.primary:hover { filter:brightness(.92) }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:3px }
+  nav button { text-align:left; color:var(--muted); background:none; padding:11px 15px; border:none }
+  nav button:hover, nav button[aria-current] { color:var(--accent); background:color-mix(in srgb,var(--accent) 10%,transparent) }
+  #brand { display:flex; align-items:center; gap:9px; color:var(--fg); font-weight:670; font-size:22px; margin-bottom:18px }
+  svg { width:27px; height:27px; color:var(--accent) }
+  h1 { font-size:30px; letter-spacing:-.04em; font-weight:650; margin:4px 0 0 }
+  h2 { font-size:16px; margin:24px 0 10px; font-weight:600 }
+  p, small { color:var(--muted); margin:4px 0 0; font-size:14px }
+  small { display:block; font-size:13px }
+  section, article { background:var(--surface); border-radius:16px; border:1px solid var(--line); margin-bottom:14px }
+  .row, label, form, .actions { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
+  .row, label { justify-content:space-between; padding:16px 20px }
+  .row + .row, label + label { border-top:1px solid var(--line) }
+  label { cursor:pointer }
+  label span { flex:1; min-width:160px }
+  input[type=checkbox] { width:19px; height:19px; accent-color:var(--accent); cursor:pointer }
+  input[type=text] { flex:1; min-width:160px }
+  form { margin:16px 0 24px }
+  article { padding:18px 20px; overflow-wrap:anywhere }
+  article h2 { margin:0 0 4px }
+  .actions { gap:8px; margin-top:14px }
+  .actions button { padding:6px 12px; font-size:13px }
+  details { margin-top:8px; color:var(--muted); font-size:13px }
+  summary { cursor:pointer }
+  a { color:var(--accent); text-underline-offset:3px }
+  blockquote { margin:14px 0; border-left:3px solid var(--accent); padding-left:14px; white-space:pre-wrap }
+  code { font-size:12px }
+  #notice { color:var(--accent); min-height:24px; margin:8px 0 }
+  #settings h2:first-child { margin-top:0 }
+  #export { margin-bottom:18px }
+  @media (max-width:720px) {
+    body { display:block; padding:14px }
+    nav { flex-direction:row; flex-wrap:wrap; margin-bottom:20px }
+    nav button { padding:8px }
+    #brand { margin:0; font-size:17px }
+  }
+</style>
+<nav>
+  <button id="brand" data-page="home" title="Startseite"><svg viewBox="0 0 128 128" aria-hidden="true">
+    <path d="M64 19 109 64 64 109 19 64Z" fill="none" stroke="currentColor" stroke-width="9"/>
+    <path d="M64 39 89 64 64 89 39 64Z" fill="currentColor"/>
+  </svg>Oxyd</button>
+  <button data-page="workspaces">Arbeitsbereiche</button>
+  <button data-page="research">Recherche</button>
+  <button data-page="settings">Einstellungen</button>
+</nav>
+<main>
+  <h1></h1>
+  <p id="description"></p>
+  <p role="status" id="notice"></p>
+  <div id="settings" hidden>
+    <h2>Startseite und Suche</h2>
+    <section>
+      <label><span>Suchmaschine<small>Für die Startseite und die Adressleiste</small></span>
+        <select id="google"><option value="false">DuckDuckGo</option><option value="true">Google</option></select>
+      </label>
+      <label><span>Leere Startseite</span><input id="blank" type="checkbox"></label>
+      <label data-profile><span>Schnellzugriff und zuletzt geschlossene Tabs ausblenden</span><input id="hide_links" type="checkbox"></label>
+      <label><span>Blaue Akzente</span><input id="cool" type="checkbox"></label>
+    </section>
+    <div data-profile>
+      <h2>Datenschutz</h2>
+      <section>
+        <label><span>Sitzungscookies behalten<small>Gilt ab dem nächsten Start für alle Websites im Profil.</small></span>
+          <input id="keep_session_cookies" type="checkbox"></label>
+        <div class="row"><span>Verlauf der Adressleiste<small>Lokale Vorschläge und Schnellzugriffe aus dem Verlauf</small></span><button id="clear">Löschen</button></div>
+        <div class="row"><span>Chromium-Verlauf<small>Besuchte Seiten anzeigen und verwalten</small></span><button id="history">Öffnen</button></div>
+      </section>
+    </div>
+  </div>
+  <div id="workspaces" hidden>
+    <form><input type="text" id="name" required maxlength="64" placeholder="Name des Arbeitsbereichs" aria-label="Name des Arbeitsbereichs">
+      <button class="primary" id="save">Speichern</button></form>
+    <div id="spaces"></div>
+  </div>
+  <div id="research" hidden>
+    <button id="export" class="primary">Als Markdown exportieren</button>
+    <div id="sources"></div>
+  </div>
+</main>
+<script>
+  const el = id => document.getElementById(id);
+  const text = (tag, value) => {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    return node;
+  };
+  let state;
+  function send(op, data = {}) {
+    location.href = `oxyd-ui:${state.key}/${op}?${new URLSearchParams(data)}`;
+  }
+  function confirmAction(button, label, action) {
+    if (button.dataset.ready) {
+      button.onblur = null;
+      delete button.dataset.ready;
+      button.textContent = label;
+      action();
+      return;
+    }
+    button.dataset.ready = 'true';
+    button.textContent = 'Bestätigen';
+    button.onblur = () => { delete button.dataset.ready; button.textContent = label; };
+  }
+  function button(label, action, confirm = false) {
+    const b = text('button', label);
+    b.onclick = () => confirm ? confirmAction(b, label, action) : action();
+    return b;
+  }
+  function actions(...buttons) {
+    const row = document.createElement('div');
+    row.className = 'actions';
+    row.append(...buttons);
+    return row;
+  }
+  function link(url, label) {
+    const a = text('a', label || url);
+    if (/^https?:\/\//i.test(url)) a.href = url;
+    a.title = url;
+    return a;
+  }
+  function renderSpaces() {
+    const spaces = el('spaces');
+    spaces.replaceChildren();
+    const count = state.count || 0;
+    el('description').textContent = `${count} Web-Tab${count === 1 ? '' : 's'} in diesem Fenster. Gespeichert werden HTTP(S)-Adressen, Reihenfolge und Tab-Auswahl.`;
+    el('save').disabled = !count;
+    for (const [name, urls] of state.spaces || []) {
+      const card = document.createElement('article');
+      const list = document.createElement('details');
+      list.append(text('summary', `${urls.length} Tab${urls.length === 1 ? '' : 's'}`));
+      for (const url of urls) {
+        const row = document.createElement('p');
+        row.append(link(url));
+        list.append(row);
+      }
+      const update = button('Aktualisieren', () => send('update',{name}), true);
+      update.disabled = !count;
+      card.append(text('h2',name), list, actions(
+        button('In neuem Fenster öffnen', () => send('open',{name})), update,
+        button('Entfernen', () => send('delete',{name}), true)));
+      spaces.append(card);
+    }
+    if (!spaces.childElementCount) spaces.append(text('p','Noch keine Arbeitsbereiche gespeichert.'));
+  }
+  function renderSources() {
+    el('description').textContent = 'Text auf einer Webseite markieren und per Rechtsklick „Als Quelle speichern“ wählen.';
+    el('export').disabled = !state.sources?.length;
+    const sources = el('sources');
+    sources.replaceChildren();
+    for (const source of state.sources || []) {
+      const card = document.createElement('article');
+      const heading = document.createElement('h2');
+      heading.append(link(source.url,source.title));
+      const details = document.createElement('details');
+      details.append(text('summary','Kontext und Prüfsumme'), link(source.url), text('p',source.context),
+        text('code','SHA-256: ' + source.content_sha256));
+      card.append(heading,text('small',[heading.firstChild.host,source.section,new Date(source.retrieved_at).toLocaleString('de')].filter(Boolean).join(' · ')),
+        text('blockquote',source.quote), details, actions(button('Entfernen', () => send('delete',{
+          time:source.retrieved_at, hash:source.content_sha256
+        }), true)));
+      sources.append(card);
+    }
+    if (!sources.childElementCount) sources.append(text('p','Noch keine Quellen gespeichert.'));
+  }
+  function markdown(sources) {
+    const escape = s => String(s || '').replace(/[\\`*_{}\[\]<>#!|]/g, '\\$&').replace(/[\r\n]+/g,' ');
+    return '# Quellen · Oxyd\n\n' + sources.map(s => [
+      `## ${escape(s.title || s.url)}`, `<${s.url}>`, `Abgerufen: ${escape(s.retrieved_at)}`,
+      s.section ? `Abschnitt: ${escape(s.section)}` : '',
+      s.quote.split(/\r?\n/).map(line => '> ' + escape(line)).join('\n'),
+      `Kontext: ${escape(s.context)}`, `SHA-256: \`${s.content_sha256}\``
+    ].filter(Boolean).join('\n\n')).join('\n\n---\n\n') + '\n';
+  }
+  el('export').onclick = () => {
+    const file = new Blob([markdown(state.sources)], {type:'text/markdown;charset=utf-8'});
+    const a = document.createElement('a');
+    a.download = 'Oxyd-Quellen.md';
+    a.href = URL.createObjectURL(file);
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 30000);
+  };
+  el('clear').onclick = () => confirmAction(el('clear'), 'Löschen', () => send('clear'));
+  el('history').onclick = () => send('history');
+  document.querySelector('form').onsubmit = e => {
+    e.preventDefault();
+    send('save', {name:el('name').value.trim()});
+  };
+  window.renderOxyd = data => {
+    state = data;
+    document.documentElement.className = state.theme + (state.cool ? ' cool' : '');
+    for (const item of document.querySelectorAll('[data-profile]')) item.hidden = !state.persistent;
+    for (const b of document.querySelectorAll('nav button')) {
+      const page = b.dataset.page;
+      if (page === state.page) {
+        b.setAttribute('aria-current','page');
+        document.querySelector('h1').textContent = document.title = b.textContent;
+      } else b.removeAttribute('aria-current');
+      b.hidden = !state.persistent && !['home','settings'].includes(page);
+      b.onclick = () => { if (page !== state.page) send('go',{page}); };
+    }
+    for (const section of document.querySelectorAll('main > div')) section.hidden = section.id !== state.page;
+    el('notice').textContent = state.notice || '';
+    if (state.page === 'workspaces') renderSpaces();
+    else if (state.page === 'research') renderSources();
+    else {
+      el('description').textContent = state.persistent ? 'Einstellungen für dieses Profil' : 'Einstellungen für diese Sitzung';
+      for (const input of document.querySelectorAll('input[type=checkbox]')) {
+        input.checked = state[input.id];
+        input.onchange = () => send('set', {key:input.id, value:input.checked});
+      }
+      el('google').value = String(state.google);
+      el('google').onchange = () => send('set', {key:'google',value:el('google').value});
+    }
+  };
+</script>
+</html>

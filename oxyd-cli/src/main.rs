@@ -6,8 +6,10 @@
 //! klicken, tippen, Screenshots. Damit kann ein Agent den Browser ohne
 //! zusaetzliche Browser-Use-Werkzeuge bedienen.
 
+use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -292,11 +294,7 @@ fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
     Ok((status, body))
 }
 
-fn read_retry(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    deadline: Instant,
-) -> Result<usize, String> {
+fn read_retry(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Result<usize, String> {
     loop {
         match stream.read(buf) {
             Ok(read) => return Ok(read),
@@ -410,6 +408,59 @@ fn state_path() -> PathBuf {
     cache_dir().join("cli-state.json")
 }
 
+fn parse_headless_viewport(mode: &str) -> Option<(i32, i32)> {
+    let label = mode.lines().next()?.split(',').next()?.trim();
+    viewport::parse(label.strip_prefix("headless ")?)
+}
+
+fn configured_headless_viewport() -> Option<(i32, i32)> {
+    let mode = std::fs::read_to_string(daemon_dir().join("mode.txt")).ok()?;
+    parse_headless_viewport(&mode)
+}
+
+fn headless_control_socket() -> Option<PathBuf> {
+    configured_headless_viewport()?;
+    let path = daemon_dir().join("control.sock");
+    path.exists().then_some(path)
+}
+
+fn new_tab_via_control(port: u16, socket: &Path) -> Result<Value, String> {
+    let before: HashSet<String> = page_targets(port)?
+        .into_iter()
+        .filter_map(|t| t.get("id").and_then(|id| id.as_str()).map(str::to_owned))
+        .collect();
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|e| format!("Steuer-Socket {}: {e}", socket.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    stream
+        .write_all(b"new-tab\n")
+        .map_err(|e| format!("Steuer-Socket schreiben: {e}"))?;
+    let mut reply = [0u8; 64];
+    let n = stream
+        .read(&mut reply)
+        .map_err(|e| format!("Steuer-Socket lesen: {e}"))?;
+    let reply = String::from_utf8_lossy(&reply[..n]);
+    if reply.trim() != "ok" {
+        return Err(format!("Neuer Tab: {}", reply.trim()));
+    }
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let pages = page_targets(port)?;
+        if let Some(target) = pages.into_iter().find(|t| {
+            t.get("id")
+                .and_then(|id| id.as_str())
+                .is_some_and(|id| !before.contains(id))
+        }) {
+            return Ok(target);
+        }
+        if Instant::now() >= deadline {
+            return Err("Neuer Tab erschien nicht in der Tab-Liste".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
 fn load_state_page() -> Option<String> {
     let raw = std::fs::read_to_string(state_path()).ok()?;
     let v: Value = serde_json::from_str(&raw).ok()?;
@@ -425,6 +476,16 @@ fn clear_state() {
     let _ = std::fs::remove_file(state_path());
 }
 
+fn is_internal_overlay(page: &Value) -> bool {
+    matches!(
+        page.get("title").and_then(|v| v.as_str()),
+        Some("Oxyd Lesezeichen" | "Oxyd Lesezeichen-Stern" | "Oxyd Tab-Leiste")
+    ) && page
+        .get("url")
+        .and_then(|v| v.as_str())
+        .is_some_and(|url| url.starts_with("data:text/html;base64,"))
+}
+
 fn page_targets(port: u16) -> Result<Vec<Value>, String> {
     let (status, body) = http(port, "GET", "/json/list")?;
     if status != 200 {
@@ -435,7 +496,9 @@ fn page_targets(port: u16) -> Result<Vec<Value>, String> {
         .as_array()
         .ok_or("unerwartete /json/list-Antwort")?
         .iter()
-        .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("page"))
+        .filter(|t| {
+            t.get("type").and_then(|v| v.as_str()) == Some("page") && !is_internal_overlay(t)
+        })
         .cloned()
         .collect();
     Ok(targets)
@@ -445,9 +508,10 @@ fn select_explicit_target(pages: &[Value], query: &str) -> Result<Value, String>
     if query.is_empty() {
         return Err("--page darf nicht leer sein".into());
     }
-    if let Some(exact) = pages.iter().find(|page| {
-        page.get("id").and_then(|id| id.as_str()) == Some(query)
-    }) {
+    if let Some(exact) = pages
+        .iter()
+        .find(|page| page.get("id").and_then(|id| id.as_str()) == Some(query))
+    {
         return Ok(exact.clone());
     }
     let matches = pages
@@ -588,8 +652,7 @@ impl Cdp {
         predicate: impl Fn(&Value) -> bool,
     ) -> Result<Option<Value>, String> {
         let matches = |event: &Value| {
-            event.get("method").and_then(|v| v.as_str()) == Some(method)
-                && predicate(event)
+            event.get("method").and_then(|v| v.as_str()) == Some(method) && predicate(event)
         };
         if let Some(pos) = self.events.iter().position(&matches) {
             let evt = self.events.remove(pos);
@@ -678,11 +741,27 @@ fn wait_for_start_page(port: u16, start_url: &str, timeout: Duration) {
 }
 
 fn display_url(url: &str) -> String {
-    if url.starts_with("data:text/html;base64,") {
-        "oxyd://home".to_string()
-    } else {
-        shorten(url, 100)
+    if let Some(data) = url.strip_prefix("data:text/html;base64,") {
+        let (body, fragment) = data.split_once('#').unwrap_or((data, ""));
+        let (page, html) = match fragment {
+            "settings" | "workspaces" | "research" => {
+                (fragment, include_str!("../../oxyd/resources/library.html"))
+            }
+            _ => ("home", include_str!("../../oxyd/resources/home.html")),
+        };
+        // CEF percent-escapes the Base64 alphabet. A data: page with a matching
+        // fragment alone must never be labelled as a browser page.
+        if body.len() <= html.len() * 4
+            && base64::engine::general_purpose::STANDARD.encode(html)
+                == body
+                    .replace("%2B", "+")
+                    .replace("%2F", "/")
+                    .replace("%3D", "=")
+        {
+            return format!("oxyd://{page}");
+        }
     }
+    shorten(url, 100)
 }
 
 fn shorten(text: &str, max: usize) -> String {
@@ -765,13 +844,19 @@ fn cmd_new(args: Vec<String>, port: u16) -> Result<(), String> {
     }
     let url = normalize_url(&args[0]);
 
-    // CEF ignoriert ?url= beim Anlegen; Tab blank oeffnen und selbst
-    // navigieren ist zuverlaessig (Chromium wuerde die URL direkt laden).
-    let (status, body) = http(port, "PUT", "/json/new")?;
-    if status != 200 {
-        return Err(format!("/json/new -> HTTP {status}"));
-    }
-    let target: Value = serde_json::from_slice(&body).map_err(|e| format!("JSON-Fehler: {e}"))?;
+    // Headless: Tab über den Browserprozess als echten OSR-Browser anlegen.
+    // Fallback ist CEFs /json/new (z. B. bei manuell gestartetem Browser).
+    let control = headless_control_socket();
+    let managed = control.is_some();
+    let target: Value = if let Some(socket) = control {
+        new_tab_via_control(port, &socket)?
+    } else {
+        let (status, body) = http(port, "PUT", "/json/new")?;
+        if status != 200 {
+            return Err(format!("/json/new -> HTTP {status}"));
+        }
+        serde_json::from_slice(&body).map_err(|e| format!("JSON-Fehler: {e}"))?
+    };
     let id = target
         .get("id")
         .and_then(|v| v.as_str())
@@ -782,18 +867,43 @@ fn cmd_new(args: Vec<String>, port: u16) -> Result<(), String> {
     eprintln!("neuer Tab: {id}");
 
     match Cdp::connect(&target) {
-        Ok(mut cdp) => match navigate_and_wait(&mut cdp, &url) {
-            Ok((final_url, title)) => {
-                println!("{final_url}");
-                eprintln!("titel: {title}");
-            }
-            Err(err) => {
+        Ok(mut cdp) => {
+            // Per CEF/CDP neu erzeugte Ziele haben im headless OSR-Modus
+            // keinen eigenen RenderHandler und starten mit 0x0-Viewport.
+            // Die konfigurierte Größe per Emulation setzen, damit Layout,
+            // Klicks und Screenshots funktionieren.
+            if !managed
+                && let Some((width, height)) = configured_headless_viewport()
+                && let Err(err) = cdp.request(
+                    "Emulation.setDeviceMetricsOverride",
+                    json!({
+                        "width": width,
+                        "height": height,
+                        "deviceScaleFactor": 1,
+                        "mobile": false,
+                        "screenWidth": width,
+                        "screenHeight": height,
+                    }),
+                )
+            {
                 println!("{url}");
                 return Err(format!(
-                    "Tab geoeffnet, aber Navigation fehlgeschlagen: {err}"
+                    "Tab geoeffnet, aber Headless-Viewport fehlgeschlagen: {err}"
                 ));
             }
-        },
+            match navigate_and_wait(&mut cdp, &url) {
+                Ok((final_url, title)) => {
+                    println!("{final_url}");
+                    eprintln!("titel: {title}");
+                }
+                Err(err) => {
+                    println!("{url}");
+                    return Err(format!(
+                        "Tab geoeffnet, aber Navigation fehlgeschlagen: {err}"
+                    ));
+                }
+            }
+        }
         Err(err) => {
             println!("{url}");
             return Err(format!(
@@ -1228,7 +1338,9 @@ fn identity_matches(expected: &Value, current: &Value) -> bool {
     expected["version"] == 1
         && expected["pid"] == current["pid"]
         && expected["start_time"] == current["start_time"]
-        && expected["boot_id"].as_str().is_some_and(|id| !id.is_empty())
+        && expected["boot_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
         && expected["boot_id"] == current["boot_id"]
 }
 
@@ -1279,9 +1391,7 @@ fn terminate_confirmed(pid: u32, pid_file: &Path) {
 }
 
 fn terminate_with_identity(pid: u32, pid_file: Option<&Path>) {
-    let confirmed = || {
-        pid_file.is_none_or(|pid_file| process_matches_file(pid_file, pid))
-    };
+    let confirmed = || pid_file.is_none_or(|pid_file| process_matches_file(pid_file, pid));
     if !process_alive(pid) || !confirmed() {
         return;
     }
@@ -1375,7 +1485,13 @@ fn screen_size(size: &str) -> Result<(String, String), String> {
 fn screen_size_validates_depth_and_normalizes_xvfb() {
     assert_eq!(screen_size("800X600").unwrap().1, "800x600x24");
     assert_eq!(screen_size("800x600x16").unwrap().0, "800x600");
-    for bad in ["800x600x", "800x600x0", "800x600x32", "800x600x24x24", "0x0x24"] {
+    for bad in [
+        "800x600x",
+        "800x600x0",
+        "800x600x32",
+        "800x600x24x24",
+        "0x0x24",
+    ] {
         assert!(screen_size(bad).is_err());
     }
 }
@@ -1507,6 +1623,10 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         UpMode::Headless { viewport } => {
             envs.push(("OXYD_HEADLESS", "1".into()));
             envs.push(("OXYD_VIEWPORT", viewport.clone()));
+            envs.push((
+                "OXYD_CONTROL_SOCKET",
+                daemon_dir().join("control.sock").display().to_string(),
+            ));
             // Garantiert kein Weg zur Desktop-Session.
             env_remove.push("DISPLAY");
             env_remove.push("WAYLAND_DISPLAY");
@@ -1561,6 +1681,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
             // geerbte Headless-Einstellungen.
             env_remove.push("OXYD_HEADLESS");
             env_remove.push("OXYD_VIEWPORT");
+            env_remove.push("OXYD_CONTROL_SOCKET");
             // Der virtuelle Screen ist X11 -- sonst gewinnt Wayland aus der
             // Session und das Fenster landet auf dem echten Desktop.
             env_remove.push("WAYLAND_DISPLAY");
@@ -1691,8 +1812,7 @@ fn cmd_down(port: u16) -> Result<(), String> {
         && !process_matches_file(&browser_pid_file, pid)
     {
         return Err(
-            "Browser-Prozessidentität stimmt nicht; kein Signal und kein CDP-Zugriff"
-                .into(),
+            "Browser-Prozessidentität stimmt nicht; kein Signal und kein CDP-Zugriff".into(),
         );
     }
     if let Some(pid) = read_pid(&xvfb_pid_file)
@@ -1754,6 +1874,7 @@ fn cmd_down(port: u16) -> Result<(), String> {
     let _ = std::fs::remove_file(dir.join("tor-status"));
     let _ = std::fs::remove_file(dir.join("mode.txt"));
     let _ = std::fs::remove_file(dir.join("port.txt"));
+    let _ = std::fs::remove_file(dir.join("control.sock"));
     clear_state();
 
     if stopped.is_empty() {
@@ -1843,8 +1964,9 @@ Beispiele
 #[cfg(test)]
 mod tests {
     use super::{
-        bundle_candidates, error_code, identity_matches, navigation_load_matches, process_identity,
-        same_display, select_explicit_target, take_opt,
+        bundle_candidates, error_code, identity_matches, is_internal_overlay,
+        navigation_load_matches, parse_headless_viewport, process_identity, same_display,
+        select_explicit_target, take_opt,
     };
     use serde_json::{Value, json};
     use std::path::Path;
@@ -1853,9 +1975,29 @@ mod tests {
     fn json_error_codes_are_stable() {
         assert_eq!(error_code("evidence: not_found: Zitat fehlt"), "not_found");
         assert_eq!(error_code("evidence: ambiguous: 2 Treffer"), "ambiguous");
-        assert_eq!(error_code("results: invalid_argument: Grenze"), "invalid_argument");
+        assert_eq!(
+            error_code("results: invalid_argument: Grenze"),
+            "invalid_argument"
+        );
         assert_eq!(error_code("CDP Runtime.evaluate: Timeout"), "timeout");
         assert_eq!(error_code("unbekannter Fehler"), "error");
+    }
+
+    #[test]
+    fn headless_mode_provides_the_viewport_size() {
+        assert_eq!(
+            parse_headless_viewport("headless 1024x768, Profil: (temporär)\n"),
+            Some((1024, 768))
+        );
+        assert_eq!(
+            parse_headless_viewport("fenster :99, Profil: default"),
+            None
+        );
+        assert_eq!(
+            parse_headless_viewport("headless 9000x10, Profil: default"),
+            None
+        );
+        assert_eq!(parse_headless_viewport(""), None);
     }
 
     #[test]
@@ -1896,12 +2038,40 @@ mod tests {
             "--selector".to_owned(),
             "main".to_owned(),
         ];
-        assert_eq!(take_opt(&mut valid, "--selector").unwrap(), Some("main".into()));
+        assert_eq!(
+            take_opt(&mut valid, "--selector").unwrap(),
+            Some("main".into())
+        );
         assert_eq!(valid, ["read"]);
     }
 
     fn page(id: &str, title: &str) -> Value {
         json!({"id": id, "title": title, "type": "page"})
+    }
+
+    #[test]
+    fn internal_overlays_are_not_user_tabs() {
+        let overlay = json!({
+            "id": "internal",
+            "title": "Oxyd Lesezeichen",
+            "type": "page",
+            "url": "data:text/html;base64,PGh0bWw+"
+        });
+        let ordinary_data_page = json!({
+            "id": "user",
+            "title": "Oxyd Lesezeichen",
+            "type": "page",
+            "url": "https://example.com/"
+        });
+        assert!(is_internal_overlay(&overlay));
+        assert!(!is_internal_overlay(&ordinary_data_page));
+        for title in ["Oxyd Lesezeichen-Stern", "Oxyd Tab-Leiste"] {
+            let mut other = overlay.clone();
+            other["title"] = json!(title);
+            assert!(is_internal_overlay(&other));
+        }
+        let data = "data:text/html;base64,PGh0bWw+#settings";
+        assert_eq!(super::display_url(data), data);
     }
 
     #[test]

@@ -19,7 +19,7 @@ from pathlib import Path
 import subprocess
 
 ICONS = Path(__file__).resolve().parents[1] / "oxyd" / "resources" / "icons"
-LINE_ICONS = ["back", "forward", "home", "menu", "new", "reload", "star", "tabs", "stop"]
+LINE_ICONS = ["back", "forward", "home", "menu", "new", "reload", "search", "shield", "star", "tabs", "stop"]
 # Dunkles Tintenfarbton fuer hellflaechen, nahe an theme.rs (Palette.text_muted).
 INK = (60, 66, 76)
 # Helle Linienfarbe wie bei den bestehenden Icons.
@@ -49,6 +49,38 @@ def draw_stop():
     s = SCALE
     draw.rounded_rectangle([12 * s, 12 * s, 28 * s, 28 * s], radius=3 * s, fill=PAPER + (255,))
     _save(image, "stop")
+
+
+def draw_search():
+    image, draw = _canvas()
+    s = SCALE
+    draw.ellipse([9 * s, 9 * s, 27 * s, 27 * s], outline=PAPER + (255,), width=3 * s)
+    draw.line([24 * s, 24 * s, 32 * s, 32 * s], fill=PAPER + (255,), width=3 * s)
+    _save(image, "search")
+
+
+def draw_shield():
+    image, draw = _canvas()
+    s = SCALE
+    points = [
+        (20 * s, 6 * s),
+        (31 * s, 11 * s),
+        (30 * s, 22 * s),
+        (27 * s, 29 * s),
+        (20 * s, 34 * s),
+        (13 * s, 29 * s),
+        (10 * s, 22 * s),
+        (9 * s, 11 * s),
+        (20 * s, 6 * s),
+    ]
+    draw.line(points, fill=PAPER + (255,), width=3 * s, joint="curve")
+    draw.line(
+        [(14 * s, 20 * s), (18 * s, 24 * s), (26 * s, 16 * s)],
+        fill=PAPER + (255,),
+        width=3 * s,
+        joint="curve",
+    )
+    _save(image, "shield")
 
 
 def draw_lock(color, name, open_shackle=False):
@@ -96,9 +128,11 @@ def main() -> None:
         subprocess.run(["rsvg-convert", "-w", str(size), "-h", str(size),
                         ICONS / "oxyd.svg", "-o", ICONS / f"{name}.png"], check=True)
     draw_stop()
+    draw_search()
+    draw_shield()
     draw_lock(SUCCESS, "lock")
     draw_lock(DANGER, "lock_off", open_shackle=True)
-    print("stop.png, lock.png, lock_off.png")
+    print("stop.png, search.png, shield.png, lock.png, lock_off.png")
     derive_light_variants()
     draw_lock((47, 125, 79), "light/lock")
     draw_lock((192, 57, 43), "light/lock_off", open_shackle=True)

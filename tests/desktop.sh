@@ -26,7 +26,8 @@ cleanup(){
     rm -rf "$root"
 }
 trap cleanup EXIT
-cli(){ target/release/oxyd-cli --port "$OXYD_AGENT_PORT" "$@"; }
+trap 'echo "Desktop-Test fehlgeschlagen: Zeile $LINENO" >&2; cli list >&2 || true; if [[ -f ${journal:-} ]]; then cat "$journal" >&2; fi' ERR
+cli(){ "${OXYD_TEST_CLI:-target/release/oxyd-cli}" --port "$OXYD_AGENT_PORT" "$@"; }
 key(){ xdotool key --clearmodifiers "$1"; sleep .5; }
 start(){
     bundle=${OXYD_BUNDLE:-$PWD/target/bundle}
@@ -39,6 +40,7 @@ start(){
     tail "$root/log";exit 1
 }
 start
+[[ $(cli list | wc -l) == 1 ]] # Tab-Leiste, Stern und Lesezeichen sind keine Benutzer-Tabs.
 url=http://127.0.0.1:$OXYD_AGENT_PORT/json
 journal=$root/.config/oxyd/test.session.json
 cli goto "$url/version"
@@ -81,6 +83,56 @@ key ctrl+w
 ! grep -Fq "$url/list" "$journal" || exit 1
 key ctrl+shift+t
 cli list |grep -Fq "$url/list"
+# Verschieben per Maus und Tastatur behält den aktiven Browser und seine Seite.
+cp "$journal" "$root/order"
+xdotool mousemove --window "$first" 286 20 mousedown 1 \
+    mousemove --window "$first" 212 20 mousemove --window "$first" 48 20 mouseup 1
+sleep .5
+python3 - "$journal" "$url" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    assert json.load(f) == [[0, [sys.argv[2]+'/list', sys.argv[2]+'/version']]]
+PY
+key ctrl+shift+Next
+cmp "$root/order" "$journal"
+
+# Beim Wechsel zum bestehenden Tab über die Omnibox bleibt der DOM-Zustand erhalten.
+cli --page 'json/version' eval 'document.title="localhost/LokalerBeleg"; window.marker=123'
+key ctrl+l
+xdotool type --clearmodifiers localhost/LokalerBeleg
+sleep .3
+key Down
+key Down
+key Return
+[[ $(cli --page LokalerBeleg eval 'window.marker') == 123 ]]
+[[ $(cli --page LokalerBeleg eval 'document.visibilityState') == visible ]]
+key ctrl+t
+[[ $(cli --page Oxyd eval 'document.querySelector("#quick a").href') == "$url/version" ]]
+cli --page Oxyd click --selector '[data-page=workspaces]'
+sleep .5
+cli --page Arbeitsbereiche fill --selector '#name' 'Lokaler Test' --enter
+cli --page Arbeitsbereiche wait --selector '.actions button:first-child'
+library=$root/.config/oxyd/test.library.json
+[[ $(stat -c %a "$library") == 600 ]]
+cli --page Arbeitsbereiche click --selector '.actions button:first-child'
+sleep .7
+python3 - "$journal" "$url" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    windows = json.load(f)
+assert len(windows) == 2 and windows[1] == [0, [sys.argv[2]+'/version', sys.argv[2]+'/list']], windows
+PY
+key alt+F4
+key ctrl+w
+cli --page Oxyd click --selector '[data-page=settings]'
+sleep .5
+cli --page Einstellungen click --selector '#hide_links'
+sleep .3
+grep -qx hide_links "$root/.config/oxyd/test.conf"
+key ctrl+w
+[[ $(cli --page Oxyd eval 'document.querySelector("#quick").hidden') == true ]]
+key ctrl+w
+key ctrl+Tab
 key ctrl+n
 key ctrl+l
 xdotool type "$url/protocol"
@@ -98,6 +150,41 @@ pages=$(cli list)
 cmp "$root/before-crash" "$journal"
 key alt+F4
 ! grep -Fq "$url/protocol" "$journal" || exit 1
+# Echte Textauswahl und Kontextmenü; Desktop und CLI müssen denselben Beleg sammeln.
+[[ $(cli --page 'json/version' eval 'document.visibilityState') == visible ]]
+cli --page 'json/version' eval '(() => {
+    const main = document.createElement("main");
+    main.style = "position:fixed;inset:0;font:24px/64px sans-serif";
+    main.textContent = "Eine eindeutige Testquelle";
+    document.body.replaceChildren(main);
+    getSelection().selectAllChildren(main);
+    return getSelection().toString();
+})()'
+cli --page 'json/version' evidence --text 'Eine eindeutige Testquelle' --json >"$root/cli-source"
+xdotool mousemove --window "$(xdotool getactivewindow)" 50 158 click 3
+key End
+key Return
+cli --page Recherche wait --selector 'blockquote'
+python3 - "$library" "$root/cli-source" <<'PY'
+import json, sys
+with open(sys.argv[1]) as f:
+    library = json.load(f)
+with open(sys.argv[2]) as f:
+    cli = json.load(f)
+assert 'Lokaler Test' in library['workspaces']
+source, = library['sources']
+assert 'content_text' not in source
+for key in ('schema', 'url', 'quote', 'context', 'content_sha256'):
+    assert source[key] == cli[key], key
+PY
+key ctrl+w
+# Sehr schnelle Eingabe direkt nach Strg+L darf das erste Zeichen nicht
+# durch die verzögerte Adressauswahl verlieren.
+xdotool key --clearmodifiers ctrl+l
+xdotool type --clearmodifiers --delay 0 "$url/rapid"
+key Return
+grep -Fq "$url/rapid" "$journal"
+cli goto "$url/version" >/dev/null
 # Der native Werbeblocker baut seine Engine auf einem Hintergrundthread.
 [[ -f $HOME/.local/share/oxyd/filters/status ]]
 key ctrl+h
@@ -110,20 +197,24 @@ key alt+F4
 [[ ! -e "$journal" ]]
 wait "$pid"; unset pid
 history_before=$(sha256sum "$history")
+library_before=$(sha256sum "$library")
 start --private
+[[ $(cli eval 'document.querySelector("[data-page=research]").hidden && !document.querySelector("#quick a")') == true ]]
 cli goto "$url/version"
 [[ ! -e "$journal" ]]
 [[ $(sha256sum "$history") == "$history_before" ]]
+[[ $(sha256sum "$library") == "$library_before" ]]
 ! curl -s http://127.0.0.1:$OXYD_AGENT_PORT/json/list | grep -q 'js/background.js'
 key alt+F4
 wait "$pid"; unset pid
 start
 # Das Menue baut die Blocker-Eintraege; ein Panic waere hier sichtbar.
-xdotool mousemove 1171 47 click 1
+eval "$(xdotool getactivewindow getwindowgeometry --shell)"
+xdotool mousemove $((X + WIDTH - 45)) $((Y + 61)) click 1
 sleep .6
 xdotool key Escape
 sleep .2
 xdotool key --clearmodifiers alt+F4
 ! grep -q panicked "$root/log"
 wait "$pid"; unset pid
-echo 'OK: multi-window bookmarks, freeze/resume, reopen, crash restore, history, downloads, Werbeblocker-Menue, private isolation'
+echo 'OK: Tabs, Omnibox, Lesezeichen, Arbeitsbereiche, Einstellungen, Recherche, Wiederherstellung, Verlauf, Downloads, Shield und private Isolation'
