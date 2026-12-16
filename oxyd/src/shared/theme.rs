@@ -10,7 +10,7 @@
 //! 3. `~/.config/gtk-{3.0,4.0}/settings.ini`
 //! 4. Dunkel als Default
 
-use cef::{Insets, MenuColorType, Size};
+use cef::{ColorId, ImplWindow, Insets, MenuColorType, Size, Window};
 use std::env;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -44,12 +44,14 @@ pub struct Palette {
     pub window: u32,
     pub tab_strip: u32,
     pub toolbar: u32,
+    pub field: u32,
     pub surface: u32,
     pub surface_hover: u32,
     pub border: u32,
     pub text: u32,
     pub text_muted: u32,
     pub accent: u32,
+    pub cool: u32,
     pub success: u32,
     pub warning: u32,
     pub danger: u32,
@@ -62,45 +64,49 @@ pub struct Palette {
 }
 
 const DARK: Palette = Palette {
-    window: 0xff141518,
-    tab_strip: 0xff1e2024,
-    toolbar: 0xff1e2024,
-    surface: 0xff2a2d33,
-    surface_hover: 0xff34383f,
-    border: 0xff3b3f47,
-    text: 0xffeeeef2,
-    text_muted: 0xffa4a8b1,
-    accent: 0xffeda677,
+    window: 0xff151921,
+    tab_strip: 0xff141820,
+    toolbar: 0xff222731,
+    field: 0xff171c25,
+    surface: 0xff222731,
+    surface_hover: 0xff343d4c,
+    border: 0xff394150,
+    text: 0xfff0f3f8,
+    text_muted: 0xffb1bdcf,
+    accent: 0xffffac77,
+    cool: 0xff92caff,
     success: 0xff7fc98a,
     warning: 0xffe0b36a,
     danger: 0xffe07a7a,
     private: 0xff88aacc,
     tor: 0xffb693fa,
-    menu_bg: 0xff222429,
-    menu_bg_hover: 0xff40434b,
-    menu_text: 0xffeeeef2,
+    menu_bg: 0xff222731,
+    menu_bg_hover: 0xff343d4c,
+    menu_text: 0xfff0f3f8,
     menu_text_hover: 0xffffffff,
 };
 
 const LIGHT: Palette = Palette {
-    window: 0xffeff2f6,
-    tab_strip: 0xffe6eaf0,
+    window: 0xfff5f7fa,
+    tab_strip: 0xffe5eaf2,
     toolbar: 0xffffffff,
+    field: 0xfff0f3f8,
     surface: 0xffffffff,
-    surface_hover: 0xffe3e9f1,
-    border: 0xffdce2ea,
-    text: 0xff202833,
-    text_muted: 0xff566477,
-    accent: 0xffb84e20,
+    surface_hover: 0xffe9eef6,
+    border: 0xffdae1eb,
+    text: 0xff1b273b,
+    text_muted: 0xff526179,
+    accent: 0xffb5481b,
+    cool: 0xff1769ad,
     success: 0xff2f7d4f,
     warning: 0xff9a6b12,
     danger: 0xffc0392b,
     private: 0xff33618f,
     tor: 0xff6b3fa0,
     menu_bg: 0xffffffff,
-    menu_bg_hover: 0xffe3e9f1,
-    menu_text: 0xff202833,
-    menu_text_hover: 0xff202833,
+    menu_bg_hover: 0xffe9eef6,
+    menu_text: 0xff1b273b,
+    menu_text_hover: 0xff1b273b,
 };
 
 // Abstaende und Groessen. CEF arbeitet mit i32-Pixeln.
@@ -110,18 +116,23 @@ pub const SPACE_MD: i32 = 8;
 pub const SPACE_LG: i32 = 12;
 
 pub const TOOLBAR_INSETS: Insets = Insets {
-    top: 5,
-    left: 8,
-    bottom: 5,
-    right: 8,
+    top: SPACE_MD,
+    left: SPACE_MD,
+    bottom: SPACE_SM,
+    right: SPACE_MD,
 };
 pub const TOOLBAR_BUTTON: Size = Size {
     width: 34,
     height: 36,
 };
+pub const COMPACT_WIDTH: i32 = 560;
+pub const COMPACT_BUTTON: Size = Size {
+    width: 26,
+    ..TOOLBAR_BUTTON
+};
 pub const BOOKMARK_BAR_HEIGHT: i32 = 32;
 
-pub const TAB_HEIGHT: i32 = 34;
+pub const TAB_HEIGHT: i32 = 36;
 pub const TAB_MAX_WIDTH: i32 = 220;
 pub const TAB_CLOSE: i32 = 26;
 
@@ -144,6 +155,49 @@ pub fn palette() -> &'static Palette {
         Mode::Light => LIGHT,
         Mode::Dark => DARK,
     })
+}
+
+/// CEF 158 renders the cursor, selection and placeholder itself. Set the
+/// matching colors together, including when Oxyd overrides the GTK theme.
+pub fn apply_field_colors(window: &Window, cool: bool) {
+    let p = palette();
+    let accent = if cool { p.cool } else { p.accent };
+    for (id, color) in [
+        (ColorId::COLOR_TEXTFIELD_BACKGROUND, p.field),
+        (ColorId::COLOR_TEXTFIELD_FOREGROUND, p.text),
+        (
+            ColorId::COLOR_TEXTFIELD_FOREGROUND_PLACEHOLDER,
+            p.text_muted,
+        ),
+        (ColorId::COLOR_TEXTFIELD_OUTLINE, p.border),
+        (ColorId::COLOR_TEXTFIELD_SELECTION_BACKGROUND, accent),
+        (ColorId::COLOR_TEXTFIELD_SELECTION_FOREGROUND, p.toolbar),
+        (ColorId::COLOR_FOCUSABLE_BORDER_FOCUSED, accent),
+        (ColorId::COLOR_SYS_STATE_FOCUS_RING, accent),
+    ] {
+        window.set_theme_color(id.get_raw() as i32, color);
+    }
+}
+
+/// Shared by the tab strip, bookmarks and star, which are separate CEF views.
+pub fn chrome_html(template: &str) -> String {
+    let p = palette();
+    let rgb = |color| color & 0x00ff_ffff;
+    let css = format!(
+        ":root {{ color-scheme:{}; --strip:#{:06x}; --toolbar:#{:06x}; --hover:#{:06x};
+         --line:#{:06x}; --fg:#{:06x}; --muted:#{:06x}; --accent:#{:06x} }}
+         :root.cool {{ --accent:#{:06x} }}",
+        mode().class(),
+        rgb(p.tab_strip),
+        rgb(p.toolbar),
+        rgb(p.surface_hover),
+        rgb(p.border),
+        rgb(p.text),
+        rgb(p.text_muted),
+        rgb(p.accent),
+        rgb(p.cool),
+    );
+    template.replace("__PALETTE__", &css)
 }
 
 /// Farben fuer native Menüs (Text, Text bei Hover, Hintergrund, Hover).

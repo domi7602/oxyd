@@ -5,90 +5,143 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>Oxyd</title>
 <style>
-  :root { color-scheme:dark; --bg:#141518; --surface:#1e2024; --fg:#eeeef2; --muted:#a4a8b1;
-    --line:#363941; --accent:#eda677; --on-accent:#261a13 }
-  .light { color-scheme:light; --bg:#f4f6f9; --surface:white; --fg:#202833; --muted:#566477;
-    --line:#dce2ea; --accent:#b84e20; --on-accent:white }
-  .cool { --accent:#97c5eb }
-  .light.cool { --accent:#1f6fb2 }
+  :root { color-scheme:dark; --bg:#151921; --surface:#222731; --fg:#f0f3f8; --muted:#b1bdcf;
+    --line:#394150; --accent:#ffac77; --on-accent:#331d16; --danger:#ff9898;
+    --shadow:#050d1c24; --switch:#77859d; --tint:color-mix(in srgb,var(--accent) 11%,var(--surface)) }
+  .light { color-scheme:light; --bg:#f5f7fa; --surface:white; --fg:#1b273b; --muted:#526179;
+    --line:#dae1eb; --accent:#b5481b; --on-accent:white; --danger:#b52334; --shadow:#334c7209; --switch:#7c8aa0 }
+  .cool { --accent:#92caff; --on-accent:#102942 }
+  .light.cool { --accent:#1769ad; --on-accent:white }
   * { box-sizing:border-box }
+  ::selection { color:var(--on-accent); background:var(--accent) }
   [hidden] { display:none !important }
-  body { margin:0 auto; max-width:1024px; background:var(--bg); color:var(--fg);
-    padding:clamp(20px,5vw,60px) 24px; font:15px/1.5 system-ui; display:grid;
-    grid-template-columns:196px minmax(0,1fr); gap:clamp(24px,6vw,76px) }
-  nav { display:flex; flex-direction:column; gap:5px }
+  body { margin:0 auto; max-width:1056px; background:var(--bg); color:var(--fg);
+    padding:clamp(24px,5vh,64px) 28px; font:14px/1.5 system-ui; display:grid;
+    grid-template-columns:212px minmax(0,1fr); gap:clamp(28px,5vw,64px) }
+  nav { display:flex; flex-direction:column; gap:5px; align-self:start; position:sticky; top:24px }
+  svg { width:19px; height:19px; flex:none; fill:none; stroke:currentColor; stroke-width:1.75;
+    stroke-linejoin:round; stroke-linecap:round }
   button, select, input[type=text] { color:inherit; font:inherit; background:var(--surface);
-    border:1px solid var(--line); padding:8px 14px; border-radius:10px; min-width:0 }
-  button, select { font-size:14px; cursor:pointer }
-  button:hover, select:hover { border-color:var(--accent) }
-  button:disabled { opacity:.5; cursor:default; border-color:var(--line) }
-  .primary { background:var(--accent); color:var(--on-accent); font-weight:600; border-color:transparent }
-  button.primary:hover { filter:brightness(.92) }
+    border:1px solid var(--line); padding:8px 14px; border-radius:10px; min-width:0; max-width:100% }
+  button, select { cursor:pointer; font-weight:500 }
+  button { display:inline-flex; align-items:center; justify-content:center; gap:8px }
+  button:enabled:hover, select:hover { border-color:var(--accent); color:var(--accent) }
+  button:disabled { opacity:.55; cursor:default }
+  button.primary { background:var(--accent); color:var(--on-accent); font-weight:600; border-color:transparent }
+  button.primary:enabled:hover { filter:brightness(1.08); color:var(--on-accent) }
+  button[data-ready], button[data-ready]:hover, #clear:hover, .actions button:last-child:hover {
+    color:var(--danger); border-color:currentColor; background:color-mix(in srgb,currentColor 6%,var(--surface)) }
   :focus-visible { outline:2px solid var(--accent); outline-offset:3px }
-  nav button { text-align:left; color:var(--muted); background:none; padding:11px 15px; border:none }
-  nav button:hover, nav button[aria-current] { color:var(--accent); background:color-mix(in srgb,var(--accent) 10%,transparent) }
-  #brand { display:flex; align-items:center; gap:9px; color:var(--fg); font-weight:670; font-size:22px; margin-bottom:18px }
-  svg { width:27px; height:27px; color:var(--accent) }
-  h1 { font-size:30px; letter-spacing:-.04em; font-weight:650; margin:4px 0 0 }
-  h2 { font-size:16px; margin:24px 0 10px; font-weight:600 }
-  p, small { color:var(--muted); margin:4px 0 0; font-size:14px }
-  small { display:block; font-size:13px }
-  section, article { background:var(--surface); border-radius:16px; border:1px solid var(--line); margin-bottom:14px }
+  nav button { justify-content:flex-start; gap:12px; color:var(--muted); background:none; padding:12px 15px; border:none }
+  nav button:enabled:hover { color:var(--fg); background:var(--surface) }
+  nav button[aria-current], nav button[aria-current]:hover { color:var(--accent); font-weight:650; background:var(--tint) }
+  #brand { gap:10px; color:var(--fg); font-weight:700; font-size:26px; letter-spacing:-.05em; margin-bottom:16px; padding-block:4px }
+  #brand svg { width:32px; height:32px; color:var(--accent) }
+  h1 { font-size:32px; line-height:1.25; letter-spacing:-.04em; font-weight:680; margin:4px 0 0 }
+  h2 { font-size:16px; line-height:1.35; letter-spacing:-.015em; margin:22px 0 10px; font-weight:630 }
+  #settings h2 { display:flex; align-items:center; gap:8px }
+  #settings h2 svg { color:var(--muted) }
+  p, small { color:var(--muted); margin:5px 0 0 }
+  small { display:block; font-size:13px; font-weight:400; margin-top:2px }
+  section, article { background:var(--surface); border-radius:16px; border:1px solid var(--line);
+    box-shadow:0 3px 12px var(--shadow) }
   .row, label, form, .actions { display:flex; align-items:center; gap:12px; flex-wrap:wrap }
-  .row, label { justify-content:space-between; padding:16px 20px }
-  .row + .row, label + label { border-top:1px solid var(--line) }
-  label { cursor:pointer }
-  label span { flex:1; min-width:160px }
-  input[type=checkbox] { width:19px; height:19px; accent-color:var(--accent); cursor:pointer }
-  input[type=text] { flex:1; min-width:160px }
-  form { margin:16px 0 24px }
-  article { padding:18px 20px; overflow-wrap:anywhere }
-  article h2 { margin:0 0 4px }
-  .actions { gap:8px; margin-top:14px }
-  .actions button { padding:6px 12px; font-size:13px }
-  details { margin-top:8px; color:var(--muted); font-size:13px }
-  summary { cursor:pointer }
+  .row, label { justify-content:space-between; padding:11px 20px; font-weight:500 }
+  section > :not([hidden]) ~ * { border-top:1px solid var(--line) }
+  label { cursor:pointer; border-radius:inherit }
+  label:not(:first-child) { border-top-left-radius:0; border-top-right-radius:0 }
+  label:not(:last-child) { border-bottom-left-radius:0; border-bottom-right-radius:0 }
+  label:hover { background:color-mix(in srgb,var(--fg) 3%,transparent) }
+  .row span, label span { flex:1; min-width:min(160px,100%); overflow-wrap:anywhere }
+  input[type=checkbox] { appearance:none; flex:none; width:40px; height:23px; margin:0; padding:3px;
+    cursor:pointer; border-radius:12px; background:var(--switch); accent-color:var(--accent) }
+  input[type=checkbox]::before { content:""; display:block; width:17px; height:17px; border-radius:50%;
+    background:white; box-shadow:0 1px 3px #14223a40 }
+  input:checked { background:var(--accent) }
+  input:checked::before { transform:translateX(17px); background:var(--on-accent) }
+  input[type=text] { flex:1; min-width:min(180px,100%); padding:11px 14px; caret-color:var(--accent) }
+  input::placeholder { color:var(--muted); opacity:1 }
+  form { margin:22px 0 24px }
+  form button { padding:11px 18px }
+  article { padding:20px 22px; overflow-wrap:anywhere; margin-top:14px }
+  article h2 { margin:0 0 4px; font-size:18px }
+  .actions { gap:8px; margin-top:18px }
+  .actions button { padding:7px 12px; font-size:13px }
+  #spaces .actions button:first-child { background:var(--tint); color:var(--accent); font-weight:600 }
+  .actions button:last-child { margin-left:auto; color:var(--muted) }
+  .actions button:last-child[data-ready] { color:var(--danger) }
+  details { margin-top:10px; color:var(--muted); font-size:13px }
+  summary { cursor:pointer; width:fit-content; font-weight:500 }
+  summary:hover, details[open] summary { color:var(--accent) }
+  details[open] summary { margin-bottom:8px }
   a { color:var(--accent); text-underline-offset:3px }
-  blockquote { margin:14px 0; border-left:3px solid var(--accent); padding-left:14px; white-space:pre-wrap }
-  code { font-size:12px }
-  #notice { color:var(--accent); min-height:24px; margin:8px 0 }
-  #settings h2:first-child { margin-top:0 }
-  #export { margin-bottom:18px }
-  @media (max-width:720px) {
-    body { display:block; padding:14px }
-    nav { flex-direction:row; flex-wrap:wrap; margin-bottom:20px }
-    nav button { padding:8px }
-    #brand { margin:0; font-size:17px }
+  h2 a { color:var(--fg); text-decoration:none }
+  h2 a:hover { color:var(--accent); text-decoration:underline }
+  blockquote { margin:16px 0; border-left:3px solid var(--accent); background:var(--bg);
+    border-radius:0 10px 10px 0; padding:14px 16px; white-space:pre-wrap; font-size:15px; line-height:1.65 }
+  code { display:block; margin-top:10px; font-size:12px }
+  #notice:not(:empty) { color:var(--accent); margin:16px 0; padding:10px 14px; border-radius:10px;
+    background:var(--tint); overflow-wrap:anywhere }
+  #export { margin:22px 0 10px }
+  .empty { color:var(--muted); text-align:center; padding:44px 20px; background:var(--surface);
+    border-radius:16px; border:1px dashed var(--line); margin:0 }
+  .empty svg { display:block; width:44px; height:44px; margin:0 auto 14px; color:var(--accent); stroke-width:1.25 }
+  #sources .empty { margin-top:14px }
+  @media (max-width:800px) {
+    body { display:block; padding:20px }
+    nav { position:static; flex-direction:row; flex-wrap:wrap; margin-bottom:24px }
+    nav button { padding:9px 10px; gap:6px }
+    #brand { margin:0 auto 0 0; font-size:20px; padding-left:0 }
+    #brand svg { width:26px; height:26px }
+    h1 { font-size:28px }
+    .row, label, article { padding:13px 15px }
+  }
+  @media (max-width:620px) {
+    body { padding:16px }
+    nav { gap:2px; margin-bottom:18px }
+    nav button { flex:1; flex-direction:column; font-size:12px; padding:8px 2px; overflow-wrap:anywhere }
+    #brand { flex:0 0 100%; flex-direction:row; margin-bottom:8px }
+    .actions button:last-child { margin-left:0 }
+  }
+  @media (max-height:300px) { nav { position:static } }
+  @media (prefers-reduced-motion:no-preference) {
+    button, input, label { transition:background-color .16s, color .16s, border-color .16s }
+    input::before { transition:transform .16s }
+  }
+  @media (forced-colors:active) {
+    input[type=checkbox] { appearance:auto }
+    input[type=checkbox]::before { display:none }
+    nav button[aria-current] { border:1px solid currentColor }
   }
 </style>
-<nav>
+<nav aria-label="Oxyd">
   <button id="brand" data-page="home" title="Startseite"><svg viewBox="0 0 128 128" aria-hidden="true">
-    <path d="M64 19 109 64 64 109 19 64Z" fill="none" stroke="currentColor" stroke-width="9"/>
+    <path d="M64 19 109 64 64 109 19 64Z" stroke-width="10"/>
     <path d="M64 39 89 64 64 89 39 64Z" fill="currentColor"/>
   </svg>Oxyd</button>
-  <button data-page="workspaces">Arbeitsbereiche</button>
-  <button data-page="research">Recherche</button>
-  <button data-page="settings">Einstellungen</button>
+  <button data-page="workspaces"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="15" rx="3"/><path d="M7 3h10M3 11h18M10 11v10"/></svg>Arbeitsbereiche</button>
+  <button data-page="research"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v15q5-2 10 1 5-3 10-1V5q-5-2-10 1v15"/></svg>Recherche</button>
+  <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m5 0h8M3 18h10m5 0h3"/><circle cx="10.5" cy="6" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></svg>Einstellungen</button>
 </nav>
 <main>
   <h1></h1>
   <p id="description"></p>
   <p role="status" id="notice"></p>
   <div id="settings" hidden>
-    <h2>Startseite und Suche</h2>
+    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2h-4v-8H9v8H5a2 2 0 0 1-2-2Z"/></svg>Startseite und Suche</h2>
     <section>
       <label><span>Suchmaschine<small>Für die Startseite und die Adressleiste</small></span>
         <select id="google"><option value="false">DuckDuckGo</option><option value="true">Google</option></select>
       </label>
-      <label><span>Leere Startseite</span><input id="blank" type="checkbox"></label>
-      <label data-profile><span>Schnellzugriff und zuletzt geschlossene Tabs ausblenden</span><input id="hide_links" type="checkbox"></label>
-      <label><span>Blaue Akzente</span><input id="cool" type="checkbox"></label>
+      <label><span>Leere Startseite</span><input id="blank" type="checkbox" role="switch"></label>
+      <label data-profile><span>Schnellzugriffe und zuletzt geschlossene Tabs ausblenden</span><input id="hide_links" type="checkbox" role="switch"></label>
+      <label><span>Blaue Akzente</span><input id="cool" type="checkbox" role="switch"></label>
     </section>
     <div data-profile>
-      <h2>Datenschutz</h2>
+      <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 8 3v5q0 7-8 11-8-4-8-11V6Z"/><path d="m9 12 2 2 4-5"/></svg>Datenschutz</h2>
       <section>
         <label><span>Sitzungscookies behalten<small>Gilt ab dem nächsten Start für alle Websites im Profil.</small></span>
-          <input id="keep_session_cookies" type="checkbox"></label>
+          <input id="keep_session_cookies" type="checkbox" role="switch"></label>
         <div class="row"><span>Verlauf der Adressleiste<small>Lokale Vorschläge und Schnellzugriffe aus dem Verlauf</small></span><button id="clear">Löschen</button></div>
         <div class="row"><span>Chromium-Verlauf<small>Besuchte Seiten anzeigen und verwalten</small></span><button id="history">Öffnen</button></div>
       </section>
@@ -96,11 +149,11 @@
   </div>
   <div id="workspaces" hidden>
     <form><input type="text" id="name" required maxlength="64" placeholder="Name des Arbeitsbereichs" aria-label="Name des Arbeitsbereichs">
-      <button class="primary" id="save">Speichern</button></form>
+      <button class="primary" id="save"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>Speichern</button></form>
     <div id="spaces"></div>
   </div>
   <div id="research" hidden>
-    <button id="export" class="primary">Als Markdown exportieren</button>
+    <button id="export" class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>Als Markdown exportieren</button>
     <div id="sources"></div>
   </div>
 </main>
@@ -144,6 +197,12 @@
     a.title = url;
     return a;
   }
+  function emptyState(message) {
+    const note = text('p', message);
+    note.className = 'empty';
+    note.prepend(document.querySelector('nav [aria-current] svg').cloneNode(true));
+    return note;
+  }
   function renderSpaces() {
     const spaces = el('spaces');
     spaces.replaceChildren();
@@ -166,7 +225,7 @@
         button('Entfernen', () => send('delete',{name}), true)));
       spaces.append(card);
     }
-    if (!spaces.childElementCount) spaces.append(text('p','Noch keine Arbeitsbereiche gespeichert.'));
+    if (!spaces.childElementCount) spaces.append(emptyState('Noch keine Arbeitsbereiche gespeichert.'));
   }
   function renderSources() {
     el('description').textContent = 'Text auf einer Webseite markieren und per Rechtsklick „Als Quelle speichern“ wählen.';
@@ -186,7 +245,7 @@
         }), true)));
       sources.append(card);
     }
-    if (!sources.childElementCount) sources.append(text('p','Noch keine Quellen gespeichert.'));
+    if (!sources.childElementCount) sources.append(emptyState('Noch keine Quellen gespeichert.'));
   }
   function markdown(sources) {
     const escape = s => String(s || '').replace(/[\\`*_{}\[\]<>#!|]/g, '\\$&').replace(/[\r\n]+/g,' ');

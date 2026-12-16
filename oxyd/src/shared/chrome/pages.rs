@@ -281,9 +281,21 @@ pub(super) fn refresh_all() {
 
 pub(super) fn save_preferences(prefs: Preferences) -> io::Result<()> {
     prefs.save()?;
-    PREFS.replace(prefs);
+    let old = PREFS.replace(prefs);
     for id in window_ids() {
-        in_window(id, bookmarks::sync_preferences);
+        in_window(id, || {
+            if old.cool != prefs.cool {
+                if let Some(window) = active().and_then(|view| view.window()) {
+                    super::apply_theme(&window);
+                    window.theme_changed();
+                }
+                tabs::refresh_tabs();
+                if let Some(bar) = UI.with_borrow(|ui| Some(ui?.bookmarks.clone())) {
+                    bar.rebuild();
+                }
+            }
+            bookmarks::sync_preferences();
+        });
     }
     refresh_all();
     Ok(())

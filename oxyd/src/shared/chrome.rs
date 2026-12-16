@@ -161,6 +161,10 @@ pub fn persist_session_cookies() -> bool {
     PREFS.with_borrow(|p| p.keep_session_cookies)
 }
 
+pub fn apply_theme(window: &Window) {
+    theme::apply_field_colors(window, PREFS.with_borrow(|p| p.cool));
+}
+
 pub fn home_url() -> String {
     let prefs = PREFS.with_borrow(|p| *p);
     HOME.with(|base| {
@@ -194,6 +198,7 @@ struct Tab {
     url: String,
     sleeping: bool,
     loading: bool,
+    progress: u8,
     favicon: Option<String>,
     icon_request: u64,
 }
@@ -201,10 +206,7 @@ struct Tab {
 struct Ui {
     bookmarks: bookmarks::Bar,
     omnibox: omnibox::Omnibox,
-    address: Textfield,
-    reload: LabelButton,
-    security: LabelButton,
-    shield: Option<LabelButton>,
+    toolbar: Toolbar,
     layout: BoxLayout,
     tabstrip: BrowserView,
     recovery_bar: Panel,
@@ -231,12 +233,15 @@ fn current_url(view: &BrowserView) -> String {
 }
 
 fn address() -> Option<Textfield> {
-    UI.with_borrow(|state| state.as_ref().map(|ui| ui.address.clone()))
+    UI.with_borrow(|ui| Some(ui?.toolbar.address.clone()))
 }
 
 fn display_url(url: &str) {
+    if let Some(browser) = active().and_then(|view| view.browser()) {
+        update_navigation(&browser);
+    }
     update_security(url);
-    if let Some(badge) = UI.with_borrow(|ui| ui?.shield.clone()) {
+    if let Some(badge) = UI.with_borrow(|ui| ui?.toolbar.shield.clone()) {
         update_shield(&badge);
     }
     bookmarks::refresh(url);
@@ -244,6 +249,15 @@ fn display_url(url: &str) {
         bar.set_text(Some(&CefString::from(pages::address(url))));
     }
     omnibox::hide();
+}
+
+fn update_navigation(browser: &Browser) {
+    UI.with_borrow(|ui| {
+        if let Some(ui) = ui {
+            ui.toolbar.back.set_enabled(browser.can_go_back());
+            ui.toolbar.forward.set_enabled(browser.can_go_forward());
+        }
+    });
 }
 
 pub fn update_address(browser: &Browser, url: &str) {
@@ -301,14 +315,36 @@ pub fn set_loading(browser: &Browser, loading: bool) {
     let Some((index, current, _)) = tab_position(browser.identifier()) else {
         return;
     };
+    if index == current {
+        update_navigation(browser);
+    }
     if UI.with_borrow_mut(|state| {
-        std::mem::replace(&mut state.unwrap().tabs[index].loading, loading) == loading
+        let tab = &mut state.unwrap().tabs[index];
+        if !loading {
+            tab.progress = 0;
+        }
+        std::mem::replace(&mut tab.loading, loading) == loading
     }) {
         return;
     }
     refresh_tabs();
     if index == current {
         set_reload_loading(loading);
+        bookmarks::refresh_progress();
+    }
+}
+
+pub fn set_progress(browser: &Browser, progress: f64) {
+    let Some((index, current, _)) = tab_position(browser.identifier()) else {
+        return;
+    };
+    let percent = (progress.clamp(0., 1.) * 100.) as u8;
+    let changed = UI.with_borrow_mut(|ui| {
+        let tab = &mut ui.unwrap().tabs[index];
+        tab.loading && std::mem::replace(&mut tab.progress, percent) != percent
+    });
+    if changed && index == current {
+        bookmarks::refresh_progress();
     }
 }
 
@@ -373,6 +409,7 @@ fn switch(index: usize) {
     view.set_visible(1);
     view.invalidate_layout();
     set_reload_loading(loading);
+    bookmarks::refresh_progress();
     if let Some(window) = view.window() {
         window.set_title(Some(&CefString::from(title.as_str())));
         window.layout();
@@ -427,6 +464,7 @@ pub fn attach_tab(view: &BrowserView) -> bool {
             url: String::new(),
             sleeping: false,
             loading: view.browser().is_some_and(|b| b.is_loading() != 0),
+            progress: 0,
             favicon: None,
             icon_request: 0,
         });
@@ -1161,8 +1199,12 @@ fn add_button(panel: &Panel, action: Action, tooltip: &str, bytes: &[u8]) -> Opt
     let mut image = image_create()?;
     image.add_png(2.0, Some(bytes));
     button.set_image(ButtonState::NORMAL, Some(&mut image));
+    if matches!(action, Action::Back | Action::Forward)
+        && let Some(mut disabled) = super::icons::dimmed(&image)
+    {
+        button.set_image(ButtonState::DISABLED, Some(&mut disabled));
+    }
     button.set_horizontal_alignment(HorizontalAlignment::CENTER);
-    button.set_minimum_size(Some(&theme::TOOLBAR_BUTTON));
     button.set_tooltip_text(Some(&CefString::from(tooltip)));
     button.set_accessible_name(Some(&CefString::from(tooltip)));
     button.set_ink_drop_enabled(1);
@@ -1350,84 +1392,97 @@ pub(super) fn refresh_recovery_bars() {
 struct Toolbar {
     panel: Panel,
     address: Textfield,
+    back: LabelButton,
+    forward: LabelButton,
     bookmark: LabelButton,
     reload: LabelButton,
+    tabs: LabelButton,
+    menu: LabelButton,
     security: LabelButton,
     shield: Option<LabelButton>,
+    compact: bool,
+}
+
+impl Toolbar {
+    fn set_layout(&mut self, compact: bool) -> Option<()> {
+        let layout = self.panel.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: if compact { 0 } else { theme::SPACE_SM },
+            inside_border_insets: theme::TOOLBAR_INSETS,
+            cross_axis_alignment: AxisAlignment::CENTER,
+            ..Default::default()
+        }))?;
+        layout.set_flex_for_view(Some(&mut View::from(&self.address)), 1);
+        self.address
+            .set_placeholder_text(Some(&CefString::from(if compact {
+                "Suche"
+            } else {
+                "Suchen oder Adresse eingeben"
+            })));
+        let size = if compact {
+            theme::COMPACT_BUTTON
+        } else {
+            theme::TOOLBAR_BUTTON
+        };
+        for button in [
+            &self.back,
+            &self.forward,
+            &self.reload,
+            &self.bookmark,
+            &self.tabs,
+            &self.menu,
+        ] {
+            button.set_minimum_size(Some(&size));
+            button.set_maximum_size(Some(&size));
+        }
+        self.compact = compact;
+        Some(())
+    }
+}
+
+pub fn fit_toolbar(width: i32) {
+    let compact = width < theme::COMPACT_WIDTH;
+    UI.with_borrow_mut(|ui| {
+        if let Some(ui) = ui
+            && compact != ui.toolbar.compact
+            && ui.toolbar.set_layout(compact).is_none()
+        {
+            eprintln!("Oxyd: Werkzeugleiste konnte nicht angepasst werden");
+        }
+    });
 }
 
 fn toolbar() -> Option<Toolbar> {
     let panel = themed_panel(PanelKind::Toolbar)?;
-    let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 1,
-        between_child_spacing: theme::SPACE_SM,
-        inside_border_insets: if theme::mode() == Mode::Light {
-            Insets {
-                top: theme::SPACE_MD,
-                left: theme::SPACE_LG,
-                right: theme::SPACE_LG,
-                ..theme::TOOLBAR_INSETS
-            }
-        } else {
-            theme::TOOLBAR_INSETS
-        },
-        cross_axis_alignment: AxisAlignment::CENTER,
-        ..Default::default()
-    }))?;
     macro_rules! icon {
         ($action:ident,$label:literal,$func:ident) => {
             add_button(&panel, Action::$action, $label, super::icons::$func())?
         };
     }
-    icon!(Back, "Zurück", back);
-    icon!(Forward, "Vorwärts", forward);
+    let back = icon!(Back, "Zurück", back);
+    let forward = icon!(Forward, "Vorwärts", forward);
     let reload = icon!(Reload, "Neu laden", reload);
     let bookmark = icon!(Bookmark, "Lesezeichen (Strg+D)", bookmark_outline);
 
-    // Omnibox-Container: Sicherheitsicon und Adressfeld teilen sich eine
-    // ruhige Flaeche. Der Text bleibt natives CEF-Text, weil cef-rs 158 die
-    // Textfarbe auf Linux nicht verlaessig setzt.
-    let omnibox_panel = themed_panel(PanelKind::Surface)?;
-    let omnibox_layout = omnibox_panel.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 1,
-        between_child_spacing: theme::SPACE_XS,
-        inside_border_insets: Insets {
-            top: 2,
-            left: theme::SPACE_SM,
-            bottom: 2,
-            right: theme::SPACE_MD,
-        },
-        cross_axis_alignment: AxisAlignment::CENTER,
-        ..Default::default()
-    }))?;
     let security = label_button_create(
-        Some(&mut StatusButton::new(PanelKind::Surface)),
+        Some(&mut StatusButton::new(PanelKind::Toolbar)),
         Some(&CefString::from("")),
     )?;
-    View::from(&security).set_background_color(theme::palette().surface);
+    View::from(&security).set_background_color(theme::palette().toolbar);
+    security.set_horizontal_alignment(HorizontalAlignment::CENTER);
     security.set_minimum_size(Some(&Size {
         width: 28,
         height: 30,
     }));
     security.set_focusable(0);
     set_security_image(&security, "");
-    omnibox_panel.add_child_view(Some(&mut View::from(&security)));
+    panel.add_child_view(Some(&mut View::from(&security)));
 
     let address = textfield_create(Some(&mut AddressBarDelegate::new(RefCell::new(
         String::new(),
     ))))?;
-    // Keep CEF's matching foreground/background pair, even when Oxyd's
-    // theme was forced independently of the desktop.
-    address.set_placeholder_text(Some(&CefString::from(
-        "Mit Oxyd suchen oder eine URL eingeben",
-    )));
     address.set_accessible_name(Some(&CefString::from("Adresse oder Suche")));
-    let mut field = View::from(&address);
-    omnibox_panel.add_child_view(Some(&mut field));
-    omnibox_layout.set_flex_for_view(Some(&mut field), 1);
-    let mut omnibox_view = View::from(&omnibox_panel);
-    panel.add_child_view(Some(&mut omnibox_view));
-    layout.set_flex_for_view(Some(&mut omnibox_view), 1);
+    panel.add_child_view(Some(&mut View::from(&address)));
 
     if super::session::private() {
         let label = if super::session::tor() {
@@ -1484,17 +1539,24 @@ fn toolbar() -> Option<Toolbar> {
         None
     };
 
-    icon!(Tabs, "Tabs (Strg+Tab)", tabs);
-    icon!(Menu, "Anpassen und Erweiterungen", menu);
+    let tabs = icon!(Tabs, "Tabs (Strg+Tab)", tabs);
+    let menu = icon!(Menu, "Anpassen und Erweiterungen", menu);
 
-    Some(Toolbar {
+    let mut toolbar = Toolbar {
         panel,
         address,
+        back,
+        forward,
         bookmark,
         reload,
+        tabs,
+        menu,
         security,
         shield,
-    })
+        compact: false,
+    };
+    toolbar.set_layout(false)?;
+    Some(toolbar)
 }
 
 fn update_shield(button: &LabelButton) {
@@ -1504,21 +1566,29 @@ fn update_shield(button: &LabelButton) {
     };
     let disabled = super::adblock::host_of(&current_url(&view))
         .is_some_and(|host| super::adblock::site_allowed(&host));
-    let (text, tooltip) = if disabled {
+    let p = theme::palette();
+    let (text, tooltip, color) = if disabled {
         (
             "Aus".to_owned(),
             "Werbeblocker auf dieser Seite ausgeschaltet".to_owned(),
+            p.warning,
         )
     } else if super::adblock::ready() {
         let n = super::adblock::page_count(browser.identifier());
         (
             n.to_string(),
             format!("Auf dieser Seite: {n} blockiert. Details anzeigen"),
+            if n > 0 { p.success } else { p.text_muted },
         )
     } else {
-        ("…".to_owned(), "Werbeblocker wird geladen …".to_owned())
+        (
+            "…".to_owned(),
+            "Werbeblocker wird geladen …".to_owned(),
+            p.text_muted,
+        )
     };
     if CefString::from(&button.text()).to_string() != text {
+        button.set_enabled_text_colors(color);
         button.set_text(Some(&CefString::from(text.as_str())));
         if let Some(window) = button.window() {
             window.layout();
@@ -1545,29 +1615,21 @@ wrap_task! {
     }
 }
 
-/// Schloss-Symbol je nach Schema; auf der Startseite ein Suchicon.
+/// Schloss-Symbol für Webadressen, sonst eine Lupe am selben Platz.
 fn set_security_image(button: &LabelButton, url: &str) {
-    let secure = url.starts_with("https://");
-    let insecure = url.starts_with("http://");
-    let home = url.is_empty() || is_home(url);
-    let (bytes, tooltip, visible) = if secure {
+    let (bytes, tooltip) = if url.starts_with("https://") {
         (
             super::icons::security_secure(),
             "Verbindung verschlüsselt (HTTPS)",
-            true,
         )
-    } else if insecure {
+    } else if url.starts_with("http://") {
         (
             super::icons::security_insecure(),
             "Unverschlüsselte Verbindung (HTTP)",
-            true,
         )
-    } else if home {
-        (super::icons::search(), "Suche oder Adresse", true)
     } else {
-        (super::icons::search(), "", false)
+        (super::icons::search(), "Suche oder Adresse")
     };
-    button.set_visible(visible as i32);
     button.set_tooltip_text(Some(&CefString::from(tooltip)));
     if let Some(mut image) = image_create() {
         image.add_png(2.0, Some(bytes));
@@ -1576,7 +1638,7 @@ fn set_security_image(button: &LabelButton, url: &str) {
 }
 
 fn update_security(url: &str) {
-    let button = UI.with_borrow(|state| state.as_ref().map(|ui| ui.security.clone()));
+    let button = UI.with_borrow(|ui| Some(ui?.toolbar.security.clone()));
     if let Some(button) = button {
         set_security_image(&button, url);
     }
@@ -1584,7 +1646,7 @@ fn update_security(url: &str) {
 
 /// Zwischen Neu laden und Stopp wechseln, solange der aktive Tab laeuft.
 fn set_reload_loading(loading: bool) {
-    let button = UI.with_borrow(|state| state.as_ref().map(|ui| ui.reload.clone()));
+    let button = UI.with_borrow(|ui| Some(ui?.toolbar.reload.clone()));
     let Some(button) = button else {
         return;
     };
@@ -1607,9 +1669,13 @@ fn set_reload_loading(loading: bool) {
 }
 
 pub fn sync_overlays() {
-    UI.with_borrow(|state| {
-        if let Some(ui) = state {
-            ui.bookmarks.sync_overlay();
+    UI.with_borrow_mut(|state| {
+        let Some(ui) = state else { return };
+        ui.bookmarks.sync_overlay();
+        if ui.omnibox.is_visible()
+            && let Some(window) = ui.toolbar.address.window()
+        {
+            ui.omnibox.position(&window, &ui.toolbar.address);
         }
     });
 }
@@ -1625,7 +1691,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     let Some(toolbar) = toolbar() else {
         return;
     };
-    let Some(omnibox) = omnibox::Omnibox::new(window, &toolbar.address) else {
+    let Some(omnibox) = omnibox::Omnibox::new(window) else {
         return;
     };
 
@@ -1646,6 +1712,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
         return;
     };
     let mut row = View::from(&bookmarks.panel);
+    let mut controls = View::from(&toolbar.panel);
     view.set_prefer_accelerators(1);
     window.set_background_color(theme::palette().window);
     activate(window);
@@ -1655,10 +1722,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
             Ui {
                 bookmarks,
                 omnibox,
-                address: toolbar.address.clone(),
-                reload: toolbar.reload.clone(),
-                security: toolbar.security.clone(),
-                shield: toolbar.shield.clone(),
+                toolbar,
                 layout: layout.clone(),
                 tabstrip: tabstrip.clone(),
                 recovery_bar: recovery_bar.clone(),
@@ -1669,6 +1733,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
                     url: String::new(),
                     sleeping: false,
                     loading: false,
+                    progress: 0,
                     favicon: None,
                     icon_request: 0,
                 }],
@@ -1682,21 +1747,9 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     display_url(start);
     let mut tabs = View::from(&tabstrip);
     window.add_child_view(Some(&mut tabs));
-    window.add_child_view(Some(&mut View::from(&toolbar.panel)));
+    window.add_child_view(Some(&mut controls));
     window.add_child_view(Some(&mut row));
     window.add_child_view(Some(&mut View::from(&recovery_bar)));
-    if theme::mode() == Mode::Light {
-        if let Some(line) = themed_panel(PanelKind::Border) {
-            line.set_to_box_layout(Some(&BoxLayoutSettings {
-                inside_border_insets: Insets {
-                    top: 1,
-                    ..Default::default()
-                },
-                ..Default::default()
-            }));
-            window.add_child_view(Some(&mut View::from(&line)));
-        }
-    }
     let mut content = View::from(view);
     window.add_child_view(Some(&mut content));
     layout.set_flex_for_view(Some(&mut content), 1);

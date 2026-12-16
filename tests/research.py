@@ -86,6 +86,19 @@ HIDDEN_PAGE = """<!doctype html>
 </html>
 """
 
+BLOCK_PAGE = """<!doctype html>
+<html lang="de"><head><meta charset="utf-8"><title>Blockgrenzen</title></head>
+<body><main>
+  <h2>Abschnitt A</h2>
+  <p>Abschnitt B</p>
+  <p>Alpha<br>Beta</p>
+  <p>Gamma</p><p>Delta</p>
+  <p>Inline<span>Eins</span><span>Zwei</span></p>
+  <h2>Abschnitt B</h2>
+</main></body>
+</html>
+"""
+
 
 class Site(BaseHTTPRequestHandler):
     def do_GET(self):
@@ -105,6 +118,8 @@ class Site(BaseHTTPRequestHandler):
             self.respond(200, AMBIGUOUS_PAGE)
         elif request.path == '/hidden':
             self.respond(200, HIDDEN_PAGE)
+        elif request.path == '/block':
+            self.respond(200, BLOCK_PAGE)
         else:
             self.respond(404, '<!doctype html><title>Nicht gefunden</title><h1>Nicht gefunden</h1>')
 
@@ -260,6 +275,34 @@ def research_run(base, run_number):
             cli(env, port, 'new', base + '/hidden')
             _, error = cli(
                 env, port, 'evidence', '--text', 'verstecktes Zitat', '--json-errors', fail=True
+            )
+            assert json.loads(error)['error']['code'] == 'not_found', error
+
+            # Zitate ueber Blockgrenzen muessen dieselbe gerenderte Textbasis
+            # wie die Abschnittszuordnung nutzen. Der spaetere Ueberschriftentext
+            # im Fließtext darf den Abschnitt nicht faelschlich wechseln.
+            cli(env, port, 'new', base + '/block')
+            across_break = json.loads(cli(
+                env, port, 'evidence', '--text', 'Alpha Beta', '--json'
+            )[0])
+            assert across_break['quote'] == 'Alpha\nBeta', across_break
+            assert across_break['section'] == 'Abschnitt A', across_break
+            assert across_break['section_level'] == 2, across_break
+
+            across_blocks = json.loads(cli(
+                env, port, 'evidence', '--text', 'Gamma Delta', '--json'
+            )[0])
+            assert across_blocks['quote'] == 'Gamma\n\nDelta', across_blocks
+            assert across_blocks['section'] == 'Abschnitt A', across_blocks
+
+            inline = json.loads(cli(
+                env, port, 'evidence', '--text', 'InlineEinsZwei', '--json'
+            )[0])
+            assert inline['quote'] == 'InlineEinsZwei', inline
+            assert inline['section'] == 'Abschnitt A', inline
+
+            _, error = cli(
+                env, port, 'evidence', '--text', 'AlphaBeta', '--json-errors', fail=True
             )
             assert json.loads(error)['error']['code'] == 'not_found', error
 

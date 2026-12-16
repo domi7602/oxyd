@@ -15,7 +15,7 @@ type Entries = Vec<(String, String)>; // (title, URL)
 thread_local! {
     // Keep profile data and the (possibly large) set of icons out of data: URLs.
     static BAR: String = super::super::html_data_url(
-        &include_str!("../../../resources/bookmarks.html").replace("__THEME__", theme::mode().class())
+        &theme::chrome_html(include_str!("../../../resources/bookmarks.html"))
     );
     static STAR: String = star_html_url();
 }
@@ -93,9 +93,8 @@ fn star_state(url: &str, saved: bool, allowed: bool, cool: bool) -> String {
 
 fn star_html_url() -> String {
     let state = star_state("", false, false, false);
-    let html = include_str!("../../../resources/star.html")
-        .replace("__STAR_STATE__", &state)
-        .replace("__THEME__", theme::mode().class());
+    let html = theme::chrome_html(include_str!("../../../resources/star.html"))
+        .replace("__STAR_STATE__", &state);
     super::super::html_data_url(&html)
 }
 
@@ -107,10 +106,14 @@ impl Bar {
         });
         let mut client = BookmarkClient::new(window.id());
         let mut delegate = BookmarkBrowserViewDelegate::new();
+        let settings = BrowserSettings {
+            background_color: theme::palette().toolbar,
+            ..Default::default()
+        };
         let view = browser_view_create(
             Some(&mut client),
             Some(&BAR.with(|url| CefString::from(url.as_str()))),
-            Some(&BrowserSettings::default()),
+            Some(&settings),
             None,
             None,
             Some(&mut delegate),
@@ -127,7 +130,7 @@ impl Bar {
         let star_view = browser_view_create(
             Some(&mut star_client),
             Some(&STAR.with(|url| CefString::from(url.as_str()))),
-            Some(&BrowserSettings::default()),
+            Some(&settings),
             None,
             None,
             Some(&mut star_delegate),
@@ -220,9 +223,27 @@ impl Bar {
             .iter()
             .map(|(title, url)| (title, url, super::tabs::cached_icon(url)))
             .collect::<Vec<_>>();
-        let script = format!("window.renderBookmarks?.({})", serde_json::json!(entries));
+        let cool = PREFS.with_borrow(|p| p.cool);
+        let script = format!(
+            "window.renderBookmarks?.({}, {cool})",
+            serde_json::json!(entries)
+        );
         frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
     }
+}
+
+/// The bottom edge of the bookmark overlay is the divider above the page.
+pub(super) fn refresh_progress() {
+    let Some((frame, progress)) = UI.with_borrow(|ui| {
+        let ui = ui?;
+        let tab = ui.tabs.get(ui.current)?;
+        let frame = ui.bookmarks.view.browser()?.main_frame()?;
+        Some((frame, if tab.loading { tab.progress } else { 0 }))
+    }) else {
+        return;
+    };
+    let script = format!("window.setProgress?.({progress})");
+    frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
 }
 
 pub(super) fn refresh(url: &str) {
@@ -718,6 +739,7 @@ wrap_load_handler! {
                     && let Some(bar) = UI.with_borrow(|ui| Some(ui?.bookmarks.clone()))
                 {
                     bar.rebuild();
+                    refresh_progress();
                 } else if STAR.with(|star| *star == url) && let Some(view) = active() {
                     refresh(&current_url(&view));
                 }

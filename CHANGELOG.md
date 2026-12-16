@@ -24,6 +24,8 @@
 - Tab-Wechsel stoßen das Layout des aktiven BrowserViews erneut an.
 - Native Wayland-Tests bestätigen Tab-Klick, Tab-Verschieben und das
   Kontextmenü zum Speichern von Quellen.
+- Die Abschnittszuordnung von Belegen über Absatz- und Zeilenumbrüche bleibt
+  auch bei wiederholten Überschriftentexten im Fließtext korrekt.
 
 ### Werkzeuge und Tests
 

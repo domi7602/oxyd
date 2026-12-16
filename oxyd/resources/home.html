@@ -5,121 +5,231 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Oxyd</title>
 <style>
-  /* Dunkel ist der Default (kein Flag in #...). Heller Modus per #light. */
   :root {
     color-scheme:dark;
-    --accent:#eda677; --glow:192 111 64;
-    --bg:#101114; --bg-top:#1b1e23;
-    --field:#ffffff0a; --field-border:#ffffff20; --field-focus:#ffffff0e;
-    --text:#f2f2f3; --muted:#a4a8b1;
+    --accent:#ffac77; --bright:#ffcf96; --on-accent:#331d16;
+    --text:#f5f8ff; --muted:#c0ccdf; --line:#b3caee36;
+    --surface:#202b3ef5; --tint:#19263c9e; --shadow:#050d1c42;
+    --sky:#101a2d; --haze:#314768; --dusk:#ae7c85; --glow:#ffa27680;
+    --sun:#ffe0bf; --cloud:#ffcfb4; --far:#756986; --ridge:#4a526e;
+    --rock:#293c5b; --snow:#978ba1; --slope:#253452; --mist:#5e6383;
+    --water:#8a7288; --forest:#162941; --shore:#0b182c;
   }
   :root.light {
     color-scheme:light;
-    --accent:#b84e20; --glow:184 78 32;
-    --bg:#eff2f6; --bg-top:#ffffff;
-    --field:#fff; --field-border:#dce2ea; --field-focus:#fff;
-    --text:#202833; --muted:#566477;
+    --accent:#b5481b; --bright:#ff9b54; --on-accent:white;
+    --text:#1b273b; --muted:#526179; --line:#7a92ac38;
+    --surface:#fffffffa; --tint:#ffffff85; --shadow:#334c721a;
+    --sky:#e5effb; --haze:#fff8ee; --dusk:#ffc997; --glow:#ffdf9cbd;
+    --sun:#fffce6; --cloud:#fff; --far:#e9b69f; --ridge:#baa5a9;
+    --rock:#758aa9; --snow:#fff2db; --slope:#576f91; --mist:#c4c0c6;
+    --water:#ffdfbc; --forest:#38577b; --shore:#203e5c;
   }
-  :root.cool { --accent:#97c5eb; --glow:70 138 194 }
-  :root.light.cool { --accent:#1f6fb2; --glow:31 111 178 }
-  :root.tor { --accent:#c29aff; --glow:148 90 225 }
-  :root.light.tor { --accent:#6b3fa0; --glow:107 63 160 }
+  :root.cool { --accent:#92caff; --bright:#caf0ff; --on-accent:#102942; --dusk:#627fae; --glow:#b0d7ff70 }
+  :root.light.cool { --accent:#1769ad; --bright:#6dcaff; --on-accent:white; --haze:#f3fbff;
+    --dusk:#b8dafa; --glow:#ffefcf99; --far:#aac4dd; --ridge:#90adca; --water:#d3eaf8 }
+  :root.tor { --accent:#c8abff; --bright:#ecdfff; --on-accent:#291b43; --dusk:#9467ac; --glow:#d6b7ff80 }
+  :root.light.tor { --accent:#6b3fa0; --bright:#cf95ff; --on-accent:white; --haze:#fffaff; --dusk:#e4c4fa }
   * { box-sizing:border-box }
+  ::selection { color:var(--on-accent); background:var(--accent) }
+  [hidden], .blank main, .blank #horizon, .blank #stars, .light #stars { display:none !important }
   body {
-    margin:0; min-height:100dvh; display:grid; place-items:center;
-    color:var(--text); font:14px/1.45 system-ui;
-    background:radial-gradient(ellipse 75% 65% at 50% 108%,rgb(var(--glow) / .095),transparent),
-               radial-gradient(ellipse at 50% 0%,var(--bg-top),transparent 70%),var(--bg);
-    transition:background-color .2s ease;
+    margin:0; position:relative; min-height:100dvh; display:grid; place-items:center;
+    grid-template-columns:minmax(0,1fr); padding:5vh 20px 24vh;
+    color:var(--text); font:14px/1.45 system-ui; background:linear-gradient(var(--sky),var(--haze) 78%);
   }
-  form {
-    display:flex; align-items:center; gap:14px;
-    padding:8px 10px 8px 20px; border-radius:28px;
-    background:var(--field); border:1px solid var(--field-border);
-    box-shadow:0 12px 40px #0002; transition:border-color .18s,background .18s;
+  .blank body { padding:0; background:var(--sky) }
+  #horizon, #stars { position:absolute; inset:auto 0 0; width:100%; pointer-events:none; overflow:hidden }
+  #stars { top:0; height:66%; fill:white; opacity:.65; mask-image:linear-gradient(black,transparent) }
+  #horizon {
+    height:min(52vh, max(180px, 34vw), 550px);
+    background:radial-gradient(ellipse 44% 68% at 78% 52%,var(--glow),transparent 76%),
+               linear-gradient(transparent,var(--dusk) 80%);
   }
-  form:focus-within { border-color:rgb(var(--glow) / .65); background:var(--field-focus) }
-  svg { width:20px; height:20px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
-  form>svg { color:var(--muted) }
-  input { flex:1; min-width:0; border:none; background:none; outline:none; color:var(--text); font:16px system-ui; caret-color:var(--accent) }
-  input::placeholder { color:var(--muted); opacity:1 }
-  button { width:36px; height:36px; display:grid; place-items:center; border:0; border-radius:50%; cursor:pointer; color:var(--accent); background:rgb(var(--glow) / .14) }
-  button:hover { background:rgb(var(--glow) / .28) }
-  main { width:min(600px,90vw); padding:36px 0 8vh }
-  .light body {
-    background:radial-gradient(ellipse 75% 65% at 20% 110%,rgb(var(--glow) / .09),transparent),
-               linear-gradient(160deg,var(--bg-top),var(--bg));
-  }
-  .brand {
-    display:flex; align-items:center; justify-content:center; gap:12px;
-    margin-bottom:30px; color:var(--text); font:650 42px/1 system-ui; letter-spacing:-.05em;
-  }
-  .brand svg { width:44px; height:44px; color:var(--accent); stroke:none }
-  .light form {
-    border-radius:32px;
-    box-shadow:0 2px 6px #20283308,0 12px 32px #2028330d;
-    transition:border-color .18s,box-shadow .18s;
-  }
-  .light form:focus-within {
-    border-color:var(--accent);
-    box-shadow:0 0 0 4px rgb(var(--glow) / .1),0 12px 32px #20283312;
-  }
-  .light button { flex:none; width:40px; height:40px; background:var(--accent); color:white }
-  button:hover { filter:brightness(.9) }
+  #horizon::before { content:""; position:absolute; left:81%; top:34%; transform:translate(-50%,-50%);
+    width:clamp(38px,min(7vw,12vh),108px); aspect-ratio:1; border-radius:50%;
+    background:var(--sun); box-shadow:0 0 45px var(--glow) }
+  #horizon svg { position:absolute; inset:0; width:100%; height:100% }
+  main { position:relative; width:min(660px,100%); text-align:center }
+  main svg { width:20px; height:20px; flex:none; fill:none; stroke:currentColor;
+    stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+  h1 { display:flex; justify-content:center; align-items:center; gap:13px;
+    font:700 clamp(42px,5vw,56px)/1 system-ui; letter-spacing:-.055em; margin:0 0 32px }
+  h1 svg { width:1.05em; height:1.05em; stroke:none; color:var(--accent); filter:drop-shadow(0 3px 6px var(--shadow)) }
+  button, a { cursor:pointer; color:inherit; font:inherit; text-decoration:none }
+  button { border:none; padding:0; display:grid; place-items:center }
   :focus-visible:not(input) { outline:2px solid var(--accent); outline-offset:3px }
-  #mode { text-align:center; color:var(--muted); margin:16px 0 0 }
-  #quick { display:grid; grid-template-columns:repeat(auto-fit,minmax(82px,1fr)); gap:8px; margin-top:24px }
-  a { text-decoration:none; color:var(--muted); border-radius:14px; padding:10px; min-width:0 }
-  a:hover, nav button:hover { background:var(--field); color:var(--text) }
-  a span { display:block; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; font-size:13px }
-  #quick > div { position:relative; min-width:0 }
-  #quick a { display:block; text-align:center }
-  #quick button { width:21px; height:21px; font-size:16px; position:absolute; right:0; top:0;
-    background:var(--field); color:var(--muted); opacity:0 }
-  #quick > div:hover button, #quick button:focus-visible { opacity:1 }
-  #quick button:hover { color:var(--accent); background:var(--field-focus) }
+  form { display:flex; align-items:center; gap:14px; padding:8px 9px 8px 22px;
+    background:var(--surface); border:1px solid var(--line); border-radius:34px;
+    box-shadow:0 3px 7px var(--shadow),0 14px 36px var(--shadow); color:var(--muted) }
+  form:focus-within { border-color:var(--accent);
+    box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 15%,transparent),0 12px 36px var(--shadow) }
+  form > svg { width:22px; height:22px }
+  form:focus-within > svg { color:var(--accent) }
+  input { flex:1; min-width:0; padding:0; border:none; background:none; outline:none;
+    color:var(--text); font:16px system-ui; caret-color:var(--accent) }
+  input::placeholder { color:var(--muted); opacity:1 }
+  kbd { border:1px solid var(--line); border-radius:6px; padding:2px 8px; font:13px system-ui }
+  input:focus + kbd, input:not(:placeholder-shown) + kbd { display:none }
+  form button { flex:none; width:42px; height:42px; background:var(--accent); color:var(--on-accent); border-radius:50% }
+  form button:hover { filter:brightness(1.1) }
+  #mode { display:inline-flex; align-items:center; gap:7px; color:var(--text); margin-top:24px; font-weight:550 }
+  #mode svg { color:var(--accent) }
+  nav { display:flex; justify-content:center; flex-wrap:wrap; gap:10px; margin-top:24px }
+  nav button { display:flex; gap:8px; padding:9px 15px; border-radius:22px;
+    background:var(--tint); border:1px solid var(--line); font:500 13px system-ui }
+  nav svg { width:17px; height:17px; color:var(--accent) }
+  nav button:hover, #quick a:hover b { background:var(--surface); box-shadow:0 4px 12px var(--shadow) }
+  #quick { display:flex; flex-wrap:wrap; justify-content:center; margin-top:26px }
+  #quick > div { position:relative; width:calc(100% / 6) }
+  #quick a { display:block; padding:6px 3px; border-radius:12px }
+  #quick b { display:grid; place-items:center; width:48px; height:48px; margin:0 auto 9px;
+    background:var(--surface); border:1px solid var(--line); border-radius:16px; font-size:19px;
+    color:var(--accent); box-shadow:0 2px 6px var(--shadow) }
+  #quick img { width:24px; height:24px; object-fit:contain }
+  a span { display:block; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; font:500 13px system-ui }
+  #quick button { width:23px; height:23px; font-size:16px; position:absolute; left:calc(50% + 13px); top:0;
+    background:var(--surface); color:var(--muted); border-radius:50%; box-shadow:0 1px 5px var(--shadow); opacity:0 }
+  #quick > div:is(:hover,:focus-within) button { opacity:1 }
+  #quick button:hover { color:var(--accent) }
   @media (hover:none) { #quick button { opacity:1 } }
-  #quick b { display:grid; place-items:center; width:42px; height:42px; margin:0 auto 8px;
-    background:var(--field); border:1px solid var(--field-border); border-radius:14px; color:var(--accent); font-size:19px }
-  #quick img { width:22px; height:22px }
-  #recent { margin:24px 6px 0; border-top:1px solid var(--field-border); padding-top:14px }
-  h2 { font-size:13px; font-weight:600; margin:0 10px 6px }
-  #closed a { display:flex; align-items:center; gap:10px; padding:7px 10px; border-radius:8px }
-  #closed svg { width:16px; height:16px; flex:none }
-  nav { display:flex; justify-content:center; flex-wrap:wrap; gap:6px; margin-top:24px }
-  nav button, .light nav button { display:flex; gap:7px; padding:8px 12px; font:13px system-ui; width:auto;
-    height:auto; border-radius:10px; background:transparent; color:var(--muted) }
-  nav button:hover, .light nav button:hover { background:var(--field); color:var(--accent) }
-  nav svg { width:16px; height:16px }
-  [hidden] { display:none !important }
-  @media (max-height:300px) { .brand { display:none } }
-  @media (prefers-reduced-motion:reduce) { body,form,.light form { transition:none } }
-  :root.blank main { display:none }
+  body:has(#recent:not([hidden])) { padding-block:4vh 10vh }
+  #recent { max-width:600px; margin:24px auto 0; padding:14px 10px 10px; text-align:left; background:var(--surface);
+    border:1px solid var(--line); border-radius:18px; box-shadow:0 5px 20px var(--shadow) }
+  h2 { font-size:14px; font-weight:600; margin:0 10px 6px }
+  #closed a { display:flex; align-items:center; gap:10px; padding:7px 10px; border-radius:8px; color:var(--muted) }
+  #closed a:hover { background:color-mix(in srgb,var(--accent) 9%,transparent); color:var(--text) }
+  #closed svg { width:16px; height:16px }
+  #closed a:hover svg { color:var(--accent) }
+  @media (max-width:1070px), (max-height:590px) {
+    body:has(#quick:not([hidden])) #horizon { height:min(34vh,28vw) }
+    body:has(#recent:not([hidden])) #horizon { height:min(22vh,22vw) }
+    body:has(#recent:not([hidden])) { padding-bottom:16vh }
+  }
+  @media (max-width:620px) {
+    body { padding:28px 16px 120px }
+    #quick > div { width:calc(100% / 3) }
+    kbd { display:none }
+    form { gap:9px; padding-left:15px }
+    input { font-size:14px }
+    nav { gap:4px }
+    nav button { flex:1; flex-direction:column; padding:9px 3px; border-radius:14px; font-size:12px }
+    nav button:only-child { flex:none; flex-direction:row; padding-inline:14px; border-radius:22px }
+    #horizon { height:160px }
+  }
+  @media (max-height:420px) {
+    h1 { font-size:34px; margin-bottom:18px }
+    body { padding-block:22px 65px }
+    #horizon { height:min(44vh,28vw) }
+  }
+  @media (prefers-reduced-motion:no-preference) {
+    form, button, #quick b { transition:box-shadow .18s, background-color .18s, border-color .18s, transform .18s }
+    nav button:hover, #quick a:hover b { transform:translateY(-2px) }
+  }
+  @media (forced-colors:active) { #horizon, #stars { display:none } }
 </style>
+<svg id="stars" aria-hidden="true">
+  <pattern id="starscape" width="367" height="213" patternUnits="userSpaceOnUse">
+    <circle cx="42" cy="61" r="1"/><circle cx="215" cy="41" r=".7"/><circle cx="338" cy="151" r=".8"/>
+    <circle cx="147" cy="131" r="1.2"/><circle cx="64" cy="184" r=".9"/><circle cx="291" cy="97" r="1"/>
+    <path d="M92 28h1m63 10h1m97 131h1M11 108h1m171-30h1m158-44h1" stroke="white"/>
+  </pattern>
+  <rect width="100%" height="100%" fill="url(#starscape)"/>
+</svg>
+<div id="horizon" aria-hidden="true">
+  <svg viewBox="0 0 1440 380" preserveAspectRatio="none">
+    <defs>
+      <linearGradient id="stone" x2="0" y2="1">
+        <stop stop-color="var(--rock)"/><stop offset="1" stop-color="var(--mist)"/>
+      </linearGradient>
+      <linearGradient id="valley" x2="0" y2="1">
+        <stop stop-color="var(--slope)"/><stop offset="1" stop-color="var(--rock)"/>
+      </linearGradient>
+      <linearGradient id="lake" x2="0" y2="1">
+        <stop stop-color="var(--water)"/><stop offset="1" stop-color="var(--rock)"/>
+      </linearGradient>
+      <path id="pine" d="M-1 9-1-2-6 0-3-5-9-3-4-10-9-8-4-16-7-15-3-21-5-20-2-27-4-26 0-40 4-25 2-27 6-18 3-20 8-12 4-14 10-7 5-9 10-2 2-5 6 0 1-2 1 9Z"/>
+      <g id="pines">
+        <use href="#pine" transform="translate(0 2) scale(.8)"/>
+        <use href="#pine" transform="translate(10 4) scale(.52)"/>
+        <use href="#pine" transform="translate(20 6) scale(1.2)"/>
+        <use href="#pine" transform="translate(34 8) scale(.7)"/>
+        <use href="#pine" transform="translate(43 10) scale(.38)"/>
+        <use href="#pine" transform="translate(53 11) scale(.95)"/>
+        <use href="#pine" transform="translate(64 12) scale(.55)"/>
+      </g>
+    </defs>
+    <!-- Lichtbänder und Zugvögel -->
+    <g fill="var(--cloud)" opacity=".34">
+      <path d="M0 56 113 68 257 74 64 72 0 67ZM13 82l96 8 68 1-129-1Z"/>
+      <path d="M876 146l140-8 39-5 80 1-75 4-24 4Zm143 7 172-10-79 9ZM1440 44l-107 21-168 19 191-11 84-10ZM1440 90l-240 16 188-4Z"/>
+    </g>
+    <path d="M280 71q9 0 14 6 3-8 13-10M331 47q6 0 10 5 3-6 10-7M310 85q5 1 7 4 2-5 7-6M369 67q4 0 7 3 2-4 6-5"
+      transform="translate(-124 -30)" fill="none" stroke="var(--rock)" stroke-width="2" stroke-linecap="round"/>
+    <!-- Gestaffelte Grate im Gegenlicht -->
+    <path fill="var(--far)" d="M0 206 309 139 351 166 383 169 431 196 451 195 482 205 532 186 552 190 599 210 622 211 663 229 706 216 730 219 768 209 785 211 840 188 856 188 880 177 914 191 954 186 994 166 1021 170 1052 189 1112 164 1126 167 1188 145 1440 151V303H0Z"/>
+    <path fill="var(--ridge)" d="M0 200 310 165 368 195 398 190 425 199 442 200 503 221 571 213 600 227 619 228 662 244 689 239 734 245 781 231 814 234 849 211 858 213 894 195 933 212 965 208 978 212 1016 203 1074 171 1087 178 1138 159 1201 175 1260 141 1440 135V306H0Z"/>
+    <path fill="url(#stone)" d="M0 117 44 131 65 126 86 137 123 119 144 116 166 95 179 100 199 79 214 92 227 96 246 119 264 122 281 142 300 135 328 156 336 156 365 176 387 185 405 206 454 218 470 228 523 245 553 243 626 263 702 274 758 263 815 265 904 238 931 239 989 225 1018 211 1052 208 1078 187 1122 197 1164 181 1197 155 1216 153 1268 108 1290 121 1306 119 1336 140 1385 96 1404 99 1440 67V311H0Z"/>
+    <path fill="var(--snow)" opacity=".9" d="m199 79 15 13 13 4 19 23 18 3 17 20-30-13 9 12-36-24-11 3 4-10-15-10-23 27 9-22-25 17 16-22Zm101 56 28 21h8l29 20-47-15-7-11-8 6Zm968-27-19 30-10 3-17 19-1-4-32 19 8-20 19-2Zm117-12-27 39-22 5Zm19 3 36-32v20l-18 1-35 33Z"/>
+    <path fill="var(--rock)" opacity=".58" d="m0 117 44 14 21-5 21 11 37-18 21-3 22-21-24 39-16 4-27 47L0 170Zm199-38-21 62-29 17-28 35 50-30 47-24-27 6 9-26Zm1069 29 22 13 16-2 30 21-22 11-27-9 13 22-24-17Z"/>
+    <path fill="url(#valley)" d="M0 156 53 168 81 165 141 186 192 172 214 177 263 158 306 182 352 199 383 224 422 233 445 248 522 260 590 282 693 294H0ZM1440 111 1406 131 1375 137 1310 173 1280 181 1245 205 1205 210 1156 232 1132 229 1100 239 1037 244 986 262 940 265 905 275 842 282 747 297H1440Z"/>
+    <!-- See und bewaldete Ufer -->
+    <path fill="url(#lake)" d="M0 294H1440V380H0Z"/>
+    <path fill="var(--sun)" opacity=".45" d="m492 298 426-1-101 3Zm193 7 136-1 75 3Zm98 9 181-1-44 3Zm-190 7 94-1 37 2Zm135 6 95-1 28 2Zm77 12 168-2-92 4Zm-204 5 123-1 27 2Zm68 16 170-2-57 3Z"/>
+    <g fill="var(--forest)">
+      <path d="M0 181Q67 201 104 222T209 244L283 265 379 272 433 288 542 296 613 306H0ZM1440 169 1378 182 1313 217 1247 230 1170 260 1134 264 1108 278 1017 292 973 304 916 312H1440Z"/>
+      <use href="#pines" transform="translate(104 227) scale(.54)"/>
+      <use href="#pines" transform="translate(140 241) scale(.63)"/>
+      <use href="#pines" transform="translate(185 246) scale(.42)"/>
+      <use href="#pines" transform="translate(1240 241) scale(-.53 .53)"/>
+      <use href="#pines" transform="translate(1209 253) scale(-.4 .4)"/>
+    </g>
+    <g fill="var(--shore)">
+      <path d="M0 220 89 245 162 288 203 300 268 310 343 333 446 341 520 360 673 380H0ZM1440 218 1368 242 1313 285 1240 299 1174 330 1114 335 1012 359 960 362 889 380H1440Z"/>
+      <use href="#pines" transform="translate(-13 237) scale(1.8)"/>
+      <use href="#pines" transform="translate(70 258) scale(1.36)"/>
+      <use href="#pines" transform="translate(155 292) scale(.95)"/>
+      <use href="#pines" transform="translate(222 307) scale(.68)"/>
+      <use href="#pines" transform="translate(268 318) scale(.46)"/>
+      <use href="#pines" transform="translate(1460 240) scale(-2 2)"/>
+      <use href="#pines" transform="translate(1370 264) scale(-1.28 1.28)"/>
+      <use href="#pines" transform="translate(1307 291) scale(-.9 .9)"/>
+      <use href="#pines" transform="translate(1252 310) scale(-.72 .72)"/>
+      <use href="#pines" transform="translate(1213 324) scale(-.52 .52)"/>
+    </g>
+  </svg>
+</div>
 <main>
-<div class="brand">
-  <svg viewBox="0 0 128 128" aria-hidden="true">
-    <path d="M64 19 109 64 64 109 19 64Z" stroke="currentColor" stroke-width="9"/>
-    <path d="M64 39 89 64 64 89 39 64Z" fill="currentColor"/>
+<h1>
+  <svg viewBox="10 10 108 108" aria-hidden="true">
+    <linearGradient id="copper" x2=".35" y2="1">
+      <stop stop-color="var(--bright)"/><stop offset="1" stop-color="currentColor"/>
+    </linearGradient>
+    <path d="M64 19 109 64 64 109 19 64Z" stroke="url(#copper)" stroke-width="10"/>
+    <path d="M64 39 89 64 64 89 39 64Z" fill="url(#copper)"/>
   </svg>
   Oxyd
-</div>
+</h1>
 <form autocomplete="off" role="search">
   <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
-  <input id="q" aria-label="Suche oder Adresse" spellcheck="false">
+  <input id="q" aria-label="Suche oder Adresse" aria-keyshortcuts="/" placeholder="Suchen oder Adresse eingeben" spellcheck="false">
+  <kbd aria-hidden="true">/</kbd>
   <button aria-label="Öffnen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
 </form>
-<div id="mode" hidden></div>
+<div id="mode" hidden>
+  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
+  <span></span>
+</div>
 <div id="quick" aria-label="Schnellzugriff" hidden></div>
-<section id="recent" hidden>
-  <h2>Zuletzt geschlossen</h2>
-  <div id="closed"></div>
-</section>
-<nav hidden>
+<nav aria-label="Oxyd" hidden>
   <button data-page="workspaces"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="15" rx="3"/><path d="M7 3h10M3 11h18M10 11v10"/></svg>Arbeitsbereiche</button>
   <button data-page="research"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v15q5-2 10 1 5-3 10-1V5q-5-2-10 1v15"/></svg>Recherche</button>
   <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m5 0h8M3 18h10m5 0h3"/><circle cx="10.5" cy="6" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></svg>Einstellungen</button>
 </nav>
+<section id="recent" hidden>
+  <h2>Zuletzt geschlossen</h2>
+  <div id="closed"></div>
+</section>
 </main>
 <script>
   const input = document.getElementById('q');
@@ -128,7 +238,6 @@
   function applyPreferences(prefs) {
     const light = prefs.theme === 'light';
     google = prefs.google;
-    input.placeholder = 'Mit Oxyd suchen oder eine URL eingeben';
     document.documentElement.classList.toggle('light', light);
     document.documentElement.classList.toggle('dark', !light);
     document.documentElement.classList.toggle('tor', flags.has('tor'));
@@ -136,7 +245,7 @@
     document.documentElement.classList.toggle('blank', prefs.blank);
     const mode = document.getElementById('mode');
     mode.hidden = !flags.has('private');
-    mode.textContent = flags.has('tor') ? 'Privates Fenster mit Tor' : 'Privates Fenster';
+    mode.querySelector('span').textContent = flags.has('tor') ? 'Privates Fenster mit Tor' : 'Privates Fenster';
   }
   window.renderOxyd = state => {
     applyPreferences(state);
@@ -154,15 +263,18 @@
       const link = document.createElement('a');
       link.href = item.url;
       link.title = `${item.title}\n${item.url}`;
+      const name = item.title?.trim() && item.title !== item.url
+        ? item.title.trim() : link.hostname.replace(/^www\./,'');
       const icon = document.createElement('b');
       if (item.icon) {
         const img = document.createElement('img');
         img.src = item.icon;
         img.alt = '';
         icon.append(img);
-      } else icon.textContent = link.hostname.replace(/^www\./,'').charAt(0).toUpperCase();
+      } else icon.textContent = Array.from(name)[0]?.toUpperCase() || '';
+      icon.setAttribute('aria-hidden', 'true');
       const label = document.createElement('span');
-      label.textContent = item.title || link.hostname;
+      label.textContent = name;
       link.append(icon, label);
       const tile = document.createElement('div');
       const hide = document.createElement('button');

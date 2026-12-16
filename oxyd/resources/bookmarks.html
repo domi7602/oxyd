@@ -5,43 +5,46 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'">
 <title>Oxyd Lesezeichen</title>
 <style>
-  :root {
-    color-scheme:dark;
-    --bg:#1e2024; --text:#a4a8b1; --hover:#2a2d33; --accent:#eda677;
-  }
-  :root[data-theme="light"] {
-    color-scheme:light;
-    --bg:#fff; --text:#566477; --hover:#e3e9f1; --accent:#b84e20;
-  }
+  __PALETTE__
   * { box-sizing:border-box }
-  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:var(--bg) }
-  body { color:var(--text); font:12px/1 system-ui; user-select:none }
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:var(--toolbar) }
+  body { color:var(--muted); font:12px/1 system-ui; user-select:none; border-bottom:1px solid var(--line) }
   #bar {
-    display:flex; align-items:center; gap:2px; width:100%; height:100%;
-    padding:0 8px; overflow-x:auto; overflow-y:hidden; scrollbar-width:none;
+    display:flex; align-items:center; gap:4px; width:100%; height:100%;
+    padding:0 8px 3px; overflow:auto hidden; scrollbar-width:none;
   }
-  #bar::-webkit-scrollbar { display:none }
-  #bar.dragover { background:color-mix(in srgb, var(--accent) 10%, var(--bg)) }
+  #bar.dragover { background:color-mix(in srgb, var(--accent) 10%, var(--toolbar)) }
   .bookmark {
-    flex:none; display:flex; align-items:center; gap:6px; max-width:220px;
-    height:26px; padding:0 8px; border-radius:5px; color:var(--text);
+    flex:none; display:flex; align-items:center; gap:7px; max-width:220px;
+    height:26px; padding:0 9px; border-radius:7px; color:var(--fg);
     text-decoration:none; cursor:default; outline:none;
   }
-  .bookmark:hover, .bookmark:focus-visible { background:var(--hover); color:var(--accent) }
-  .bookmark svg { width:14px; height:14px; flex:none; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+  .bookmark:hover, .bookmark:focus-visible { background:var(--hover) }
+  .bookmark:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
+  svg { width:15px; height:15px; flex:none; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
+  .bookmark svg { color:var(--muted) }
+  .bookmark:hover svg { color:var(--accent) }
   .bookmark img { width:15px; height:15px; flex:none; pointer-events:none }
   .bookmark .title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
-  .hint {
-    flex:none; display:flex; align-items:center; gap:6px; margin-left:auto; padding:0 6px;
-    color:var(--text); opacity:.72; white-space:nowrap; pointer-events:none;
+  .hint { flex:none; display:flex; align-items:center; gap:6px; padding:0 9px; pointer-events:none }
+  .hint kbd { font:500 11px system-ui; border:1px solid var(--line); padding:1px 5px; border-radius:5px }
+  #bar:not(.dragover) .bookmark + .hint { display:none }
+  #bar.dragover .hint { color:var(--accent) }
+  #progress { position:fixed; inset:auto 0 0; height:2px; background:var(--accent);
+    pointer-events:none; transform-origin:left; transform:scaleX(0) }
+  @media (prefers-reduced-motion:no-preference) {
+    #progress:not([hidden]) { transition:transform .15s ease-out }
   }
-  .hint svg { width:14px; height:14px; flex:none; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
-  #bar.dragover .hint { color:var(--accent); opacity:1 }
 </style>
 <main id="bar" aria-label="Lesezeichen"></main>
+<div id="progress" aria-hidden="true" hidden></div>
 <script>
-  document.documentElement.dataset.theme = '__THEME__';
   const bar = document.getElementById('bar');
+  const progress = document.getElementById('progress');
+  window.setProgress = percent => {
+    progress.hidden = percent === 0;
+    progress.style.transform = `scaleX(${percent / 100})`;
+  };
   const icon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4z"/></svg>';
   const addIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4z"/><path d="M12 8v6M9 11h6"/></svg>';
 
@@ -55,7 +58,8 @@
     for (const link of bar.querySelectorAll('a')) if (link.origin === origin) showIcon(link, src);
   };
 
-  window.renderBookmarks = bookmarks => {
+  window.renderBookmarks = (bookmarks, cool = false) => {
+    document.documentElement.classList.toggle('cool', cool);
     bar.replaceChildren();
     for (let i = 0; i < bookmarks.length; i++) {
       const [title, url, favicon] = bookmarks[i];
@@ -76,11 +80,12 @@
     const hint = document.createElement('span');
     hint.className = 'hint';
     hint.innerHTML = addIcon;
-    const hintLabel = document.createElement('span');
-    hintLabel.textContent = bookmarks.length
-      ? 'URL hierher ziehen'
-      : 'URL hierher ziehen oder mit Strg+D merken';
-    hint.append(hintLabel);
+    hint.append('URL hierher ziehen');
+    if (!bookmarks.length) {
+      const shortcut = document.createElement('kbd');
+      shortcut.textContent = 'Strg + D';
+      hint.append(' oder mit ', shortcut, ' speichern');
+    }
     bar.append(hint);
   };
 

@@ -11,7 +11,7 @@ P0 ist grundlegend umgesetzt (Dezember 2026): Design-Tokens in
 `oxyd/src/shared/theme.rs`, Erkennung von Hell/Dunkel (System + `OXYD_THEME`),
 Icon-Varianten unter `resources/icons/light/` mit `scripts/make-icons.py` und
 die Verkabelung in Toolbar, Menüs, Lesezeichenleiste, Fenster und Startseite.
-Offen ist die Textfarbe des Adressfeldes (cef-rs-Grenze, siehe unten).
+Das native Adressfeld übernimmt die Oxyd-Palette über die CEF-Theme-Farben.
 
 ## Leitprinzipien
 
@@ -67,10 +67,9 @@ Maßnahmen; der aktuelle Umsetzungsstand steht bei P0–P3.
   ist deshalb nicht ohne CEF-Anpassung oder einen Framework-Patch machbar.
 - Menüs werden nativ gezeichnet; `MenuColorType` wirkt nur auf einzelne
   Einträge, nicht auf die komplette native Optik.
-- `Textfield` bietet zwar `apply_text_color`, im Linux-Build wirkt die Angabe
-  jedoch nicht; die Textfarbe folgt der CEF-internen Vorgabe. Das Adressfeld
-  behält deshalb seine native Farben, damit Fläche und Text in beiden Themen
-  lesbar bleiben. Ein gestaltetes Omnibox-View ist P2-Arbeit.
+- `Textfield::apply_text_color` eignet sich im Linux-Build nicht für die
+  Grundfarbe. `Window::set_theme_color` setzt Text, Platzhalter, Hintergrund,
+  Auswahl und Fokus gemeinsam, auch bei abweichendem GTK-Thema.
 
 ## Maßnahmen
 
@@ -90,8 +89,8 @@ Ziel: konsistente Basis, ohne derzeitige Funktion zu ändern.
   bereitstellen. Fehlende Zustände (ausgewählt, deaktiviert, privat)
   ergänzen.
 - **Abnahme:** Oxyd wirkt in heller und dunkler GTK-Umgebung konsistent;
-  keine hartkodierten Farbwerte mehr außerhalb von `theme.rs`. Das Adressfeld
-  bleibt bewusst nativ (s. Grenzen); Icon-Varianten gibt es für 2×, weitere
+  Tab-Leiste, Stern und Lesezeichenleiste beziehen ihre Farben aus `theme.rs`.
+  Das Adressfeld bleibt nativ; Icon-Varianten gibt es für 2×, weitere
   Dichten folgen mit P2.
 
 ### P1 · Struktur: echte Tab-Leiste (L)
@@ -130,12 +129,12 @@ zentraler Omnibox, Lesezeichen-Button links, Schloss-Indikator in der
 Adressleiste (HTTPS grün, HTTP rot) und Shield mit kompaktem
 Werbeblocker-Zähler rechts. Das Shield zeigt pro Tab die Blockierungen der
 Seite, häufige Hosts, Sitzungssumme und die Ausnahme für die Website.
-Reload wechselt während des Ladens zum
-Stopp-Button. Die Omnibox hat einen eigenen Flächencontainer und ein
+Reload wechselt während des Ladens zum Stopp-Button. Der Fortschrittsbalken
+am unteren Rand der Lesezeichenleiste folgt dem aktiven Tab. Die Omnibox hat ein
 Vorschlags-Dropdown aus Verlauf, Lesezeichen und offenen Tabs inklusive
 Tastaturnavigation und direktem Tab-Wechsel. Die Lesezeichenleiste unterstützt
 Favicons aus dem Sitzungscache, Drag-and-drop und ein natives Kontextmenü.
-Offen: Ladebalken, Favicon sowie Host-/Pfad-Hervorhebung
+Offen: Favicon sowie Host-/Pfad-Hervorhebung
 im Textfeld (cef-rs-Grenze).
 
 - **Adressfeld-Design:** Favicon/Schloss links, Host in kräftigerer Farbe,
@@ -157,7 +156,9 @@ im Textfeld (cef-rs-Grenze).
 ### P3 · Startseite und Identität (M)
 
 **Stand:** Die Startseite kombiniert Suche, lokale Schnellzugriffe und
-„Zuletzt geschlossen“. Einzelne Websites lassen sich für die Sitzung ausblenden.
+„Zuletzt geschlossen“. Das eingebettete Bergpanorama passt sich an Thema und
+Akzentfarbe an und entfällt bei leerer Startseite. Einzelne Websites lassen
+sich für die Sitzung ausblenden.
 Private Fenster zeigen den Modus statt persönlicher Links. Die internen Seiten
 für Einstellungen, Arbeitsbereiche und Recherche haben eine gemeinsame
 Navigation und passen sich hellen, dunklen und schmalen Fenstern an.

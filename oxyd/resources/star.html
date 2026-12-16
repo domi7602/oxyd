@@ -3,22 +3,16 @@
 <meta charset="utf-8">
 <title>Oxyd Lesezeichen-Stern</title>
 <style>
-  :root {
-    color-scheme:dark;
-    --bg:#1e2024; --ink:#a4a8b1; --hover:#2a2d33; --accent:#eda677;
-  }
-  :root[data-theme="light"] {
-    color-scheme:light;
-    --bg:#fff; --ink:#566477; --hover:#e3e9f1; --accent:#b84e20;
-  }
+  __PALETTE__
   * { box-sizing:border-box }
-  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:var(--bg) }
+  html, body { margin:0; width:100%; height:100%; overflow:hidden; background:var(--toolbar) }
   #star {
-    width:100%; height:100%; display:grid; place-items:center; color:var(--ink);
+    width:100%; height:100%; display:grid; place-items:center; color:var(--fg); border-radius:8px;
     cursor:default; user-select:none; outline:none; text-decoration:none;
     -webkit-user-drag:element;
   }
   #star:hover, #star:focus-visible { background:var(--hover); color:var(--accent) }
+  #star:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
   #star.saved { color:var(--accent) }
   #star.dragging { background:var(--hover); color:var(--accent) }
   #star.disabled { opacity:.42; pointer-events:none }
@@ -29,7 +23,6 @@
   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3.2l2.8 5.7 6.3.9-4.6 4.4 1.1 6.3L12 17.5l-5.6 3 1.1-6.3L2.9 9.8l6.3-.9z"/></svg>
 </div>
 <script>
-  document.documentElement.dataset.theme = '__THEME__';
   window.__oxydStar = window.__oxydStar || __STAR_STATE__;
   const DEFAULT = { url: '', saved: false, allowed: false, cool: false };
   let state = window.__oxydStar || DEFAULT;
@@ -41,7 +34,9 @@
     const allowed = !!state.allowed;
     star.classList.toggle('saved', saved);
     star.classList.toggle('disabled', !allowed);
-    star.style.color = saved && state.cool ? '#6aa0d8' : '';
+    document.documentElement.classList.toggle('cool', !!state.cool);
+    star.setAttribute('aria-disabled', !allowed);
+    star.tabIndex = allowed ? 0 : -1;
     const label = saved
       ? 'Lesezeichen entfernen (Strg+D)'
       : 'Lesezeichen hinzufügen (Strg+D)';

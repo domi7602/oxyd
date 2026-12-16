@@ -82,6 +82,8 @@ wrap_window_delegate! {
             if let Some(start_url) = &self.start_url {
                 // Eigene UI: Toolbar oben, BrowserView darunter.
                 super::chrome::build_ui(window, browser_view, start_url);
+                super::chrome::apply_theme(window);
+                window.theme_changed();
                 self.browser_view.take();
                 for url in &self.additional_urls {
                     super::chrome::new_tab(url);
@@ -98,6 +100,12 @@ wrap_window_delegate! {
             super::icons::set_window_icons(window);
         }
 
+        fn on_theme_colors_changed(&self, window: Option<&mut Window>, _chrome_theme: i32) {
+            if self.start_url.is_some() && let Some(window) = window {
+                super::chrome::apply_theme(window);
+            }
+        }
+
         fn on_window_activation_changed(&self, window: Option<&mut Window>, active: i32) {
             if self.start_url.is_some() && active != 0 {
                 if let Some(w) = window { super::chrome::activate(w); }
@@ -111,6 +119,7 @@ wrap_window_delegate! {
             if let Some(window) = window {
                 let id = window.id();
                 super::chrome::in_window(id, || {
+                    super::chrome::fit_toolbar(window.size().width);
                     window.layout();
                     super::chrome::sync_overlays();
                 });

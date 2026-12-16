@@ -6,7 +6,27 @@
 //! einmal. Neue Varianten erzeugt `scripts/make-icons.py`.
 
 use super::theme::{self, Mode};
-use cef::{ImplImage, ImplWindow, Window, image_create};
+use cef::{
+    AlphaType, ColorType, Image, ImplBinaryValue, ImplImage, ImplWindow, Window, image_create,
+};
+
+/// CEF zeigt sonst auch bei deaktivierten Pfeilen das normale Icon. Bei
+/// vormultipliziertem Alpha werden Farb- und Alphakanal gemeinsam gedimmt.
+pub fn dimmed(image: &Image) -> Option<Image> {
+    let (mut width, mut height) = (0, 0);
+    let color = ColorType::RGBA_8888;
+    let alpha = AlphaType::PREMULTIPLIED;
+    let bitmap = image.as_bitmap(2., color, alpha, Some(&mut width), Some(&mut height))?;
+    let mut pixels = vec![0; bitmap.size()];
+    if bitmap.data(Some(&mut pixels), 0) != pixels.len() {
+        return None;
+    }
+    for channel in &mut pixels {
+        *channel = (*channel as u16 * 2 / 5) as u8;
+    }
+    let dimmed = image_create()?;
+    (dimmed.add_bitmap(2., width, height, color, alpha, Some(&pixels)) != 0).then_some(dimmed)
+}
 
 pub fn set_window_icons(window: &Window) {
     if let Some(mut icon) = image_create() {

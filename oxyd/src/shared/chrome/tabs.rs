@@ -8,8 +8,7 @@ use std::collections::VecDeque;
 
 thread_local! {
     static STRIP: String = {
-        let html = include_str!("../../../resources/tabs.html")
-            .replace("__THEME__", theme::mode().class())
+        let html = theme::chrome_html(include_str!("../../../resources/tabs.html"))
             .replace("__WIDTH__", &theme::TAB_MAX_WIDTH.to_string());
         crate::shared::html_data_url(&html)
     };
@@ -55,7 +54,8 @@ pub(super) fn refresh_tabs() {
     }) else {
         return;
     };
-    let script = format!("window.renderTabs?.({})", json!(tabs));
+    let cool = super::PREFS.with_borrow(|p| p.cool);
+    let script = format!("window.renderTabs?.({}, {cool})", json!(tabs));
     frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
 }
 

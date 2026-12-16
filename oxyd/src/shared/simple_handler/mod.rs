@@ -472,6 +472,12 @@ wrap_display_handler! {
     }
 
     impl DisplayHandler {
+        fn on_loading_progress_change(&self, browser: Option<&mut Browser>, progress: f64) {
+            if let Some(browser) = browser {
+                super::chrome::for_browser(browser.identifier(), || super::chrome::set_progress(browser, progress));
+            }
+        }
+
         fn on_favicon_urlchange(&self, browser: Option<&mut Browser>, urls: Option<&mut CefStringList>) {
             if let (Some(browser), Some(urls)) = (browser, urls) {
                 super::chrome::for_browser(browser.identifier(), || super::chrome::tabs::load_icon(browser, urls));

@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_HISTORY: usize = 200;
 const MAX_SUGGESTIONS: usize = 7;
 const ROW_HEIGHT: i32 = 46;
-const PANEL_PADDING: i32 = 4;
+const PANEL_PADDING: i32 = 1;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Kind {
@@ -332,11 +332,11 @@ pub(super) struct Omnibox {
 }
 
 impl Omnibox {
-    pub(super) fn new(window: &Window, _address: &Textfield) -> Option<Self> {
-        let panel = themed_panel(PanelKind::Surface)?;
+    pub(super) fn new(window: &Window) -> Option<Self> {
+        let panel = themed_panel(PanelKind::Border)?;
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
-            between_child_spacing: 0,
+            between_child_spacing: 1,
             inside_border_insets: Insets {
                 top: PANEL_PADDING,
                 left: PANEL_PADDING,
@@ -425,32 +425,38 @@ impl Omnibox {
             return;
         }
 
-        let screen = address
-            .parent_view()
-            .map(|parent| parent.bounds_in_screen())
-            .unwrap_or_else(|| address.bounds_in_screen());
+        self.position(window, address);
+        self.refresh_selection();
+    }
+
+    pub(super) fn position(&mut self, window: &Window, address: &Textfield) {
+        let screen = address.bounds_in_screen();
         let client = window.client_area_bounds_in_screen();
-        let x = screen.x - client.x;
-        let y = screen.y + screen.height - client.y + 2;
-        let available = client.height - y - 8;
+        // In a narrow window the address field may only fit a few characters.
+        let (x, width) = if client.width < theme::COMPACT_WIDTH {
+            (theme::SPACE_MD, client.width - 2 * theme::SPACE_MD)
+        } else {
+            (screen.x - client.x, screen.width)
+        };
+        let y = screen.y + screen.height - client.y + theme::SPACE_SM;
+        let available = client.height - y - theme::SPACE_MD;
         // Preferred height follows the actual row labels; ROW_HEIGHT is only a
         // fallback because label fonts can vary with the desktop theme.
         let preferred = View::from(&self.panel).preferred_size().height;
         let desired = preferred.max(self.rows.len() as i32 * ROW_HEIGHT + PANEL_PADDING * 2);
-        if available < ROW_HEIGHT {
+        if available < ROW_HEIGHT || width <= 0 {
             self.hide();
             return;
         }
         self.controller.set_bounds(Some(&Rect {
             x,
             y,
-            width: screen.width,
+            width,
             height: desired.min(available),
         }));
         self.panel.layout();
         self.controller.set_visible(1);
         self.visible = true;
-        self.refresh_selection();
     }
 }
 
@@ -481,6 +487,10 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
         width: 0,
         height: 22,
     }));
+    title.set_maximum_size(Some(&Size {
+        width: i32::MAX,
+        height: 24,
+    }));
     View::from(&title).set_background_color(theme::palette().surface);
 
     let mut subtitle_delegate = SuggestionButton::new(item.url.clone(), item.kind);
@@ -494,6 +504,10 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
     subtitle.set_minimum_size(Some(&Size {
         width: 0,
         height: 16,
+    }));
+    subtitle.set_maximum_size(Some(&Size {
+        width: i32::MAX,
+        height: 22,
     }));
     View::from(&subtitle).set_background_color(theme::palette().surface);
 
@@ -553,8 +567,9 @@ pub(super) fn show_for_text(text: &str) {
     let suggestions = suggest(text);
     let Some(view) = active() else { return };
     let Some(window) = view.window() else { return };
-    let address = UI.with_borrow(|ui| ui.map(|ui| ui.address.clone()));
-    let Some(address) = address else { return };
+    let Some(address) = super::address() else {
+        return;
+    };
     UI.with_borrow_mut(|ui| {
         if let Some(ui) = ui {
             ui.omnibox.show(&window, &address, suggestions);

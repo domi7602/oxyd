@@ -1,45 +1,60 @@
 <!doctype html>
-<html lang="de" class="__THEME__">
+<html lang="de">
 <meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'">
 <title>Oxyd Tab-Leiste</title>
 <style>
-  :root { --bg:#1e2024; --fg:#eeeef2; --muted:#a4a8b1; --surface:#2a2d33; --accent:#eda677 }
-  .light { --bg:#e6eaf0; --fg:#202833; --muted:#566477; --surface:white; --accent:#b84e20 }
+  __PALETTE__
   * { box-sizing:border-box }
-  body { margin:0; height:100vh; display:flex; align-items:center; gap:4px; background:var(--bg);
-    padding:4px 8px 0; font:13px system-ui; color:var(--muted); user-select:none; overflow:hidden }
-  button { background:none; color:inherit; border:0; font:inherit; padding:0; border-radius:6px; height:100% }
+  body { margin:0; height:100vh; display:flex; align-items:center; gap:5px; background:var(--strip);
+    padding:5px 8px 0; font:13px system-ui; color:var(--muted); user-select:none; overflow:hidden }
+  button { display:grid; place-items:center; background:none; color:inherit; border:0; font:inherit;
+    padding:0; border-radius:7px; height:100% }
   button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
+  svg { width:100%; height:100%; fill:none; stroke:currentColor; stroke-width:1.8;
+    stroke-linecap:round; stroke-linejoin:round; pointer-events:none }
   #tabs { display:flex; overflow:auto hidden; scrollbar-width:none; height:100%; gap:3px; touch-action:none; width:var(--width) }
   .tab { flex:1 1 __WIDTH__px; min-width:90px; max-width:__WIDTH__px; display:flex; align-items:center;
-    padding:0 6px 0 0; border-radius:9px 9px 0 0; position:relative }
-  .tab:hover, #add:hover, .close:hover { background:color-mix(in srgb,var(--fg) 8%,transparent); color:var(--fg) }
-  .tab.active { background:var(--surface); color:var(--fg) }
-  .open { display:flex; gap:8px; align-items:center; padding:0 6px 0 10px; min-width:0; flex:1 }
+    padding-right:6px; border-radius:11px 11px 0 0; position:relative; container-type:inline-size }
+  .tab:not(.active,:hover) + .tab:not(.active,:hover)::before {
+    content:""; position:absolute; left:-2px; height:16px; width:1px; background:currentColor; opacity:.32 }
+  .tab:hover, #add:hover, .close:hover { background:color-mix(in srgb,var(--fg) 9%,transparent); color:var(--fg) }
+  .tab.active { background:var(--toolbar); color:var(--fg); font-weight:600 }
+  .active::after { content:""; position:absolute; inset:0 12px auto; height:2px;
+    border-radius:2px; background:var(--accent); pointer-events:none }
+  .open { display:flex; gap:9px; align-items:center; padding:0 5px 0 12px; min-width:0; flex:1 }
   .label { text-overflow:ellipsis; white-space:nowrap; overflow:hidden }
-  img, .symbol { flex:none; width:16px; height:16px; pointer-events:none; line-height:16px }
-  .symbol { display:grid; place-items:center; color:var(--muted); font-size:16px }
+  img, .symbol { flex:none; width:16px; height:16px; pointer-events:none }
+  .symbol { display:grid; place-items:center; color:var(--muted) }
   .home { color:var(--accent) }
-  .spinner { border-radius:50%; border:2px solid var(--muted); border-top-color:var(--accent);
+  .spinner { border-radius:50%; border:2px solid var(--accent); border-top-color:var(--muted);
     border-left-color:transparent; animation:spin .85s linear infinite }
   @keyframes spin { to { transform:rotate(360deg) } }
   @media (prefers-reduced-motion:reduce) { .spinner { animation:none } }
-  .close { width:21px; height:21px; flex:none; font-size:16px; line-height:20px }
-  #add { width:27px; height:27px; flex:none; font-size:20px }
+  .close { width:24px; height:24px; flex:none; padding:4px; color:var(--muted) }
+  @container (max-width:130px) {
+    .open { gap:5px; padding:0 2px 0 8px }
+    @media (hover:hover) {
+      .tab:not(.active,:hover,:focus-within) .close { position:absolute; right:6px; opacity:0; pointer-events:none }
+    }
+  }
+  #add { width:29px; height:29px; flex:none; padding:5px; margin-bottom:3px }
   .dragging { opacity:.55 }
   .before { box-shadow:inset 3px 0 var(--accent) }
   .after { box-shadow:inset -3px 0 var(--accent) }
 </style>
 <div id="tabs" role="tablist" aria-label="Tabs"></div>
-<button id="add" title="Neuer Tab (Strg+T)" aria-label="Neuer Tab">+</button>
+<button id="add" title="Neuer Tab (Strg+T)" aria-label="Neuer Tab">
+  <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
+</button>
 <script>
   const strip = document.getElementById('tabs');
   const send = op => { location.href = 'oxyd-tab:' + op; };
   document.getElementById('add').onclick = () => send('new');
   let drag, pending, selected, position;
-  window.renderTabs = tabs => {
-    if (drag) { pending = tabs; return; }
+  window.renderTabs = (tabs, cool) => {
+    document.documentElement.classList.toggle('cool', cool);
+    if (drag) { pending = [tabs, cool]; return; }
     const focused = document.activeElement;
     const focusID = focused.closest('.tab')?.dataset.id;
     const rows = tabs.map(tab => {
@@ -54,17 +69,22 @@
       const icon = document.createElement('span');
       icon.setAttribute('aria-hidden', 'true');
       icon.className = 'symbol';
-      if (tab.sleeping) icon.textContent = '❄';
-      else if (tab.loading) icon.classList.add('spinner');
-      else if (tab.icon) {
+      if (tab.sleeping) {
+        icon.innerHTML = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/></svg>';
+        open.setAttribute('aria-description', 'Pausiert');
+      } else if (tab.loading) {
+        icon.classList.add('spinner');
+      } else if (tab.icon) {
         const img = document.createElement('img');
         img.src = tab.icon;
         img.alt = '';
         icon.append(img);
       } else if (tab.home) {
         icon.classList.add('home');
-        icon.textContent = '◈';
-      } else icon.textContent = '◎';
+        icon.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 2 22 12 12 22 2 12Z"/><path d="M12 7 17 12 12 17 7 12Z" fill="currentColor" stroke="none"/></svg>';
+      } else {
+        icon.innerHTML = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>';
+      }
       const label = document.createElement('span');
       label.className = 'label';
       label.textContent = tab.title || 'Oxyd';
@@ -74,7 +94,7 @@
       close.className = 'close';
       close.title = 'Tab schließen (Strg+W)';
       close.setAttribute('aria-label', tab.title + ' schließen');
-      close.textContent = '×';
+      close.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>';
       close.onclick = () => send('close/' + tab.id);
       row.onauxclick = event => { if (event.button === 1) send('close/' + tab.id); };
       row.append(open, close);
@@ -117,7 +137,7 @@
     drag = null;
     row.classList.remove('dragging');
     target?.classList.remove('before','after');
-    if (pending) { window.renderTabs(pending); pending = null; }
+    if (pending) { window.renderTabs(...pending); pending = null; }
     if (e.type !== 'pointerup' || e.clientY < 0 || e.clientY > innerHeight) return;
     if (!moved) send('switch/' + row.dataset.id);
     else if (target && target !== row) send(`move/${row.dataset.id}/${target.dataset.id}`);

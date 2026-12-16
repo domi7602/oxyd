@@ -36,25 +36,42 @@ pub fn expression(quote: &str, selector: Option<&str>) -> String {
         }
 
         function locateSection(root, text, normalizedQuote, originalQuote) {
-            const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-                acceptNode(node) {
-                    const parent = node.parentElement;
-                    if (!visible(parent) || parent.closest('script,style,noscript,template')) {
-                        return NodeFilter.FILTER_REJECT;
-                    }
-                    return NodeFilter.FILTER_ACCEPT;
-                }
-            });
-
+            // Dieselbe sichtbare Textreihenfolge wie innerText fuer die
+            // Positionsabbildung nutzen: Blockgrenzen und <br> trennen Text
+            // auch dann, wenn die DOM-Textknoten ohne Leerzeichen aneinander
+            // grenzen. Sonst kann ein spaeterer Ueberschriftentext im Fliesstext
+            // bei einem Zitat ueber Blockgrenzen den falschen Abschnitt liefern.
             let raw = '';
             const segments = [];
-            let node;
-            while ((node = walker.nextNode())) {
-                const value = node.nodeValue || '';
-                const start = raw.length;
-                raw += value;
-                segments.push({node, start, end: raw.length});
-            }
+            const separator = () => {
+                if (raw && !/\s$/.test(raw)) raw += '\n';
+            };
+            const visit = node => {
+                if (node.nodeType === Node.TEXT_NODE) {
+                    const parent = node.parentElement;
+                    if (!visible(parent) || parent.closest('script,style,noscript,template')) {
+                        return;
+                    }
+                    const value = node.nodeValue || '';
+                    const start = raw.length;
+                    raw += value;
+                    segments.push({node, start, end: raw.length});
+                    return;
+                }
+                if (node.nodeType !== Node.ELEMENT_NODE) return;
+                if (!visible(node) || node.closest('script,style,noscript,template')) return;
+                if (node.tagName === 'BR') {
+                    separator();
+                    return;
+                }
+                const display = getComputedStyle(node).display;
+                const block = !['inline', 'contents', 'inline-block', 'inline-flex', 'inline-grid']
+                    .includes(display);
+                if (block) separator();
+                for (const child of node.childNodes) visit(child);
+                if (block) separator();
+            };
+            for (const child of root.childNodes) visit(child);
 
             const normalizedNodes = normalizeWithMap(raw);
             const at = normalizedNodes.text.indexOf(normalizedQuote);
