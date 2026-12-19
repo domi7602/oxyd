@@ -36,10 +36,8 @@ wrap_window_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size {
-                width: 1200,
-                height: 800,
-            }
+            let (width, height) = super::chrome::load_window_size();
+            Size { width, height }
         }
         fn on_theme_changed(&self, view: Option<&mut View>) {
             if self.start_url.is_some()
@@ -118,8 +116,10 @@ wrap_window_delegate! {
             }
             if let Some(window) = window {
                 let id = window.id();
+                let size = window.size();
+                super::chrome::save_window_size(size.width, size.height);
                 super::chrome::in_window(id, || {
-                    super::chrome::fit_toolbar(window.size().width);
+                    super::chrome::fit_toolbar(size.width);
                     window.layout();
                     super::chrome::sync_overlays();
                 });

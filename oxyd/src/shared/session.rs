@@ -310,13 +310,25 @@ pub fn configure(cl: &CommandLine) {
     if extensions_disabled(super::headless_requested(cl), private()) {
         flag("disable-extensions");
     }
+    // Trim unused Chrome-only background services in every session to keep
+    // RAM and CPU low on weaker hardware, while leaving Widevine DRM
+    // (component updater), hardware acceleration, and extensions intact.
+    for name in [
+        "disable-sync",
+        "disable-domain-reliability",
+        "disable-breakpad",
+        "disable-client-side-phishing-detection",
+    ] {
+        flag(name);
+    }
+    if !super::headless_requested(cl) {
+        value(
+            "disable-features",
+            "OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,InterestFeedContentSuggestions,Translate",
+        );
+    }
     if private() {
-        for name in [
-            "disable-sync",
-            "disable-background-networking",
-            "no-first-run",
-            "disable-breakpad",
-        ] {
+        for name in ["disable-background-networking", "no-first-run"] {
             flag(name);
         }
     }
@@ -470,6 +482,7 @@ wrap_request_handler! {
                 // Subresources can reach the IO thread before OnLoadStart.
                 if let Some(browser) = browser && frame.is_some_and(|f| f.is_main() != 0) {
                     super::adblock::reset_page(browser.identifier());
+                    super::adblock::prepare_document(Some(browser), &url);
                 }
                 return 0;
             }
@@ -479,6 +492,54 @@ wrap_request_handler! {
             }
             1
         }
+        fn on_open_urlfrom_tab(
+            &self,
+            browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            target_url: Option<&CefString>,
+            target_disposition: WindowOpenDisposition,
+            user_gesture: ::std::os::raw::c_int,
+        ) -> ::std::os::raw::c_int {
+            if user_gesture == 0 || super::headless_active() {
+                return 0;
+            }
+            let Some(target_url) = target_url else { return 0 };
+            let url = target_url.to_string();
+            if !matches!(url.split_once(':'), Some(("http" | "https" | "file", _))) {
+                return 0;
+            }
+            if !tor() && onion(&url) {
+                open(true, Some(&url));
+                return 1;
+            }
+            if blocked(&url) {
+                return 1;
+            }
+            let Some(browser) = browser else { return 0 };
+            match target_disposition {
+                WindowOpenDisposition::NEW_BACKGROUND_TAB => {
+                    super::chrome::for_browser(browser.identifier(), || {
+                        super::chrome::open_background_tab(&url)
+                    }) as i32
+                }
+                WindowOpenDisposition::NEW_FOREGROUND_TAB => {
+                    super::chrome::for_browser(browser.identifier(), || {
+                        super::chrome::new_tab(&url);
+                        true
+                    }) as i32
+                }
+                WindowOpenDisposition::NEW_WINDOW => {
+                    if !private()
+                        && let Some(host) = browser.host()
+                    {
+                        let _ = super::simple_app::window_with_tabs(&host, url, Vec::new());
+                        return 1;
+                    }
+                    0
+                }
+                _ => 0,
+            }
+        }
         fn resource_request_handler(&self,browser:Option<&mut Browser>,frame:Option<&mut Frame>,
             request:Option<&mut Request>,_navigation:i32,_download:i32,initiator:Option<&CefString>,
             _disable:Option<&mut i32>) -> Option<ResourceRequestHandler> {
@@ -487,14 +548,39 @@ wrap_request_handler! {
             if blocked(&url) {return Some(Reject::new());}
             if !super::adblock::enabled() {return None;}
             let kind=super::adblock::resource_type(request.resource_type());
+            let method=CefString::from(&request.method()).to_string();
             let frame_url=frame.map(|f|CefString::from(&f.url()).to_string()).unwrap_or_default();
             let source=if frame_url.starts_with("http") {frame_url}
                 else {initiator.map(|i|i.to_string()).unwrap_or_default()};
-            if !super::adblock::should_block(&url,&source,kind) { return None; }
-            if let Some(browser) = browser {
-                super::adblock::record_block(browser.identifier(), &url);
+            let sanitize_yt = super::adblock::should_sanitize_youtube_response(&url, &source, "");
+            match super::adblock::check_request(&url, &source, kind, &method) {
+                super::adblock::Decision::Block => {
+                    if let Some(browser) = browser {
+                        super::adblock::record_block(browser.identifier(), &url);
+                    }
+                    Some(Reject::new())
+                }
+                super::adblock::Decision::Redirect(data_url) => {
+                    if let Some(browser) = browser {
+                        super::adblock::record_block(browser.identifier(), &url);
+                    }
+                    if let Some((mime, body)) = super::adblock::parse_data_url(&data_url) {
+                        Some(RedirectRequest::new(mime, body))
+                    } else {
+                        Some(Reject::new())
+                    }
+                }
+                super::adblock::Decision::Rewrite(new_url) => {
+                    Some(RewriteAndFilter::new(Some(new_url), source, sanitize_yt))
+                }
+                super::adblock::Decision::Allow => {
+                    if sanitize_yt {
+                        Some(RewriteAndFilter::new(None, source, true))
+                    } else {
+                        None
+                    }
+                }
             }
-            Some(Reject::new())
         }
     }
 }
@@ -505,6 +591,187 @@ wrap_resource_request_handler! {
         fn on_before_resource_load(&self,_browser:Option<&mut Browser>,_frame:Option<&mut Frame>,
             _request:Option<&mut Request>,_callback:Option<&mut Callback>)->ReturnValue {
             ReturnValue::CANCEL
+        }
+    }
+}
+
+wrap_resource_request_handler! {
+    struct RedirectRequest {
+        mime: String,
+        body: Vec<u8>,
+    }
+    impl ResourceRequestHandler {
+        fn resource_handler(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _request: Option<&mut Request>,
+        ) -> Option<ResourceHandler> {
+            Some(RedirectResource::new(
+                self.mime.clone(),
+                self.body.clone(),
+                std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            ))
+        }
+    }
+}
+
+wrap_resource_handler! {
+    struct RedirectResource {
+        mime: String,
+        body: Vec<u8>,
+        offset: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+    impl ResourceHandler {
+        fn open(
+            &self,
+            _request: Option<&mut Request>,
+            handle_request: Option<&mut ::std::os::raw::c_int>,
+            _callback: Option<&mut Callback>,
+        ) -> ::std::os::raw::c_int {
+            if let Some(handle) = handle_request {
+                *handle = 1;
+            }
+            1
+        }
+
+        fn response_headers(
+            &self,
+            response: Option<&mut Response>,
+            response_length: Option<&mut i64>,
+            _redirect_url: Option<&mut CefString>,
+        ) {
+            if let Some(response) = response {
+                response.set_status(200);
+                response.set_status_text(Some(&CefString::from("OK")));
+                response.set_mime_type(Some(&CefString::from(self.mime.as_str())));
+                response.set_header_by_name(
+                    Some(&CefString::from("Access-Control-Allow-Origin")),
+                    Some(&CefString::from("*")),
+                    1,
+                );
+                response.set_header_by_name(
+                    Some(&CefString::from("Cache-Control")),
+                    Some(&CefString::from("no-store")),
+                    1,
+                );
+            }
+            if let Some(len) = response_length {
+                *len = self.body.len() as i64;
+            }
+        }
+
+        fn read(
+            &self,
+            data_out: *mut u8,
+            bytes_to_read: ::std::os::raw::c_int,
+            bytes_read: Option<&mut ::std::os::raw::c_int>,
+            _callback: Option<&mut ResourceReadCallback>,
+        ) -> ::std::os::raw::c_int {
+            let pos = self.offset.load(std::sync::atomic::Ordering::Relaxed);
+            if pos >= self.body.len() || bytes_to_read <= 0 || data_out.is_null() {
+                if let Some(out) = bytes_read {
+                    *out = 0;
+                }
+                return 0;
+            }
+            let avail = self.body.len() - pos;
+            let n = avail.min(bytes_to_read as usize);
+            unsafe {
+                std::ptr::copy_nonoverlapping(self.body.as_ptr().add(pos), data_out, n);
+            }
+            self.offset
+                .store(pos + n, std::sync::atomic::Ordering::Relaxed);
+            if let Some(out) = bytes_read {
+                *out = n as ::std::os::raw::c_int;
+            }
+            1
+        }
+    }
+}
+
+wrap_resource_request_handler! {
+    struct RewriteAndFilter {
+        rewrite_url: Option<String>,
+        source: String,
+        sanitize_yt: bool,
+    }
+    impl ResourceRequestHandler {
+        fn on_before_resource_load(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _callback: Option<&mut Callback>,
+        ) -> ReturnValue {
+            if let (Some(new_url), Some(request)) = (&self.rewrite_url, request) {
+                request.set_url(Some(&CefString::from(new_url.as_str())));
+            }
+            ReturnValue::CONTINUE
+        }
+
+        fn resource_response_filter(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            response: Option<&mut Response>,
+        ) -> Option<ResponseFilter> {
+            if !self.sanitize_yt {
+                return None;
+            }
+            let url = request
+                .map(|r| CefString::from(&r.url()).to_string())
+                .unwrap_or_default();
+            let mime = response
+                .map(|r| CefString::from(&r.mime_type()).to_string())
+                .unwrap_or_default();
+            if !super::adblock::should_sanitize_youtube_response(&url, &self.source, &mime) {
+                return None;
+            }
+            Some(YoutubeResponseFilter::new(std::sync::Arc::new(
+                std::sync::Mutex::new(super::adblock::YoutubeStreamSanitizer::new()),
+            )))
+        }
+    }
+}
+
+wrap_response_filter! {
+    struct YoutubeResponseFilter {
+        sanitizer: std::sync::Arc<std::sync::Mutex<super::adblock::YoutubeStreamSanitizer>>,
+    }
+    impl ResponseFilter {
+        fn init_filter(&self) -> ::std::os::raw::c_int {
+            1
+        }
+
+        fn filter(
+            &self,
+            data_in: Option<&mut Vec<u8>>,
+            data_in_read: Option<&mut usize>,
+            data_out: Option<&mut Vec<u8>>,
+            data_out_written: Option<&mut usize>,
+        ) -> ResponseFilterStatus {
+            let Some(out) = data_out else {
+                return ResponseFilterStatus::DONE;
+            };
+            let mut sanitizer = self
+                .sanitizer
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let (read, written, done) =
+                sanitizer.process(data_in.as_deref().map(|v| v.as_slice()), out.as_mut_slice());
+            if let Some(in_read) = data_in_read {
+                *in_read = read;
+            }
+            if let Some(out_written) = data_out_written {
+                *out_written = written;
+            }
+            if done {
+                ResponseFilterStatus::DONE
+            } else {
+                ResponseFilterStatus::NEED_MORE_DATA
+            }
         }
     }
 }

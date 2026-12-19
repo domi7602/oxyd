@@ -8,6 +8,7 @@ pub(crate) mod tabs;
 use super::theme::{self, Mode};
 use cef::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use tabs::refresh_tabs;
 
@@ -44,6 +45,14 @@ const MOVE_RIGHT: i32 = 31;
 const SETTINGS: i32 = 32;
 const WORKSPACES: i32 = 33;
 const RESEARCH: i32 = 34;
+const FIND: i32 = 35;
+const FIND_NEXT: i32 = 36;
+const FIND_PREV: i32 = 37;
+const ZOOM_IN: i32 = 38;
+const ZOOM_OUT: i32 = 39;
+const ZOOM_RESET: i32 = 40;
+const MUTE_TAB: i32 = 41;
+const DUPLICATE_TAB: i32 = 42;
 const FIRST_TAB: i32 = 100;
 const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
 
@@ -201,6 +210,367 @@ struct Tab {
     progress: u8,
     favicon: Option<String>,
     icon_request: u64,
+    last_active: std::time::Instant,
+    media_active: bool,
+}
+
+struct FindBar {
+    panel: Panel,
+    input: Textfield,
+    count: LabelButton,
+    query: String,
+}
+
+fn find_bar() -> Option<FindBar> {
+    let p = theme::palette();
+    let panel = panel_create(Some(&mut FindPanelDelegate::new()))?;
+    panel.set_background_color(p.surface);
+    panel.set_visible(0);
+    let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 6,
+        inside_border_insets: Insets {
+            top: 4,
+            bottom: 4,
+            left: 10,
+            right: 10,
+        },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        ..Default::default()
+    }))?;
+    let input = textfield_create(Some(&mut FindInputDelegate::new()))?;
+    input.set_placeholder_text(Some(&CefString::from("Auf Seite suchen …")));
+    input.set_background_color(p.field);
+    input.set_accessible_name(Some(&CefString::from("Auf Seite suchen")));
+    let mut input_view = View::from(&input);
+    panel.add_child_view(Some(&mut input_view));
+    layout.set_flex_for_view(Some(&mut input_view), 1);
+
+    let count = label_button_create(Some(&mut FindButtonDelegate::new(0)), Some(&CefString::from("")))?;
+    count.set_enabled(0);
+    count.set_focusable(0);
+    count.set_enabled_text_colors(p.text_muted);
+    count.set_text_color(ButtonState::DISABLED, p.text_muted);
+    panel.add_child_view(Some(&mut View::from(&count)));
+
+    for (action, label, tip) in [
+        (FIND_PREV, "‹", "Vorheriger Treffer (Umschalt+F3)"),
+        (FIND_NEXT, "›", "Nächster Treffer (F3)"),
+        (FIND, "✕", "Suche schließen (Esc)"),
+    ] {
+        let btn = label_button_create(
+            Some(&mut FindButtonDelegate::new(action)),
+            Some(&CefString::from(label)),
+        )?;
+        btn.set_tooltip_text(Some(&CefString::from(tip)));
+        btn.set_accessible_name(Some(&CefString::from(tip)));
+        btn.set_enabled_text_colors(p.text);
+        panel.add_child_view(Some(&mut View::from(&btn)));
+    }
+    Some(FindBar {
+        panel,
+        input,
+        count,
+        query: String::new(),
+    })
+}
+
+wrap_panel_delegate! {
+    struct FindPanelDelegate {}
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(theme::palette().surface);
+            }
+        }
+    }
+    impl PanelDelegate {}
+}
+
+wrap_button_delegate! {
+    struct FindButtonDelegate {
+        action: i32,
+    }
+    impl ViewDelegate {}
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            match self.action {
+                FIND_NEXT => find_step(true),
+                FIND_PREV => find_step(false),
+                FIND => close_find(),
+                _ => {}
+            }
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct FindInputDelegate {}
+    impl ViewDelegate {}
+    impl TextfieldDelegate {
+        fn on_after_user_action(&self, textfield: Option<&mut Textfield>) {
+            let Some(tf) = textfield else { return };
+            let query = CefString::from(&tf.text()).to_string();
+            run_find(query, true, false);
+        }
+
+        fn on_key_event(&self, _textfield: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
+            let Some(event) = event else { return 0 };
+            if event.type_ != KeyEventType::RAWKEYDOWN && event.type_ != KeyEventType::KEYDOWN {
+                return 0;
+            }
+            match event.windows_key_code {
+                27 => {
+                    close_find();
+                    1
+                }
+                13 => {
+                    let shift = (event.modifiers & (1 << 1)) != 0;
+                    find_step(!shift);
+                    1
+                }
+                _ => 0,
+            }
+        }
+    }
+}
+
+fn open_find() {
+    let input = UI.with_borrow_mut(|state| {
+        let ui = state?;
+        ui.find.panel.set_visible(1);
+        Some(ui.find.input.clone())
+    });
+    if let Some(window) = active().and_then(|v| v.window()) {
+        window.layout();
+    }
+    if let Some(input) = input {
+        input.request_focus();
+        input.select_all(0);
+    }
+}
+
+fn close_find() {
+    let view = active();
+    if let Some(host) = view.as_ref().and_then(|v| v.browser()).and_then(|b| b.host()) {
+        host.stop_finding(1);
+    }
+    UI.with_borrow_mut(|state| {
+        if let Some(ui) = state {
+            ui.find.panel.set_visible(0);
+            ui.find.count.set_text(Some(&CefString::from("")));
+        }
+    });
+    if let Some(window) = view.as_ref().and_then(|v| v.window()) {
+        window.layout();
+    }
+    if let Some(view) = view {
+        view.request_focus();
+    }
+}
+
+fn run_find(query: String, forward: bool, find_next: bool) {
+    UI.with_borrow_mut(|state| {
+        if let Some(ui) = state {
+            ui.find.query.clone_from(&query);
+            if query.is_empty() {
+                ui.find.count.set_text(Some(&CefString::from("")));
+            }
+        }
+    });
+    let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) else {
+        return;
+    };
+    if query.is_empty() {
+        host.stop_finding(1);
+        return;
+    }
+    host.find(
+        Some(&CefString::from(query.as_str())),
+        forward as i32,
+        0,
+        find_next as i32,
+    );
+}
+
+fn find_step(forward: bool) {
+    let query = UI.with_borrow(|state| {
+        let ui = state.as_ref()?;
+        (!ui.find.query.is_empty()).then(|| ui.find.query.clone())
+    });
+    if let Some(query) = query {
+        run_find(query, forward, true);
+    } else {
+        open_find();
+    }
+}
+
+pub fn update_find_result(active_ordinal: i32, count: i32) {
+    UI.with_borrow(|state| {
+        let Some(ui) = state.as_ref() else { return };
+        if ui.find.query.is_empty() {
+            return;
+        }
+        let text = if count <= 0 {
+            "0 / 0".to_owned()
+        } else {
+            format!("{active_ordinal} / {count}")
+        };
+        ui.find.count.set_text(Some(&CefString::from(text.as_str())));
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Persistent per-profile window size & per-host zoom levels
+// ---------------------------------------------------------------------------
+
+const DEFAULT_WINDOW_SIZE: (i32, i32) = (1200, 800);
+const MIN_WINDOW_SIZE: (i32, i32) = (640, 480);
+const MAX_WINDOW_SIZE: (i32, i32) = (7680, 4320);
+
+fn window_size_path() -> Option<PathBuf> {
+    pages::persistent()
+        .then(Preferences::path)
+        .flatten()
+        .map(|p| p.with_extension("window.json"))
+}
+
+fn clamp_window_size(width: i32, height: i32) -> (i32, i32) {
+    (
+        width.clamp(MIN_WINDOW_SIZE.0, MAX_WINDOW_SIZE.0),
+        height.clamp(MIN_WINDOW_SIZE.1, MAX_WINDOW_SIZE.1),
+    )
+}
+
+pub fn load_window_size() -> (i32, i32) {
+    let Some(path) = window_size_path() else {
+        return DEFAULT_WINDOW_SIZE;
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return DEFAULT_WINDOW_SIZE;
+    };
+    serde_json::from_slice::<(i32, i32)>(&bytes)
+        .map(|(w, h)| clamp_window_size(w, h))
+        .unwrap_or(DEFAULT_WINDOW_SIZE)
+}
+
+pub fn save_window_size(width: i32, height: i32) {
+    if width < MIN_WINDOW_SIZE.0 || height < MIN_WINDOW_SIZE.1 {
+        return;
+    }
+    let Some(path) = window_size_path() else {
+        return;
+    };
+    let size = clamp_window_size(width, height);
+    thread_local! {
+        static LAST_SAVED: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+    }
+    if LAST_SAVED.get() == Some(size) {
+        return;
+    }
+    LAST_SAVED.set(Some(size));
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("window.tmp");
+    if let Ok(data) = serde_json::to_vec(&size)
+        && std::fs::write(&tmp, data).is_ok()
+    {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+const ZOOM_STEP: f64 = 0.5;
+const ZOOM_MIN: f64 = -5.0;
+const ZOOM_MAX: f64 = 5.0;
+const MAX_ZOOM_HOSTS: usize = 256;
+
+fn zoom_path() -> Option<PathBuf> {
+    pages::persistent()
+        .then(Preferences::path)
+        .flatten()
+        .map(|p| p.with_extension("zoom.json"))
+}
+
+fn zoom_percent(level: f64) -> i32 {
+    (100.0 * 1.2_f64.powf(level)).round() as i32
+}
+
+thread_local! {
+    static ZOOM_LEVELS: RefCell<Option<HashMap<String, f64>>> = const { RefCell::new(None) };
+}
+
+fn with_zoom_map<R>(f: impl FnOnce(&mut HashMap<String, f64>) -> R) -> R {
+    ZOOM_LEVELS.with_borrow_mut(|slot| {
+        let map = slot.get_or_insert_with(|| {
+            zoom_path()
+                .and_then(|p| std::fs::read(p).ok())
+                .and_then(|b| serde_json::from_slice(&b).ok())
+                .unwrap_or_default()
+        });
+        f(map)
+    })
+}
+
+fn save_zoom_map(map: &HashMap<String, f64>) {
+    let Some(path) = zoom_path() else { return };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension("zoom.tmp");
+    if let Ok(data) = serde_json::to_vec(map)
+        && std::fs::write(&tmp, data).is_ok()
+    {
+        let _ = std::fs::rename(tmp, path);
+    }
+}
+
+fn apply_zoom_for_url(browser: &Browser, url: &str) {
+    let Some(host) = super::adblock::host_of(url) else {
+        return;
+    };
+    let level = with_zoom_map(|map| map.get(&host).copied().unwrap_or(0.0));
+    if level != 0.0
+        && let Some(bhost) = browser.host()
+    {
+        bhost.set_zoom_level(level);
+    }
+}
+
+fn change_zoom(delta: Option<f64>) {
+    let Some(view) = active() else { return };
+    let url = current_url(&view);
+    let Some(browser) = view.browser() else { return };
+    let Some(host_obj) = browser.host() else { return };
+    let next = match delta {
+        Some(step) => (host_obj.zoom_level() + step).clamp(ZOOM_MIN, ZOOM_MAX),
+        None => 0.0,
+    };
+    host_obj.set_zoom_level(next);
+    if let Some(host) = super::adblock::host_of(&url) {
+        with_zoom_map(|map| {
+            if next.abs() < 0.01 {
+                map.remove(&host);
+            } else {
+                if map.len() >= MAX_ZOOM_HOSTS && !map.contains_key(&host) {
+                    if let Some(first) = map.keys().next().cloned() {
+                        map.remove(&first);
+                    }
+                }
+                map.insert(host, next);
+            }
+            save_zoom_map(map);
+        });
+    }
+}
+
+fn toggle_mute_active_tab() {
+    let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) else {
+        return;
+    };
+    let muted = host.is_audio_muted() != 0;
+    host.set_audio_muted((!muted) as i32);
+    refresh_tabs();
 }
 
 struct Ui {
@@ -211,6 +581,7 @@ struct Ui {
     tabstrip: BrowserView,
     recovery_bar: Panel,
     recovery_button: LabelButton,
+    find: FindBar,
     tabs: Vec<Tab>,
     current: usize,
     last_web: Option<i32>,
@@ -272,6 +643,7 @@ pub fn update_address(browser: &Browser, url: &str) {
             (ui.tabs[i].title.clone(), same_document)
         });
         omnibox::record(url, &title);
+        apply_zoom_for_url(browser, url);
         recovery::checkpoint();
         if same_document && let Some(frame) = browser.main_frame() {
             pages::loaded(browser, &frame);
@@ -366,6 +738,214 @@ fn lifecycle(view: &BrowserView, state: &str) -> bool {
     ) != 0
 }
 
+const AUTO_SLEEP_AFTER: std::time::Duration = std::time::Duration::from_secs(300);
+const AUTO_SLEEP_INTERVAL_MS: i64 = 60_000;
+
+const MEDIA_PLAYING_JS: &str = r#"(()=>{try{
+if(navigator.mediaSession&&navigator.mediaSession.playbackState==='playing')return true;
+for(const m of document.querySelectorAll('video,audio')){
+if(!m.paused&&!m.ended&&m.readyState>1)return true;
+}
+return false;
+}catch(_){return false;}})()"#;
+
+fn tab_eligible_for_auto_sleep(
+    is_current: bool,
+    sleeping: bool,
+    loading: bool,
+    is_internal: bool,
+    media_active: bool,
+    idle: std::time::Duration,
+) -> bool {
+    !is_current
+        && !sleeping
+        && !loading
+        && !is_internal
+        && !media_active
+        && idle >= AUTO_SLEEP_AFTER
+}
+
+thread_local! {
+    static SLEEP_OBSERVERS: std::cell::RefCell<HashMap<i32, cef::Registration>> =
+        std::cell::RefCell::new(HashMap::new());
+}
+
+static SLEEP_PENDING: std::sync::Mutex<Option<HashMap<i32, (i32, i32)>>> =
+    std::sync::Mutex::new(None);
+
+fn take_sleep_pending(msg_id: i32) -> Option<(i32, i32)> {
+    SLEEP_PENDING
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_mut()
+        .and_then(|map| map.remove(&msg_id))
+}
+
+wrap_dev_tools_message_observer! {
+    struct SleepProbe;
+    impl DevToolsMessageObserver {
+        fn on_dev_tools_method_result(
+            &self,
+            _browser: Option<&mut Browser>,
+            message_id: i32,
+            success: i32,
+            result: Option<&[u8]>,
+        ) {
+            let Some((window_id, browser_id)) = take_sleep_pending(message_id) else {
+                return;
+            };
+            if success == 0 {
+                return;
+            }
+            let Some(bytes) = result else { return };
+            let Ok(message) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+                return;
+            };
+            // Only freeze when explicitly confirmed that no media is playing.
+            if message.pointer("/result/value").and_then(|v| v.as_bool()) != Some(false) {
+                return;
+            }
+            in_window(window_id, || {
+                let candidate = UI.with_borrow(|ui| {
+                    let ui = ui?;
+                    let idx = ui
+                        .tabs
+                        .iter()
+                        .position(|t| t.view.browser().is_some_and(|b| b.identifier() == browser_id))?;
+                    let tab = &ui.tabs[idx];
+                    if !tab_eligible_for_auto_sleep(
+                        idx == ui.current,
+                        tab.sleeping,
+                        tab.loading || tab.view.browser().is_some_and(|b| b.is_loading() != 0),
+                        pages::identify(&tab.url).is_some(),
+                        tab.media_active,
+                        tab.last_active.elapsed(),
+                    ) {
+                        return None;
+                    }
+                    Some((idx, tab.view.clone()))
+                });
+                if let Some((idx, view)) = candidate
+                    && lifecycle(&view, "frozen")
+                {
+                    UI.with_borrow_mut(|ui| {
+                        if let Some(ui) = ui
+                            && let Some(tab) = ui.tabs.get_mut(idx)
+                        {
+                            tab.sleeping = true;
+                        }
+                    });
+                    refresh_tabs();
+                }
+            });
+        }
+    }
+}
+
+fn auto_sleep_check(window_id: i32) {
+    let exists = WINDOWS.with_borrow(|all| all.contains_key(&window_id));
+    if !exists {
+        return;
+    }
+    in_window(window_id, || {
+        let candidates = UI.with_borrow(|ui| {
+            let Some(ui) = ui else { return vec![] };
+            ui.tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, t)| {
+                    let loading = t.loading || t.view.browser().is_some_and(|b| b.is_loading() != 0);
+                    if !tab_eligible_for_auto_sleep(
+                        i == ui.current,
+                        t.sleeping,
+                        loading,
+                        pages::identify(&t.url).is_some(),
+                        t.media_active,
+                        t.last_active.elapsed(),
+                    ) {
+                        return None;
+                    }
+                    let browser = t.view.browser()?;
+                    Some((browser.identifier(), browser))
+                })
+                .collect::<Vec<_>>()
+        });
+        for (browser_id, browser) in candidates {
+            let Some(host) = browser.host() else { continue };
+            let registered = SLEEP_OBSERVERS.with_borrow(|map| map.contains_key(&browser_id));
+            if !registered {
+                if let Some(reg) = host.add_dev_tools_message_observer(Some(&mut SleepProbe::new())) {
+                    SLEEP_OBSERVERS.with_borrow_mut(|map| {
+                        map.insert(browser_id, reg);
+                    });
+                } else {
+                    continue;
+                }
+            }
+            let Some(mut params) = dictionary_value_create() else {
+                continue;
+            };
+            params.set_string(
+                Some(&CefString::from("expression")),
+                Some(&CefString::from(MEDIA_PLAYING_JS)),
+            );
+            params.set_bool(Some(&CefString::from("returnByValue")), 1);
+            let msg_id = host.execute_dev_tools_method(
+                0,
+                Some(&CefString::from("Runtime.evaluate")),
+                Some(&mut params),
+            );
+            if msg_id > 0 {
+                let mut guard = SLEEP_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+                let map = guard.get_or_insert_with(HashMap::new);
+                if map.len() > 64 {
+                    map.clear();
+                }
+                map.insert(msg_id, (window_id, browser_id));
+            }
+        }
+    });
+    post_delayed_task(
+        ThreadId::UI,
+        Some(&mut AutoSleepTick::new(window_id)),
+        AUTO_SLEEP_INTERVAL_MS,
+    );
+}
+
+wrap_task! {
+    struct AutoSleepTick {
+        window_id: i32,
+    }
+    impl Task {
+        fn execute(&self) {
+            auto_sleep_check(self.window_id);
+        }
+    }
+}
+
+pub fn set_media_access(browser: &Browser, active: bool) {
+    let id = browser.identifier();
+    if let Some((index, _, _)) = tab_position(id) {
+        UI.with_borrow_mut(|ui| {
+            if let Some(ui) = ui
+                && let Some(tab) = ui.tabs.get_mut(index)
+            {
+                tab.media_active = active;
+            }
+        });
+    }
+}
+
+pub fn forget_sleep_observer(browser_id: i32) {
+    SLEEP_OBSERVERS.with_borrow_mut(|map| {
+        map.remove(&browser_id);
+    });
+    let mut guard = SLEEP_PENDING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = guard.as_mut() {
+        map.retain(|_, (_, id)| *id != browser_id);
+    }
+}
+
 fn sleep_background() {
     let views = UI.with_borrow(|ui| {
         let Some(ui) = ui else { return vec![] };
@@ -375,6 +955,7 @@ fn sleep_background() {
             .filter(|(i, t)| {
                 *i != ui.current
                     && !t.sleeping
+                    && !t.media_active
                     && pages::identify(&t.url).is_none()
                     && t.view.browser().is_some_and(|b| b.is_loading() == 0)
             })
@@ -390,14 +971,21 @@ fn sleep_background() {
 }
 
 fn switch(index: usize) {
+    let now = std::time::Instant::now();
     let Some((old, view, title, loading)) = UI.with_borrow_mut(|state| {
         let ui = state?;
-        let tab = ui.tabs.get(index)?;
-        let old = ui.tabs[ui.current].view.clone();
-        if recovery::safe(&ui.tabs[ui.current].url) {
+        let old_index = ui.current;
+        if index >= ui.tabs.len() {
+            return None;
+        }
+        let old = ui.tabs[old_index].view.clone();
+        if recovery::safe(&ui.tabs[old_index].url) {
             ui.last_web = old.browser().map(|b| b.identifier());
         }
+        ui.tabs[old_index].last_active = now;
         ui.current = index;
+        ui.tabs[index].last_active = now;
+        let tab = &ui.tabs[index];
         Some((old, tab.view.clone(), tab.title.clone(), tab.loading))
     }) else {
         return;
@@ -406,7 +994,13 @@ fn switch(index: usize) {
         lifecycle(&view, "active");
     }
     old.set_visible(0);
+    if let Some(host) = old.browser().and_then(|b| b.host()) {
+        host.was_hidden(1);
+    }
     view.set_visible(1);
+    if let Some(host) = view.browser().and_then(|b| b.host()) {
+        host.was_hidden(0);
+    }
     view.invalidate_layout();
     set_reload_loading(loading);
     bookmarks::refresh_progress();
@@ -447,8 +1041,30 @@ fn try_new_tab(url: &str) -> bool {
     attached
 }
 
+pub fn open_background_tab(url: &str) -> bool {
+    let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) else {
+        return false;
+    };
+    let mut delegate = super::simple_app::SimpleBrowserViewDelegate::new(RuntimeStyle::ALLOY);
+    let Some(view) = browser_view_create(
+        host.client().as_mut(),
+        Some(&CefString::from(url)),
+        Some(&BrowserSettings::default()),
+        None,
+        host.request_context().as_mut(),
+        Some(&mut delegate),
+    ) else {
+        return false;
+    };
+    attach_tab_mode(&view, true)
+}
+
 // Keep the original BrowserView: OAuth popups rely on their opener and session.
 pub fn attach_tab(view: &BrowserView) -> bool {
+    attach_tab_mode(view, false)
+}
+
+fn attach_tab_mode(view: &BrowserView, background: bool) -> bool {
     let Some(window) = active().and_then(|v| v.window()) else {
         return false;
     };
@@ -467,13 +1083,25 @@ pub fn attach_tab(view: &BrowserView) -> bool {
             progress: 0,
             favicon: None,
             icon_request: 0,
+            last_active: std::time::Instant::now(),
+            media_active: false,
         });
         ui.tabs.len() - 1
     });
     let mut child = View::from(view);
     window.add_child_view(Some(&mut child));
     layout.set_flex_for_view(Some(&mut child), 1);
-    switch(index);
+    if background {
+        view.set_visible(0);
+        if let Some(host) = view.browser().and_then(|b| b.host()) {
+            host.was_hidden(1);
+        }
+        window.layout();
+        refresh_tabs();
+        recovery::checkpoint();
+    } else {
+        switch(index);
+    }
     true
 }
 
@@ -623,6 +1251,21 @@ pub fn command(id: i32) {
         }
         RESTORE => recovery::restore(),
         SLEEP => sleep_background(),
+        FIND => open_find(),
+        FIND_NEXT => find_step(true),
+        FIND_PREV => find_step(false),
+        ZOOM_IN => change_zoom(Some(ZOOM_STEP)),
+        ZOOM_OUT => change_zoom(Some(-ZOOM_STEP)),
+        ZOOM_RESET => change_zoom(None),
+        MUTE_TAB => toggle_mute_active_tab(),
+        DUPLICATE_TAB => {
+            if let Some(view) = active() {
+                let url = current_url(&view);
+                if !url.is_empty() {
+                    new_tab(&url);
+                }
+            }
+        }
         MOVE_LEFT | MOVE_RIGHT => tabs::move_current(id == MOVE_RIGHT),
         NEXT => {
             let i = UI.with_borrow(|s| s.as_ref().map(|ui| (ui.current + 1) % ui.tabs.len()));
@@ -650,6 +1293,9 @@ pub fn command(id: i32) {
                 return;
             };
             super::adblock::toggle_site(&host);
+            if let Some(mut browser) = view.browser() {
+                super::adblock::refresh_site_scripts(Some(&mut browser), &url);
+            }
             // Network rules only apply to requests made after the change.
             navigate(&view, &url);
         }
@@ -765,8 +1411,15 @@ fn menu(button: &Button, action: Action) {
                         .take(50)
                         .collect::<String>()
                         .replace('&', "&&");
+                    let muted = tab
+                        .view
+                        .browser()
+                        .and_then(|b| b.host())
+                        .is_some_and(|h| h.is_audio_muted() != 0);
                     let title = if tab.sleeping {
                         format!("❄  {title}")
+                    } else if muted {
+                        format!("🔇  {title}")
                     } else {
                         title
                     };
@@ -777,6 +1430,19 @@ fn menu(button: &Button, action: Action) {
         });
         model.add_separator();
         model.add_item(NEW, Some(&CefString::from("Neuer Tab    Strg+T")));
+        model.add_item(DUPLICATE_TAB, Some(&CefString::from("Tab duplizieren")));
+        let muted = active()
+            .and_then(|v| v.browser())
+            .and_then(|b| b.host())
+            .is_some_and(|h| h.is_audio_muted() != 0);
+        model.add_item(
+            MUTE_TAB,
+            Some(&CefString::from(if muted {
+                "Ton für Tab aktivieren"
+            } else {
+                "Tab stummschalten"
+            })),
+        );
         model.add_item(CLOSE, Some(&CefString::from("Tab schließen    Strg+W")));
         model.add_item(
             REOPEN,
@@ -859,6 +1525,18 @@ fn menu(button: &Button, action: Action) {
             model.set_enabled(item, 0);
         }
         model.add_item(GO_HOME, Some(&CefString::from("Startseite")));
+        model.add_item(FIND, Some(&CefString::from("Auf Seite suchen    Strg+F")));
+        let pct = active()
+            .and_then(|v| v.browser())
+            .and_then(|b| b.host())
+            .map(|h| zoom_percent(h.zoom_level()))
+            .unwrap_or(100);
+        model.add_item(ZOOM_IN, Some(&CefString::from("Vergrößern    Strg++")));
+        model.add_item(ZOOM_OUT, Some(&CefString::from("Verkleinern    Strg+-")));
+        model.add_item(
+            ZOOM_RESET,
+            Some(&CefString::from(format!("Zoom {pct}%    Strg+0").as_str())),
+        );
         model.add_item(PRINT, Some(&CefString::from("Drucken    Strg+P")));
         model.add_separator();
         model.add_item(SETTINGS, Some(&CefString::from("Einstellungen")));
@@ -1711,6 +2389,10 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     let Some((recovery_bar, recovery_button)) = recovery_bar() else {
         return;
     };
+    let Some(find) = find_bar() else {
+        return;
+    };
+    let find_panel = find.panel.clone();
     let mut row = View::from(&bookmarks.panel);
     let mut controls = View::from(&toolbar.panel);
     view.set_prefer_accelerators(1);
@@ -1727,6 +2409,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
                 tabstrip: tabstrip.clone(),
                 recovery_bar: recovery_bar.clone(),
                 recovery_button,
+                find,
                 tabs: vec![Tab {
                     view: view.clone(),
                     title: "Oxyd".into(),
@@ -1736,6 +2419,8 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
                     progress: 0,
                     favicon: None,
                     icon_request: 0,
+                    last_active: std::time::Instant::now(),
+                    media_active: false,
                 }],
                 current: 0,
                 last_web: None,
@@ -1750,6 +2435,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     window.add_child_view(Some(&mut controls));
     window.add_child_view(Some(&mut row));
     window.add_child_view(Some(&mut View::from(&recovery_bar)));
+    window.add_child_view(Some(&mut View::from(&find_panel)));
     let mut content = View::from(view);
     window.add_child_view(Some(&mut content));
     layout.set_flex_for_view(Some(&mut content), 1);
@@ -1769,17 +2455,28 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     // Layout and button bounds settle after the first UI turn; sync the
     // internal overlays once more.
     post_delayed_task(ThreadId::UI, Some(&mut SyncOverlays::new(id)), 80);
+    post_delayed_task(
+        ThreadId::UI,
+        Some(&mut AutoSleepTick::new(id)),
+        AUTO_SLEEP_INTERVAL_MS,
+    );
     if !super::session::private() {
         window.set_accelerator(WINDOW, b'N'.into(), 0, 1, 0, 1);
     }
     window.set_accelerator(REOPEN, b'T'.into(), 1, 1, 0, 1);
     window.set_accelerator(SLEEP, b'Y'.into(), 1, 1, 0, 1);
+    window.set_accelerator(FIND_NEXT, 0x72, 0, 0, 0, 1); // F3
+    window.set_accelerator(FIND_PREV, 0x72, 1, 0, 0, 1); // Shift+F3
+    window.set_accelerator(ZOOM_IN, 0xBB, 0, 1, 0, 1); // Ctrl+=
+    window.set_accelerator(ZOOM_OUT, 0xBD, 0, 1, 0, 1); // Ctrl+-
+    window.set_accelerator(ZOOM_RESET, b'0'.into(), 0, 1, 0, 1); // Ctrl+0
     window.set_accelerator(MOVE_LEFT, 0x21, 1, 1, 0, 1);
     window.set_accelerator(MOVE_RIGHT, 0x22, 1, 1, 0, 1);
     window.set_accelerator(PRIVATE, b'N'.into(), 1, 1, 0, 1);
     window.set_accelerator(TOR, b'N'.into(), 1, 0, 1, 1);
     for (id, key) in [
         (PRINT, b'P'),
+        (FIND, b'F'),
         (HISTORY, b'H'),
         (DOWNLOADS, b'J'),
         (BOOKMARK, b'D'),
@@ -1789,5 +2486,33 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
         (ADDRESS, b'L'),
     ] {
         window.set_accelerator(id, key.into(), 0, 1, 0, 1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn auto_sleep_protects_active_loading_internal_media_and_recent_tabs() {
+        let long = AUTO_SLEEP_AFTER;
+        let short = std::time::Duration::from_secs(60);
+        assert!(tab_eligible_for_auto_sleep(false, false, false, false, false, long));
+        assert!(!tab_eligible_for_auto_sleep(true, false, false, false, false, long));
+        assert!(!tab_eligible_for_auto_sleep(false, true, false, false, false, long));
+        assert!(!tab_eligible_for_auto_sleep(false, false, true, false, false, long));
+        assert!(!tab_eligible_for_auto_sleep(false, false, false, true, false, long));
+        assert!(!tab_eligible_for_auto_sleep(false, false, false, false, true, long));
+        assert!(!tab_eligible_for_auto_sleep(false, false, false, false, false, short));
+    }
+
+    #[test]
+    fn window_size_and_zoom_helpers_clamp_cleanly() {
+        assert_eq!(clamp_window_size(200, 100), MIN_WINDOW_SIZE);
+        assert_eq!(clamp_window_size(99999, 99999), MAX_WINDOW_SIZE);
+        assert_eq!(clamp_window_size(1440, 900), (1440, 900));
+        assert_eq!(zoom_percent(0.0), 100);
+        assert!(zoom_percent(ZOOM_STEP) > 100);
+        assert!(zoom_percent(-ZOOM_STEP) < 100);
     }
 }

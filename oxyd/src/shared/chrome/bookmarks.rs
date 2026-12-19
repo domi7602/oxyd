@@ -64,7 +64,10 @@ pub(super) fn update_icon(origin: &url::Origin, icon: &str) {
                 ui.bookmarks
                     .entries
                     .iter()
-                    .any(|(_, link)| url::Url::parse(link).is_ok_and(|url| url.origin() == *origin))
+                    .any(|(_, link)| {
+                        url::Url::parse(link)
+                            .is_ok_and(|url| super::tabs::same_site_origin(&url.origin(), origin))
+                    })
             })
             .map(|ui| ui.bookmarks.view.clone())
             .collect::<Vec<_>>()

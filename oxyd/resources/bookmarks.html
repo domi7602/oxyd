@@ -54,8 +54,17 @@
     img.alt = '';
     link.firstChild.replaceWith(img);
   }
+  function normHost(h) { return h.replace(/^www\./, ''); }
   window.setIcon = (origin, src) => {
-    for (const link of bar.querySelectorAll('a')) if (link.origin === origin) showIcon(link, src);
+    let target;
+    try { target = new URL(origin); } catch { return; }
+    for (const link of bar.querySelectorAll('a')) {
+      if (link.origin === origin ||
+          (link.protocol === target.protocol && link.port === target.port &&
+           normHost(link.hostname) === normHost(target.hostname))) {
+        showIcon(link, src);
+      }
+    }
   };
 
   window.renderBookmarks = (bookmarks, cool = false) => {

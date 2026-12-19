@@ -13,8 +13,107 @@ thread_local! {
         crate::shared::html_data_url(&html)
     };
     // Cache only decoded, re-encoded icons of visited sites, never fetch a
-    // bookmark just because the user opened a window.
-    static ICONS: RefCell<VecDeque<(url::Origin, String)>> = const { RefCell::new(VecDeque::new()) };
+    // bookmark just because the user opened a window. Persisted per profile
+    // (never for private/Tor/headless) so bookmark icons survive restarts.
+    static ICONS: RefCell<Option<VecDeque<(url::Origin, String)>>> = const { RefCell::new(None) };
+}
+
+const MAX_CACHED_ICONS: usize = 128;
+const MAX_ICON_DATA_LEN: usize = 45_000;
+
+fn icons_path() -> Option<std::path::PathBuf> {
+    super::pages::persistent()
+        .then(super::Preferences::path)
+        .flatten()
+        .map(|p| p.with_extension("favicons.json"))
+}
+
+fn valid_icon_data(data: &str) -> bool {
+    data.starts_with("data:image/png;base64,") && data.len() <= MAX_ICON_DATA_LEN
+}
+
+fn load_icons_from(path: &std::path::Path) -> VecDeque<(url::Origin, String)> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return VecDeque::new();
+    };
+    let Ok(entries) = serde_json::from_slice::<Vec<(String, String)>>(&bytes) else {
+        return VecDeque::new();
+    };
+    let mut out = VecDeque::new();
+    for (raw_origin, data) in entries {
+        if out.len() >= MAX_CACHED_ICONS || !valid_icon_data(&data) {
+            continue;
+        }
+        let Ok(url) = url::Url::parse(&raw_origin) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        let origin = url.origin();
+        if !out.iter().any(|(existing, _)| *existing == origin) {
+            out.push_back((origin, data));
+        }
+    }
+    out
+}
+
+fn save_icons_to(path: &std::path::Path, icons: &VecDeque<(url::Origin, String)>) {
+    if let Some(parent) = path.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return;
+    }
+    let payload: Vec<(String, &str)> = icons
+        .iter()
+        .take(MAX_CACHED_ICONS)
+        .filter(|(_, data)| valid_icon_data(data))
+        .map(|(origin, data)| (origin.ascii_serialization(), data.as_str()))
+        .collect();
+    let temp = path.with_extension("favicons.tmp");
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let Ok(mut file) = options.open(&temp) else {
+        return;
+    };
+    if serde_json::to_writer(&mut file, &payload).is_ok() && file.sync_all().is_ok() {
+        let _ = std::fs::rename(temp, path);
+    } else {
+        let _ = std::fs::remove_file(temp);
+    }
+}
+
+fn ensure_icons(slot: &mut Option<VecDeque<(url::Origin, String)>>) -> &mut VecDeque<(url::Origin, String)> {
+    slot.get_or_insert_with(|| icons_path().map_or_else(VecDeque::new, |p| load_icons_from(&p)))
+}
+
+pub(super) fn same_site_origin(a: &url::Origin, b: &url::Origin) -> bool {
+    if a == b {
+        return true;
+    }
+    let (
+        url::Origin::Tuple(sa, ha, pa),
+        url::Origin::Tuple(sb, hb, pb),
+    ) = (a, b)
+    else {
+        return false;
+    };
+    let ha = ha.to_string();
+    let hb = hb.to_string();
+    sa == sb
+        && pa == pb
+        && ha.strip_prefix("www.").unwrap_or(&ha) == hb.strip_prefix("www.").unwrap_or(&hb)
+}
+
+fn find_cached_icon(icons: &VecDeque<(url::Origin, String)>, url: &str) -> Option<String> {
+    let origin = url::Url::parse(url).ok()?.origin();
+    icons
+        .iter()
+        .find(|(key, _)| *key == origin)
+        .or_else(|| icons.iter().find(|(key, _)| same_site_origin(key, &origin)))
+        .map(|(_, icon)| icon.clone())
 }
 
 pub(super) fn create(window_id: i32) -> Option<BrowserView> {
@@ -198,12 +297,9 @@ wrap_browser_view_delegate! {
 }
 
 pub(super) fn cached_icon(url: &str) -> Option<String> {
-    let origin = url::Url::parse(url).ok()?.origin();
-    ICONS.with_borrow(|icons| {
-        icons
-            .iter()
-            .find(|(key, _)| *key == origin)
-            .map(|(_, icon)| icon.clone())
+    ICONS.with_borrow_mut(|slot| {
+        let icons = ensure_icons(slot);
+        find_cached_icon(icons, url)
     })
 }
 
@@ -216,6 +312,60 @@ pub(crate) fn reset_icon(id: i32) {
         });
         refresh_tabs();
     }
+}
+
+fn is_local_host(host: &str) -> bool {
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.eq_ignore_ascii_case("localhost") || host.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback() || v4.is_private() || v4.is_link_local() || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
+}
+
+fn pick_favicon_url(
+    urls: impl IntoIterator<Item = String>,
+    page_origin: &url::Origin,
+) -> Option<String> {
+    let mut fallback = None;
+    for raw in urls {
+        if raw.len() > 65_536 {
+            continue;
+        }
+        if raw.starts_with("data:image/") {
+            return Some(raw);
+        }
+        let Ok(parsed) = url::Url::parse(&raw) else {
+            continue;
+        };
+        if !matches!(parsed.scheme(), "https" | "http") {
+            continue;
+        }
+        if same_site_origin(&parsed.origin(), page_origin) {
+            return Some(raw);
+        }
+        // Many sites (e.g. Netflix, GitHub, X) serve favicons from a static CDN.
+        // Allow cross-origin http(s) icons, but never let a public site probe
+        // local/LAN addresses via <link rel="icon">.
+        if fallback.is_none()
+            && parsed.host_str().is_some_and(|h| !is_local_host(h))
+        {
+            fallback = Some(raw);
+        }
+    }
+    fallback
 }
 
 pub(crate) fn load_icon(browser: &Browser, urls: &mut CefStringList) {
@@ -235,12 +385,7 @@ pub(crate) fn load_icon(browser: &Browser, urls: &mut CefStringList) {
     let origin = page.origin();
     // Cloning a borrowed CEF list drops its mutable handle, so the iterator
     // must consume the callback's original wrapper.
-    let Some(icon) = std::mem::take(urls).into_iter().find(|raw| {
-        raw.len() <= 65536
-            && (raw.starts_with("data:image/")
-                || url::Url::parse(raw)
-                    .is_ok_and(|u| matches!(u.scheme(), "https" | "http") && u.origin() == origin))
-    }) else {
+    let Some(icon) = pick_favicon_url(std::mem::take(urls), &origin) else {
         return;
     };
     let request = UI.with_borrow_mut(|ui| {
@@ -278,10 +423,14 @@ wrap_download_image_callback! {
                     true
                 });
                 if !updated { return; }
-                ICONS.with_borrow_mut(|icons| {
+                ICONS.with_borrow_mut(|slot| {
+                    let icons = ensure_icons(slot);
                     icons.retain(|(key, _)| *key != self.origin);
                     icons.push_front((self.origin.clone(), data.clone()));
-                    icons.truncate(128);
+                    icons.truncate(MAX_CACHED_ICONS);
+                    if let Some(path) = icons_path() {
+                        save_icons_to(&path, icons);
+                    }
                 });
                 refresh_tabs();
                 super::bookmarks::update_icon(&self.origin, &data);
@@ -293,6 +442,74 @@ wrap_download_image_callback! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn favicon_picker_allows_public_cdn_and_prefers_same_origin() {
+        let netflix = url::Url::parse("https://www.netflix.com/browse/genre/83")
+            .unwrap()
+            .origin();
+        assert_eq!(
+            pick_favicon_url(
+                vec!["https://assets.nflxext.com/us/ffe/siteui/common/icons/nficon2023.ico".into()],
+                &netflix
+            )
+            .as_deref(),
+            Some("https://assets.nflxext.com/us/ffe/siteui/common/icons/nficon2023.ico")
+        );
+        assert_eq!(
+            pick_favicon_url(
+                vec![
+                    "https://cdn.example/icon.png".into(),
+                    "https://www.netflix.com/favicon.ico".into(),
+                ],
+                &netflix
+            )
+            .as_deref(),
+            Some("https://www.netflix.com/favicon.ico")
+        );
+        assert!(
+            pick_favicon_url(
+                vec![
+                    "file:///etc/passwd".into(),
+                    "javascript:alert(1)".into(),
+                    "http://127.0.0.1:8080/favicon.ico".into(),
+                    "http://localhost/favicon.ico".into(),
+                    "http://192.168.1.1/favicon.ico".into(),
+                ],
+                &netflix
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn icons_round_trip_and_reject_invalid_entries() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oxyd-favicons-{}-{unique}", std::process::id()));
+        let path = dir.join("default.favicons.json");
+        let origin = url::Url::parse("https://www.youtube.com/watch?v=1")
+            .unwrap()
+            .origin();
+        let icon = "data:image/png;base64,iVBORw0KGgo=".to_owned();
+        let mut icons = VecDeque::new();
+        icons.push_front((origin.clone(), icon.clone()));
+        icons.push_back((
+            url::Url::parse("https://evil.example/").unwrap().origin(),
+            "javascript:alert(1)".to_owned(),
+        ));
+        save_icons_to(&path, &icons);
+        let loaded = load_icons_from(&path);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(find_cached_icon(&loaded, "https://www.youtube.com/").as_deref(), Some(icon.as_str()));
+        assert_eq!(find_cached_icon(&loaded, "https://youtube.com/").as_deref(), Some(icon.as_str()));
+        assert!(find_cached_icon(&loaded, "https://music.youtube.com/").is_none());
+        assert!(find_cached_icon(&loaded, "https://evil.example/").is_none());
+    }
 
     #[test]
     fn moving_tabs_keeps_the_same_browser_selected() {

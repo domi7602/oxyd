@@ -24,6 +24,113 @@ fn page_background(frame: &Frame) {
     frame.execute_java_script(Some(&CefString::from(js)), None, 0);
 }
 
+// Merkt sich die Wiedergabeposition von YouTube-Videos lokal im Profil,
+// damit nach F5 / Neuladen oder Neustart exakt an der letzten Stelle
+// weitergespielt wird (nur im normalen Desktop-Profil, niemals privat/Tor).
+fn video_resume(frame: &Frame) {
+    if frame.is_main() == 0
+        || super::session::private()
+        || super::session::tor()
+        || super::headless_active()
+    {
+        return;
+    }
+    let url = CefString::from(&frame.url()).to_string();
+    let Some(host) = super::adblock::host_of(&url) else {
+        return;
+    };
+    if !matches!(host.as_str(), "www.youtube.com" | "m.youtube.com" | "youtube.com") {
+        return;
+    }
+    let js = r#"(() => {
+        if (window.__oxydVideoResume) return;
+        window.__oxydVideoResume = true;
+        const KEY = '__oxyd_yt_pos';
+        const MAX_ITEMS = 50;
+        const MAX_AGE = 7 * 24 * 3600 * 1000;
+        const load = () => {
+            try { return JSON.parse(localStorage.getItem(KEY) || '{}') || {}; }
+            catch (_) { return {}; }
+        };
+        const store = (map) => {
+            try {
+                const now = Date.now();
+                const entries = Object.entries(map)
+                    .filter(([, v]) => v && typeof v.t === 'number' && (now - (v.ts || 0)) < MAX_AGE)
+                    .sort((a, b) => (b[1].ts || 0) - (a[1].ts || 0))
+                    .slice(0, MAX_ITEMS);
+                localStorage.setItem(KEY, JSON.stringify(Object.fromEntries(entries)));
+            } catch (_) {}
+        };
+        const videoId = () => {
+            if (!location.pathname.startsWith('/watch')) return '';
+            try { return new URLSearchParams(location.search).get('v') || ''; }
+            catch (_) { return ''; }
+        };
+        const hasExplicitTime = () => {
+            try { return new URLSearchParams(location.search).has('t'); }
+            catch (_) { return false; }
+        };
+        let restoredFor = '';
+        let boundVideo = null;
+        const getVideo = () => document.querySelector('#movie_player video') || document.querySelector('video');
+        const saveNow = () => {
+            const id = videoId();
+            const v = getVideo();
+            if (!id || !v || !Number.isFinite(v.duration) || v.duration <= 30) return;
+            const t = Math.floor(v.currentTime || 0);
+            const map = load();
+            if (t >= v.duration - 10) {
+                if (id in map) { delete map[id]; store(map); }
+                return;
+            }
+            if (t > 5) {
+                map[id] = { t, ts: Date.now() };
+                store(map);
+            }
+        };
+        const tryRestore = () => {
+            const id = videoId();
+            if (!id || restoredFor === id || hasExplicitTime()) return;
+            const v = getVideo();
+            if (!v || !Number.isFinite(v.duration) || v.duration <= 30) return;
+            const saved = load()[id];
+            restoredFor = id;
+            if (!saved || typeof saved.t !== 'number') return;
+            if (saved.t > 5 && saved.t < v.duration - 10 && (v.currentTime || 0) < 3) {
+                try { v.currentTime = saved.t; } catch (_) {}
+            }
+        };
+        const bind = () => {
+            const v = getVideo();
+            if (!v || v === boundVideo) { tryRestore(); return; }
+            boundVideo = v;
+            v.addEventListener('loadedmetadata', tryRestore);
+            v.addEventListener('canplay', tryRestore);
+            v.addEventListener('pause', saveNow);
+            v.addEventListener('ended', () => {
+                const id = videoId();
+                if (!id) return;
+                const map = load();
+                if (id in map) { delete map[id]; store(map); }
+            });
+            tryRestore();
+        };
+        document.addEventListener('yt-navigate-start', saveNow);
+        document.addEventListener('yt-navigate-finish', () => { restoredFor = ''; bind(); });
+        document.addEventListener('visibilitychange', () => { if (document.hidden) saveNow(); });
+        window.addEventListener('pagehide', saveNow);
+        window.addEventListener('beforeunload', saveNow);
+        setInterval(() => {
+            bind();
+            const v = getVideo();
+            if (v && !v.paused && !v.ended) saveNow();
+        }, 3000);
+        bind();
+    })()"#;
+    frame.execute_java_script(Some(&CefString::from(js)), None, 0);
+}
+
 // Nur die eingebauten Verwaltungsseiten, niemals Webseiten oder Erweiterungsinhalte.
 fn brand_manager(frame: &Frame) {
     if frame.is_main() == 0 {
@@ -200,7 +307,8 @@ impl SimpleHandler {
     fn on_after_created(&mut self, browser: Option<&mut Browser>) {
         debug_assert_ne!(currently_on(ThreadId::UI), 0);
 
-        let browser = browser.cloned().expect("Browser is None");
+        let mut browser = browser.cloned().expect("Browser is None");
+        super::adblock::prearm_youtube(Some(&mut browser));
 
         // The extension manager uses Chrome style, desktop tabs use Alloy.
         // Agent-Betrieb: sichtbares Fenster ohne Dock-Eintrag und ohne
@@ -361,6 +469,28 @@ impl SimpleHandler {
     pub fn is_closing(&self) -> bool {
         self.is_closing
     }
+
+    pub fn prearm_browsers(&mut self) {
+        for browser in &mut self.browser_list {
+            super::adblock::prearm_youtube(Some(browser));
+        }
+    }
+}
+
+wrap_task! {
+    struct PrearmBrowsers;
+    impl Task {
+        fn execute(&self) {
+            if let Some(handler) = SimpleHandler::instance() {
+                handler.lock().expect("SimpleHandler").prearm_browsers();
+            }
+        }
+    }
+}
+
+pub fn prearm_all_browsers() {
+    let mut task = PrearmBrowsers::new();
+    post_task(ThreadId::UI, Some(&mut task));
 }
 
 #[path = "../../../../viewport.rs"]
@@ -455,6 +585,10 @@ wrap_client! {
             Some(SimpleHandlerLoadHandler::new(self.inner.clone()))
         }
 
+        fn find_handler(&self) -> Option<FindHandler> {
+            (!super::headless_active()).then(SimpleHandlerFindHandler::new)
+        }
+
         fn render_handler(&self) -> Option<RenderHandler> {
             // Nur im windowless Modus relevant; fuer Fenster-Browser None.
             if !super::headless_active() {
@@ -462,6 +596,27 @@ wrap_client! {
             }
             let (width, height) = headless_viewport();
             Some(HeadlessRenderHandler::new(width, height))
+        }
+    }
+}
+
+wrap_find_handler! {
+    struct SimpleHandlerFindHandler;
+    impl FindHandler {
+        fn on_find_result(
+            &self,
+            browser: Option<&mut Browser>,
+            _identifier: ::std::os::raw::c_int,
+            count: ::std::os::raw::c_int,
+            _selection_rect: Option<&Rect>,
+            active_match_ordinal: ::std::os::raw::c_int,
+            _final_update: ::std::os::raw::c_int,
+        ) {
+            if let Some(browser) = browser {
+                super::chrome::for_browser(browser.identifier(), || {
+                    super::chrome::update_find_result(active_match_ordinal, count);
+                });
+            }
         }
     }
 }
@@ -499,6 +654,20 @@ wrap_display_handler! {
                 if frame.is_main() != 0 {
                     super::chrome::for_browser(browser.identifier(), || super::chrome::update_address(browser, &url.to_string()));
                 }
+            }
+        }
+
+        fn on_media_access_change(
+            &self,
+            browser: Option<&mut Browser>,
+            has_video_access: ::std::os::raw::c_int,
+            has_audio_access: ::std::os::raw::c_int,
+        ) {
+            if let Some(browser) = browser {
+                let active = has_video_access != 0 || has_audio_access != 0;
+                super::chrome::for_browser(browser.identifier(), || {
+                    super::chrome::set_media_access(browser, active);
+                });
             }
         }
     }
@@ -558,6 +727,7 @@ wrap_life_span_handler! {
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser.as_ref() {
                 super::adblock::forget_browser(browser.identifier());
+                super::chrome::forget_sleep_observer(browser.identifier());
                 super::chrome::research::forget(browser.identifier());
             }
             let mut inner = self.inner.lock().expect("Failed to lock inner");
@@ -573,9 +743,11 @@ wrap_load_handler! {
 
     impl LoadHandler {
         fn on_load_start(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, _transition: TransitionType) {
-            if let Some(browser) = browser && frame.is_some_and(|f| f.is_main() != 0) {
+            if let Some(browser) = browser && let Some(frame) = frame && frame.is_main() != 0 {
                 let id = browser.identifier();
                 super::chrome::for_browser(id, || super::chrome::tabs::reset_icon(id));
+                let url = CefString::from(&frame.url()).to_string();
+                super::adblock::prepare_document(Some(browser), &url);
             }
         }
 
@@ -605,6 +777,7 @@ wrap_load_handler! {
                     super::chrome::pages::loaded(browser, frame);
                 }
                 brand_manager(frame);
+                video_resume(frame);
                 if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
                     if host.runtime_style() == RuntimeStyle::CHROME && frame.is_main() != 0 {
                         page_background(frame);
