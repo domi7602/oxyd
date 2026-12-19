@@ -16,7 +16,7 @@ filters=$HOME/.local/share/oxyd/filters
 mkdir -p "$filters"
 # Placeholder lists: large enough that the startup fetch leaves them alone,
 # so the test never needs the internet.
-for name in easylist easyprivacy badware pgl; do
+for name in easylist easyprivacy badware pgl ubo-filters ubo-quick-fixes ubo-privacy ubo-unbreak ubo-filters-general; do
     yes '! offline placeholder' | head -n 200 >"$filters/$name.txt"
 done
 cat >"$filters/custom.txt" <<'RULES'

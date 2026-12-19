@@ -2,7 +2,8 @@
 //!
 //! The browser filters requests itself, before they reach the network. That
 //! replaces the uBlock Origin Lite extension: no Manifest V3 rule limits, no
-//! extension process, and the same filter lists the big uBlock Origin uses.
+//! extension process, and the same filter lists, scriptlets, and `$redirect`
+//! placeholders that uBlock Origin and Brave use.
 //!
 //! Fail-open: until the engine is built (first start, list download) requests
 //! pass through unchanged. Tor sessions never filter; private sessions filter
@@ -16,24 +17,64 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-const SOURCES: [(&str, &str); 4] = [
-    ("easylist.txt", "https://easylist.to/easylist/easylist.txt"),
+use super::adblock_resources;
+
+// (filename, url, trusted_for_scriptlets)
+const SOURCES: [(&str, &str, bool); 9] = [
+    ("easylist.txt", "https://easylist.to/easylist/easylist.txt", false),
     (
         "easyprivacy.txt",
         "https://easylist.to/easylist/easyprivacy.txt",
+        false,
     ),
     (
         "badware.txt",
         "https://ublockorigin.github.io/uAssets/filters/badware.txt",
+        true,
     ),
     (
         "pgl.txt",
         "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext",
+        false,
+    ),
+    (
+        "ubo-filters.txt",
+        "https://ublockorigin.github.io/uAssets/filters/filters.txt",
+        true,
+    ),
+    (
+        "ubo-quick-fixes.txt",
+        "https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt",
+        true,
+    ),
+    (
+        "ubo-privacy.txt",
+        "https://ublockorigin.github.io/uAssets/filters/privacy.txt",
+        true,
+    ),
+    (
+        "ubo-unbreak.txt",
+        "https://ublockorigin.github.io/uAssets/filters/unbreak.txt",
+        true,
+    ),
+    (
+        "ubo-filters-general.txt",
+        "https://ublockorigin.github.io/uAssets/filters/filters-general.txt",
+        true,
     ),
 ];
 
 // Keeps the first minutes safe before the full lists have been fetched once.
 const BOOTSTRAP: &str = include_str!("../../resources/bootstrap-filters.txt");
+
+// Same-length JSON key replacements for YouTube API & watch HTML payloads.
+// Preserving exact byte length keeps Content-Length and JSON validity intact.
+const YT_KEY_REPLACEMENTS: [(&[u8], &[u8]); 3] = [
+    (b"\"adPlacements\":", b"\"noPlacements\":"), // 15 bytes -> 15 bytes
+    (b"\"playerAds\":", b"\"noPlayAds\":"),       // 12 bytes -> 12 bytes
+    (b"\"adSlots\":", b"\"noSlots\":"),           // 10 bytes -> 10 bytes
+];
+const YT_MAX_KEY_LEN: usize = 15;
 
 struct State {
     engine: Option<Engine>,
@@ -53,6 +94,15 @@ pub struct PageBlocks {
 }
 
 static PAGES: Mutex<BTreeMap<i32, PageBlocks>> = Mutex::new(BTreeMap::new());
+
+/// Action returned by the native adblocker for a network request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Decision {
+    Allow,
+    Block,
+    Redirect(String),
+    Rewrite(String),
+}
 
 pub fn reset_page(id: i32) {
     PAGES
@@ -203,7 +253,128 @@ pub fn ready() -> bool {
     READY.load(Ordering::Relaxed)
 }
 
-/// Build the engine from cached lists, fetch missing ones first.
+const STALE_AFTER: std::time::Duration = std::time::Duration::from_secs(24 * 3600);
+const ENGINE_CACHE: &str = "engine.dat";
+const ENGINE_FINGERPRINT: &str = "engine.dat.sha256";
+
+fn lists_fingerprint(dir: &Path) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(b"oxyd-engine-v1\0");
+    hasher.update(BOOTSTRAP.as_bytes());
+    let mut files = std::fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|entry| entry.path())
+                .filter(|path| is_filter_list(path))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    files.sort();
+    for file in files {
+        hasher.update(file.file_name().unwrap_or_default().to_string_lossy().as_bytes());
+        hasher.update(if is_trusted_list(&file) { b":T:" } else { b":U:" });
+        if let Ok(meta) = file.metadata() {
+            hasher.update(meta.len().to_le_bytes());
+            if let Ok(modified) = meta.modified()
+                && let Ok(dur) = modified.duration_since(std::time::UNIX_EPOCH)
+            {
+                hasher.update(dur.as_secs().to_le_bytes());
+                hasher.update(dur.subsec_nanos().to_le_bytes());
+            }
+        }
+        hasher.update(b"\n");
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn save_engine_cache(dir: &Path, engine: &Engine, fingerprint: &str) {
+    let cache_path = dir.join(ENGINE_CACHE);
+    let fp_path = dir.join(ENGINE_FINGERPRINT);
+    let tmp_cache = dir.join(format!(".{ENGINE_CACHE}.{}.tmp", std::process::id()));
+    let tmp_fp = dir.join(format!(".{ENGINE_FINGERPRINT}.{}.tmp", std::process::id()));
+    let bytes = engine.serialize();
+    if std::fs::write(&tmp_cache, bytes).is_ok()
+        && std::fs::rename(&tmp_cache, &cache_path).is_ok()
+    {
+        if std::fs::write(&tmp_fp, fingerprint).is_ok() {
+            let _ = std::fs::rename(&tmp_fp, &fp_path);
+        } else {
+            let _ = std::fs::remove_file(&tmp_fp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp_cache);
+    }
+}
+
+fn load_or_build(dir: &Path) -> Result<Engine, String> {
+    let fp = lists_fingerprint(dir);
+    let cache_path = dir.join(ENGINE_CACHE);
+    let fp_path = dir.join(ENGINE_FINGERPRINT);
+    if let Ok(stored) = std::fs::read_to_string(&fp_path)
+        && stored.trim() == fp
+        && let Ok(bytes) = std::fs::read(&cache_path)
+    {
+        let mut engine = Engine::default();
+        if engine.deserialize(&bytes).is_ok() {
+            engine.use_resources(adblock_resources::builtin_resources());
+            return Ok(engine);
+        }
+    }
+    let engine = build(dir)?;
+    save_engine_cache(dir, &engine, &fp);
+    Ok(engine)
+}
+
+fn is_stale(file: &Path, max_age: std::time::Duration) -> bool {
+    let Ok(meta) = file.metadata() else {
+        return true;
+    };
+    let Ok(modified) = meta.modified() else {
+        return true;
+    };
+    modified.elapsed().is_ok_and(|age| age >= max_age)
+}
+
+fn refresh_stale(dir: &Path) -> bool {
+    let mut updated = false;
+    for (name, url, _) in SOURCES {
+        let file = dir.join(name);
+        if !is_stale(&file, STALE_AFTER) {
+            continue;
+        }
+        let Ok(lock) = download_lock(&dir.join(format!(".{name}.lock"))) else {
+            continue;
+        };
+        if !is_stale(&file, STALE_AFTER) {
+            drop(lock);
+            continue;
+        }
+        if download(url, &file).is_ok() {
+            updated = true;
+        }
+        drop(lock);
+    }
+    updated
+}
+
+fn install_engine(dir: &Path, engine: Engine) {
+    let mut guard = state().lock().expect("adblock state");
+    guard.engine = Some(engine);
+    drop(guard);
+    READY.store(true, Ordering::Relaxed);
+    let lists = SOURCES
+        .iter()
+        .filter(|(name, _, _)| valid_filter_list(&dir.join(name)))
+        .count();
+    let _ = std::fs::write(dir.join("status"), format!("ready lists={lists}\n"));
+    super::simple_handler::prearm_all_browsers();
+}
+
+/// Build the engine from cached serialized data or filter lists, fetching
+/// missing lists first. Afterwards refresh any stale (>24h) lists in the
+/// background and swap in the updated engine transparently.
 pub fn start() {
     if !enabled() {
         return;
@@ -214,18 +385,19 @@ pub fn start() {
             return;
         }
         fetch_missing(&dir);
-        match build(&dir) {
-            Ok(engine) => {
-                let mut state = state().lock().expect("adblock state");
-                state.engine = Some(engine);
-                READY.store(true, Ordering::Relaxed);
-                let lists = SOURCES
-                    .iter()
-                    .filter(|(name, _)| valid_filter_list(&dir.join(name)))
-                    .count();
-                let _ = std::fs::write(dir.join("status"), format!("ready lists={lists}\n"));
+        match load_or_build(&dir) {
+            Ok(engine) => install_engine(&dir, engine),
+            Err(error) => {
+                eprintln!("Oxyd: Werbeblocker nicht geladen: {error}");
+                return;
             }
-            Err(error) => eprintln!("Oxyd: Werbeblocker nicht geladen: {error}"),
+        }
+        if refresh_stale(&dir)
+            && let Ok(engine) = build(&dir)
+        {
+            let fp = lists_fingerprint(&dir);
+            save_engine_cache(&dir, &engine, &fp);
+            install_engine(&dir, engine);
         }
     });
 }
@@ -271,7 +443,7 @@ fn download_temp(file: &Path) -> PathBuf {
 }
 
 fn fetch_missing(dir: &Path) {
-    for (name, url) in SOURCES {
+    for (name, url, _) in SOURCES {
         let file = dir.join(name);
         let lock = match download_lock(&dir.join(format!(".{name}.lock"))) {
             Ok(lock) => lock,
@@ -302,8 +474,10 @@ fn download(url: &str, file: &Path) -> std::io::Result<()> {
             "--location",
             "--proto",
             "=https",
+            "--connect-timeout",
+            "5",
             "--max-time",
-            "90",
+            "60",
             "--output",
         ])
         .arg(&temp)
@@ -336,10 +510,19 @@ fn is_filter_list(path: &Path) -> bool {
         && path.file_name().is_none_or(|name| name != "allow.txt")
 }
 
+fn is_trusted_list(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    SOURCES
+        .iter()
+        .any(|(source_name, _, trusted)| *trusted && *source_name == name)
+}
+
 fn build(dir: &Path) -> Result<Engine, String> {
     let mut set = FilterSet::new(false);
     set.add_filter_list(BOOTSTRAP.to_owned(), ParseOptions::default());
-    // The four sources plus user rules. allow.txt is internal UI state, not
+    // Official sources plus user rules. allow.txt is internal UI state, not
     // an adblock list: a bare hostname there would block third-party requests.
     let mut files = std::fs::read_dir(dir)
         .map(|entries| {
@@ -353,54 +536,354 @@ fn build(dir: &Path) -> Result<Engine, String> {
     files.sort();
     for file in files {
         if let Ok(text) = std::fs::read_to_string(&file) {
-            set.add_filter_list(text, ParseOptions::default());
+            let options = if is_trusted_list(&file) {
+                ParseOptions {
+                    permissions: adblock_resources::TRUSTED_PERMISSION,
+                    ..ParseOptions::default()
+                }
+            } else {
+                ParseOptions::default()
+            };
+            set.add_filter_list(text, options);
         }
     }
-    Ok(Engine::new_with_filter_set(set))
+    let mut engine = Engine::new_with_filter_set(set);
+    engine.use_resources(adblock_resources::builtin_resources());
+    Ok(engine)
 }
 
 /// CEF resource type as the string the filter lists expect.
 pub fn resource_type(kind: cef::ResourceType) -> &'static str {
     use cef::ResourceType;
     match kind {
-        ResourceType::MAIN_FRAME => "main_frame",
-        ResourceType::SUB_FRAME => "sub_frame",
+        ResourceType::MAIN_FRAME | ResourceType::NAVIGATION_PRELOAD_MAIN_FRAME => "main_frame",
+        ResourceType::SUB_FRAME | ResourceType::NAVIGATION_PRELOAD_SUB_FRAME => "sub_frame",
         ResourceType::STYLESHEET => "stylesheet",
         ResourceType::SCRIPT => "script",
-        ResourceType::IMAGE => "image",
+        ResourceType::IMAGE | ResourceType::FAVICON => "image",
         ResourceType::FONT_RESOURCE => "font",
-        ResourceType::OBJECT => "object",
+        ResourceType::OBJECT | ResourceType::PLUGIN_RESOURCE => "object",
         ResourceType::MEDIA => "media",
         ResourceType::XHR => "xmlhttprequest",
         ResourceType::PING => "ping",
         ResourceType::CSP_REPORT => "csp_report",
+        ResourceType::WORKER | ResourceType::SHARED_WORKER | ResourceType::SERVICE_WORKER => {
+            "script"
+        }
         _ => "other",
     }
 }
 
-/// Should this subresource be blocked? Navigations are never blocked here.
-pub fn should_block(url: &str, source: &str, kind: &str) -> bool {
+/// Evaluate a subresource request. Navigations are never blocked here.
+/// Checks `$redirect=` placeholders before plain cancellation so anti-adblock
+/// probes like YouTube's `ad_status.js` receive a clean HTTP 200 stub instead
+/// of a detectable network error.
+pub fn check_request(url: &str, source: &str, kind: &str, method: &str) -> Decision {
     if !enabled() || kind == "main_frame" || !url.starts_with("http") {
-        return false;
+        return Decision::Allow;
     }
     let Some(source_host) = host_of(source) else {
+        return Decision::Allow;
+    };
+    let guard = state().lock().expect("adblock state");
+    if allowed_by(&guard.allowed, &source_host) {
+        return Decision::Allow;
+    }
+    let Some(engine) = guard.engine.as_ref() else {
+        return Decision::Allow;
+    };
+    let owned_method;
+    let req_method = match method {
+        "" | "GET" | "get" => "get",
+        "POST" | "post" => "post",
+        "HEAD" | "head" => "head",
+        "OPTIONS" | "options" => "options",
+        "PUT" | "put" => "put",
+        "DELETE" | "delete" => "delete",
+        "PATCH" | "patch" => "patch",
+        other => {
+            owned_method = other.to_ascii_lowercase();
+            owned_method.as_str()
+        }
+    };
+    let Ok(request) = Request::new(url, source, kind, req_method) else {
+        return Decision::Allow;
+    };
+    let result = engine.check_network_request(&request);
+    if let Some(ref redirect) = result.redirect
+        && redirect.starts_with("data:")
+    {
+        BLOCKED.fetch_add(1, Ordering::Relaxed);
+        return Decision::Redirect(redirect.clone());
+    }
+    if result.should_block() {
+        BLOCKED.fetch_add(1, Ordering::Relaxed);
+        return Decision::Block;
+    }
+    if let Some(rewritten) = result.rewritten_url
+        && rewritten != url
+    {
+        return Decision::Rewrite(rewritten);
+    }
+    Decision::Allow
+}
+
+/// Should this subresource be blocked? Navigations are never blocked here.
+pub fn should_block(url: &str, source: &str, kind: &str) -> bool {
+    matches!(
+        check_request(url, source, kind, "get"),
+        Decision::Block | Decision::Redirect(_)
+    )
+}
+
+/// Parse a `data:<mime>;base64,<payload>` URL produced by `adblock-rust`.
+pub fn parse_data_url(data_url: &str) -> Option<(String, Vec<u8>)> {
+    let rest = data_url.strip_prefix("data:")?;
+    let (meta, payload) = rest.split_once(',')?;
+    let (mime, is_base64) = match meta.strip_suffix(";base64") {
+        Some(m) => (m, true),
+        None => (meta, false),
+    };
+    let mime = if mime.is_empty() {
+        "application/octet-stream".to_owned()
+    } else {
+        mime.split(';').next().unwrap_or(mime).to_owned()
+    };
+    let body = if is_base64 {
+        adblock_resources::decode_base64(payload)?
+    } else {
+        payload.as_bytes().to_vec()
+    };
+    Some((mime, body))
+}
+
+// ---------------------------------------------------------------------------
+// YouTube response stream sanitizer (handles uBO $replace= rules in browser)
+// ---------------------------------------------------------------------------
+
+pub fn is_youtube_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    host == "youtube.com"
+        || host.ends_with(".youtube.com")
+        || host == "youtube-nocookie.com"
+        || host.ends_with(".youtube-nocookie.com")
+}
+
+fn contains_ascii_ci(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.len() > hb.len() {
+        return false;
+    }
+    hb.windows(nb.len()).any(|w| w.eq_ignore_ascii_case(nb))
+}
+
+/// True when the response should pass through the streaming YouTube JSON key
+/// sanitizer (`"adPlacements":`, `"playerAds":`, `"adSlots":`).
+pub fn should_sanitize_youtube_response(url: &str, source: &str, mime_type: &str) -> bool {
+    // Fast path: skip URL parsing and mutex locking for all non-YouTube traffic.
+    if !contains_ascii_ci(url, "youtube") || !enabled() {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(url) else {
         return false;
     };
-    if site_allowed(&source_host) {
+    let Some(host) = parsed.host_str() else {
         return false;
+    };
+    if !is_youtube_host(host) {
+        return false;
+    }
+    let path = parsed.path();
+    let target_path = path == "/watch"
+        || path == "/playlist"
+        || path.starts_with("/youtubei/v1/player")
+        || path.starts_with("/youtubei/v1/get_watch")
+        || path.starts_with("/youtubei/v1/next")
+        || path.starts_with("/youtubei/v1/browse")
+        || path.starts_with("/youtubei/v1/reel/reel_watch_sequence");
+    if !target_path {
+        return false;
+    }
+    if !(mime_type.is_empty()
+        || contains_ascii_ci(mime_type, "json")
+        || contains_ascii_ci(mime_type, "html")
+        || contains_ascii_ci(mime_type, "javascript")
+        || contains_ascii_ci(mime_type, "text/plain"))
+    {
+        return false;
+    }
+    let check_host = host_of(source).unwrap_or_else(|| host.to_ascii_lowercase());
+    !site_allowed(&check_host)
+}
+
+/// Streaming, chunk-boundary-safe, exact-length JSON key sanitizer for YouTube.
+#[derive(Default)]
+pub struct YoutubeStreamSanitizer {
+    carry: Vec<u8>,
+    pending_out: Vec<u8>,
+    pending_pos: usize,
+    pub replacements: u64,
+}
+
+impl YoutubeStreamSanitizer {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn replace_in_place(&mut self, buf: &mut [u8]) {
+        for (needle, repl) in YT_KEY_REPLACEMENTS {
+            debug_assert_eq!(needle.len(), repl.len());
+            if buf.len() < needle.len() {
+                continue;
+            }
+            let mut i = 0;
+            while i + needle.len() <= buf.len() {
+                if &buf[i..i + needle.len()] == needle {
+                    buf[i..i + needle.len()].copy_from_slice(repl);
+                    self.replacements += 1;
+                    i += needle.len();
+                } else {
+                    i += 1;
+                }
+            }
+        }
+    }
+
+    /// Process a chunk (or `None` at EOF) into `out`.
+    /// Returns `(bytes_read_from_input, bytes_written_to_output, done)`.
+    pub fn process(&mut self, input: Option<&[u8]>, out: &mut [u8]) -> (usize, usize, bool) {
+        let mut written = 0;
+
+        // First drain any buffered output left over from a previous call.
+        if self.pending_pos < self.pending_out.len() {
+            let avail = self.pending_out.len() - self.pending_pos;
+            let n = avail.min(out.len());
+            out[..n].copy_from_slice(&self.pending_out[self.pending_pos..self.pending_pos + n]);
+            self.pending_pos += n;
+            written += n;
+            if self.pending_pos >= self.pending_out.len() {
+                self.pending_out.clear();
+                self.pending_pos = 0;
+            } else {
+                return (0, written, false);
+            }
+        }
+
+        match input {
+            Some(chunk) if !chunk.is_empty() => {
+                let mut combined = Vec::with_capacity(self.carry.len() + chunk.len());
+                combined.extend_from_slice(&self.carry);
+                combined.extend_from_slice(chunk);
+                let read = chunk.len();
+
+                self.replace_in_place(&mut combined);
+
+                let hold = (YT_MAX_KEY_LEN - 1).min(combined.len());
+                let emit_len = combined.len() - hold;
+                let emit = &combined[..emit_len];
+                self.carry = combined[emit_len..].to_vec();
+
+                let space = out.len() - written;
+                let n = emit.len().min(space);
+                out[written..written + n].copy_from_slice(&emit[..n]);
+                written += n;
+                if n < emit.len() {
+                    self.pending_out = emit[n..].to_vec();
+                    self.pending_pos = 0;
+                }
+                (read, written, false)
+            }
+            Some(_) => (0, written, false),
+            None => {
+                // EOF: sanitize and flush remaining carry bytes.
+                let mut tail = std::mem::take(&mut self.carry);
+                self.replace_in_place(&mut tail);
+                let space = out.len() - written;
+                let n = tail.len().min(space);
+                out[written..written + n].copy_from_slice(&tail[..n]);
+                written += n;
+                if n < tail.len() {
+                    self.pending_out = tail[n..].to_vec();
+                    self.pending_pos = 0;
+                    (0, written, false)
+                } else {
+                    (0, written, true)
+                }
+            }
+        }
+    }
+}
+
+fn css_rules(selectors: impl IntoIterator<Item = String>) -> String {
+    // Emit one rule per selector so a single unsupported vendor pseudo-class
+    // in a community list cannot invalidate the entire stylesheet.
+    selectors
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| format!("{s}{{display:none!important}}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Site-specific CSS + scriptlets from `adblock-rust` for a URL.
+pub fn url_startup_payload(url: &str) -> Option<(String, String)> {
+    if !enabled() {
+        return None;
+    }
+    let host = host_of(url)?;
+    if site_allowed(&host) {
+        return None;
     }
     let guard = state().lock().expect("adblock state");
-    let Some(engine) = guard.engine.as_ref() else {
-        return false;
-    };
-    let Ok(request) = Request::new(url, source, kind, "get") else {
-        return false;
-    };
-    let blocked = engine.check_network_request(&request).should_block();
-    if blocked {
-        BLOCKED.fetch_add(1, Ordering::Relaxed);
+    let engine = guard.engine.as_ref()?;
+    let resources = engine.url_cosmetic_resources(url);
+    let css = css_rules(resources.hide_selectors);
+    let script = resources.injected_script;
+    if css.is_empty() && script.is_empty() {
+        None
+    } else {
+        Some((css, script))
     }
-    blocked
+}
+
+/// Build the `document_start` script registered via CDP
+/// `Page.addScriptToEvaluateOnNewDocument`. Guarded by hostname so it never
+/// affects an unrelated origin during a fast cross-site navigation.
+pub fn build_document_start_js(url: &str) -> Option<String> {
+    let host = host_of(url)?;
+    let (css, scriptlets) = url_startup_payload(url)?;
+    let base_host = host.trim_start_matches("www.").to_ascii_lowercase();
+    let base_host_json = serde_json::to_string(&base_host).ok()?;
+    let css_json = serde_json::to_string(&css).ok()?;
+    let yt_extra = is_youtube_host(&host);
+    let mut js = format!(
+        "(()=>{{const h=(location.hostname||'').toLowerCase();\
+         const base={base_host_json};\
+         if(h!==base&&!h.endsWith('.'+base))return;\n"
+    );
+    if !scriptlets.is_empty() {
+        js.push_str("try{\n");
+        js.push_str(&scriptlets);
+        js.push_str("\n}catch(_){}\n");
+    }
+    if !css.is_empty() {
+        js.push_str(&format!(
+            "const css={css_json};\
+             const applyCss=()=>{{\
+               let s=document.getElementById('oxyd-cosmetic-static');\
+               if(!s){{s=document.createElement('style');s.id='oxyd-cosmetic-static';\
+                 s.textContent=css;(document.head||document.documentElement)?.appendChild(s);}}\
+             }};\
+             if(document.documentElement)applyCss();\
+             document.addEventListener('DOMContentLoaded',applyCss,{{once:true}});"
+        ));
+        if yt_extra {
+            js.push_str("document.addEventListener('yt-navigate-finish',applyCss);");
+        }
+    }
+    js.push_str("})();");
+    Some(js)
 }
 
 /// CSS that hides leftover ad slots. Generic rules need the page's class and id
@@ -427,8 +910,7 @@ pub fn cosmetic_css(url: &str, classes: &[String], ids: &[String]) -> String {
     if selectors.is_empty() {
         return String::new();
     }
-    let joined = selectors.into_iter().collect::<Vec<_>>().join(",");
-    format!("{joined}{{display:none!important}}")
+    css_rules(selectors)
 }
 
 // ---------------------------------------------------------------------------
@@ -445,23 +927,38 @@ return JSON.stringify([[...c],[...i]]);})()"#;
 
 thread_local! {
     // The Registration must stay alive or CEF drops the observer.
-    static OBSERVERS: std::cell::RefCell<std::collections::BTreeMap<i32, cef::Registration>> =
-        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+    static OBSERVERS: std::cell::RefCell<BTreeMap<i32, cef::Registration>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+    // Last registered Page.addScriptToEvaluateOnNewDocument (host, script_id).
+    static DOC_SCRIPTS: std::cell::RefCell<BTreeMap<i32, (String, String)>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+    // Pre-armed YouTube scriptlet ID so even the very first navigation in a
+    // brand-new tab executes scriptlets at document_start.
+    static YT_SCRIPTS: std::cell::RefCell<BTreeMap<i32, String>> =
+        const { std::cell::RefCell::new(BTreeMap::new()) };
+    static PAGE_ENABLED: std::cell::RefCell<std::collections::BTreeSet<i32>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+enum PendingKind {
+    Cosmetic { browser_id: i32, page: String },
+    DocScriptAdded { browser_id: i32, host: String },
+    YtScriptAdded { browser_id: i32 },
 }
 
 // DevTools results may arrive on a different thread than the request.
-static PENDING: Mutex<Option<std::collections::BTreeMap<i32, String>>> = Mutex::new(None);
+static PENDING: Mutex<Option<BTreeMap<i32, PendingKind>>> = Mutex::new(None);
 
-fn pending(id: i32, page: String) {
+fn pending(id: i32, kind: PendingKind) {
     let mut guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     let map = guard.get_or_insert_with(Default::default);
-    if map.len() > 64 {
+    if map.len() > 128 {
         map.clear();
     }
-    map.insert(id, page);
+    map.insert(id, kind);
 }
 
-fn take_pending(id: i32) -> Option<String> {
+fn take_pending(id: i32) -> Option<PendingKind> {
     let mut guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     guard.as_mut().and_then(|map| map.remove(&id))
 }
@@ -471,25 +968,72 @@ wrap_dev_tools_message_observer! {
     impl DevToolsMessageObserver {
         fn on_dev_tools_method_result(&self, browser: Option<&mut cef::Browser>,
             message_id: i32, success: i32, result: Option<&[u8]>) {
-            let Some(page) = take_pending(message_id) else { return };
+            let Some(kind) = take_pending(message_id) else { return };
             if success == 0 { return }
             let Some(bytes) = result else { return };
             let Ok(message) = serde_json::from_slice::<serde_json::Value>(bytes) else { return };
-            // CEF strips the CDP envelope: the result object arrives directly.
-            let Some(text) = message.pointer("/result/value").and_then(|v| v.as_str()) else { return };
-            let Ok((classes, ids)) = serde_json::from_str::<(Vec<String>, Vec<String>)>(text) else { return };
-            let css = cosmetic_css(&page, &classes, &ids);
-            if css.is_empty() { return }
-            let Some(browser) = browser else { return };
-            let Some(frame) = browser.main_frame() else { return };
-            if CefString::from(&frame.url()).to_string() != page { return }
-            let Ok(css) = serde_json::to_string(&css) else { return };
-            let script = format!(
-                "(()=>{{document.getElementById('oxyd-cosmetic')?.remove();\
-                 const s=document.createElement('style');s.id='oxyd-cosmetic';\
-                 s.textContent={css};(document.head||document.documentElement).appendChild(s);}})()"
-            );
-            frame.execute_java_script(Some(&CefString::from(script.as_str())), Some(&CefString::from("")), 0);
+            match kind {
+                PendingKind::DocScriptAdded { browser_id, host } => {
+                    let Some(identifier) = message.get("identifier").and_then(|v| v.as_str()) else { return };
+                    let old = DOC_SCRIPTS.with(|map| {
+                        map.borrow_mut().insert(browser_id, (host, identifier.to_owned()))
+                    });
+                    if let (Some((_, old_id)), Some(browser)) = (old, browser)
+                        && let Some(host_obj) = browser.host()
+                        && let Some(mut params) = cef::dictionary_value_create()
+                    {
+                        params.set_string(
+                            Some(&CefString::from("identifier")),
+                            Some(&CefString::from(old_id.as_str())),
+                        );
+                        let _ = host_obj.execute_dev_tools_method(
+                            0,
+                            Some(&CefString::from("Page.removeScriptToEvaluateOnNewDocument")),
+                            Some(&mut params),
+                        );
+                    }
+                }
+                PendingKind::YtScriptAdded { browser_id } => {
+                    let Some(identifier) = message.get("identifier").and_then(|v| v.as_str()) else { return };
+                    let old = YT_SCRIPTS.with(|map| {
+                        map.borrow_mut().insert(browser_id, identifier.to_owned())
+                    });
+                    if let (Some(old_id), Some(browser)) = (old, browser)
+                        && let Some(host_obj) = browser.host()
+                        && let Some(mut params) = cef::dictionary_value_create()
+                    {
+                        params.set_string(
+                            Some(&CefString::from("identifier")),
+                            Some(&CefString::from(old_id.as_str())),
+                        );
+                        let _ = host_obj.execute_dev_tools_method(
+                            0,
+                            Some(&CefString::from("Page.removeScriptToEvaluateOnNewDocument")),
+                            Some(&mut params),
+                        );
+                    }
+                }
+                PendingKind::Cosmetic { browser_id: _, page } => {
+                    // CEF strips the CDP envelope: the result object arrives directly.
+                    let Some(text) = message.pointer("/result/value").and_then(|v| v.as_str()) else { return };
+                    let Ok((classes, ids)) = serde_json::from_str::<(Vec<String>, Vec<String>)>(text) else { return };
+                    let css = cosmetic_css(&page, &classes, &ids);
+                    if css.is_empty() { return }
+                    let Some(browser) = browser else { return };
+                    let Some(frame) = browser.main_frame() else { return };
+                    // Compare hosts (not full URLs) so SPA history.replaceState or
+                    // query parameter updates don't silently drop cosmetic styles.
+                    let current = CefString::from(&frame.url()).to_string();
+                    if host_of(&current) != host_of(&page) { return }
+                    let Ok(css) = serde_json::to_string(&css) else { return };
+                    let script = format!(
+                        "(()=>{{document.getElementById('oxyd-cosmetic')?.remove();\
+                         const s=document.createElement('style');s.id='oxyd-cosmetic';\
+                         s.textContent={css};(document.head||document.documentElement)?.appendChild(s);}})()"
+                    );
+                    frame.execute_java_script(Some(&CefString::from(script.as_str())), Some(&CefString::from("")), 0);
+                }
+            }
         }
     }
 }
@@ -509,15 +1053,214 @@ fn observer_for(browser: &mut cef::Browser) -> bool {
     true
 }
 
+fn remove_doc_script(browser: &mut cef::Browser) {
+    let id = browser.identifier();
+    let old = DOC_SCRIPTS.with(|map| map.borrow_mut().remove(&id));
+    if let Some((_, script_id)) = old
+        && let Some(host) = browser.host()
+        && let Some(mut params) = cef::dictionary_value_create()
+    {
+        params.set_string(
+            Some(&CefString::from("identifier")),
+            Some(&CefString::from(script_id.as_str())),
+        );
+        let _ = host.execute_dev_tools_method(
+            0,
+            Some(&CefString::from("Page.removeScriptToEvaluateOnNewDocument")),
+            Some(&mut params),
+        );
+    }
+}
+
+fn remove_yt_script(browser: &mut cef::Browser) {
+    let id = browser.identifier();
+    let old = YT_SCRIPTS.with(|map| map.borrow_mut().remove(&id));
+    if let Some(script_id) = old
+        && let Some(host) = browser.host()
+        && let Some(mut params) = cef::dictionary_value_create()
+    {
+        params.set_string(
+            Some(&CefString::from("identifier")),
+            Some(&CefString::from(script_id.as_str())),
+        );
+        let _ = host.execute_dev_tools_method(
+            0,
+            Some(&CefString::from("Page.removeScriptToEvaluateOnNewDocument")),
+            Some(&mut params),
+        );
+    }
+}
+
+/// Pre-arm the hostname-guarded YouTube `document_start` script on a browser
+/// so even the very first navigation to YouTube runs all scriptlets and
+/// cosmetic rules before inline `<script>` tags execute.
+pub fn prearm_youtube(browser: Option<&mut cef::Browser>) {
+    let Some(browser) = browser else { return };
+    if !enabled() || !ready() || site_allowed("youtube.com") {
+        remove_yt_script(browser);
+        return;
+    }
+    let id = browser.identifier();
+    if YT_SCRIPTS.with(|map| map.borrow().contains_key(&id)) {
+        return;
+    }
+    let Some(source_js) = build_document_start_js("https://www.youtube.com/watch?v=") else {
+        return;
+    };
+    if !observer_for(browser) {
+        return;
+    }
+    let Some(host) = browser.host() else { return };
+    if PAGE_ENABLED.with(|set| set.borrow_mut().insert(id)) {
+        let _ = host.execute_dev_tools_method(0, Some(&CefString::from("Page.enable")), None);
+    }
+    let Some(mut params) = cef::dictionary_value_create() else {
+        return;
+    };
+    params.set_string(
+        Some(&CefString::from("source")),
+        Some(&CefString::from(source_js.as_str())),
+    );
+    let message = host.execute_dev_tools_method(
+        0,
+        Some(&CefString::from("Page.addScriptToEvaluateOnNewDocument")),
+        Some(&mut params),
+    );
+    if message > 0 {
+        pending(message, PendingKind::YtScriptAdded { browser_id: id });
+    }
+}
+
+/// Synchronize registered `document_start` scripts after the user toggles
+/// the shield for `host`.
+pub fn refresh_site_scripts(browser: Option<&mut cef::Browser>, url: &str) {
+    let Some(browser) = browser else { return };
+    if host_of(url).is_some_and(|h| is_youtube_host(&h)) {
+        if site_allowed("youtube.com") {
+            remove_yt_script(browser);
+        } else {
+            prearm_youtube(Some(browser));
+        }
+    }
+    register_doc_script_ui(browser, url);
+}
+
+fn register_doc_script_ui(browser: &mut cef::Browser, url: &str) {
+    if !enabled() || !ready() {
+        remove_doc_script(browser);
+        return;
+    }
+    if !url.starts_with("http") {
+        remove_doc_script(browser);
+        return;
+    }
+    let Some(host_name) = host_of(url) else {
+        return;
+    };
+    if site_allowed(&host_name) {
+        if is_youtube_host(&host_name) {
+            remove_yt_script(browser);
+        }
+        remove_doc_script(browser);
+        return;
+    }
+    if is_youtube_host(&host_name) {
+        prearm_youtube(Some(browser));
+        if host_name == "www.youtube.com" || host_name == "youtube.com" {
+            return;
+        }
+    }
+    let id = browser.identifier();
+    let base_host = host_name.trim_start_matches("www.").to_owned();
+    if DOC_SCRIPTS.with(|map| {
+        map.borrow()
+            .get(&id)
+            .is_some_and(|(existing, _)| *existing == base_host)
+    }) {
+        return;
+    }
+    let Some(source_js) = build_document_start_js(url) else {
+        remove_doc_script(browser);
+        return;
+    };
+    if !observer_for(browser) {
+        return;
+    }
+    let Some(host) = browser.host() else { return };
+    if PAGE_ENABLED.with(|set| set.borrow_mut().insert(id)) {
+        let _ = host.execute_dev_tools_method(0, Some(&CefString::from("Page.enable")), None);
+    }
+    let Some(mut params) = cef::dictionary_value_create() else {
+        return;
+    };
+    params.set_string(
+        Some(&CefString::from("source")),
+        Some(&CefString::from(source_js.as_str())),
+    );
+    let message = host.execute_dev_tools_method(
+        0,
+        Some(&CefString::from("Page.addScriptToEvaluateOnNewDocument")),
+        Some(&mut params),
+    );
+    if message > 0 {
+        pending(
+            message,
+            PendingKind::DocScriptAdded {
+                browser_id: id,
+                host: base_host,
+            },
+        );
+    }
+}
+
+wrap_task! {
+    struct PrepareDocScript {
+        browser: cef::Browser,
+        url: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            let mut browser = self.browser.clone();
+            register_doc_script_ui(&mut browser, &self.url);
+        }
+    }
+}
+
+/// Schedule registration of `document_start` scriptlets and site-specific
+/// cosmetic CSS for a main-frame navigation. Safe to call from any thread
+/// (e.g. `on_before_browse` on the IO thread or `on_load_start` on UI).
+pub fn prepare_document(browser: Option<&mut cef::Browser>, url: &str) {
+    let Some(browser) = browser else { return };
+    if currently_on(ThreadId::UI) != 0 {
+        register_doc_script_ui(browser, url);
+    } else {
+        let mut task = PrepareDocScript::new(browser.clone(), url.to_owned());
+        post_task(ThreadId::UI, Some(&mut task));
+    }
+}
+
 /// Drop the DevTools registration when a browser goes away.
 pub fn forget_browser(id: i32) {
     PAGES.lock().expect("page blocks").remove(&id);
     OBSERVERS.with(|map| {
         map.borrow_mut().remove(&id);
     });
+    DOC_SCRIPTS.with(|map| {
+        map.borrow_mut().remove(&id);
+    });
+    YT_SCRIPTS.with(|map| {
+        map.borrow_mut().remove(&id);
+    });
+    PAGE_ENABLED.with(|set| {
+        set.borrow_mut().remove(&id);
+    });
     let mut guard = PENDING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = guard.as_mut() {
-        map.remove(&id);
+        map.retain(|_, kind| match kind {
+            PendingKind::Cosmetic { browser_id, .. }
+            | PendingKind::DocScriptAdded { browser_id, .. }
+            | PendingKind::YtScriptAdded { browser_id } => *browser_id != id,
+        });
     }
 }
 
@@ -535,6 +1278,8 @@ pub fn inject_cosmetic(browser: Option<&mut cef::Browser>, frame: Option<&mut ce
         return;
     }
     let Some(browser) = browser else { return };
+    // Ensure document_start scriptlets are armed for subsequent reloads / SPA.
+    register_doc_script_ui(browser, &page);
     if !observer_for(browser) {
         return;
     }
@@ -554,7 +1299,13 @@ pub fn inject_cosmetic(browser: Option<&mut cef::Browser>, frame: Option<&mut ce
         Some(&mut params),
     );
     if message > 0 {
-        pending(message, page);
+        pending(
+            message,
+            PendingKind::Cosmetic {
+                browser_id: browser.identifier(),
+                page,
+            },
+        );
     }
 }
 
@@ -712,5 +1463,190 @@ mod tests {
             "allow.txt wurde als Blockierliste geladen"
         );
         assert!(advertisement_blocked, "custom.txt wurde nicht geladen");
+    }
+
+    #[test]
+    fn youtube_stream_sanitizer_handles_split_chunks_and_preserves_length() {
+        let input = br#"{"videoDetails":{"title":"ok"},"adPlacements":[{"a":1}],"playerAds":[{"b":2}],"adSlots":[{"c":3}]}"#;
+        let mut sanitizer = YoutubeStreamSanitizer::new();
+        let mut output = Vec::new();
+        let mut buf = [0u8; 7];
+        for chunk in input.chunks(5) {
+            let (read, written, done) = sanitizer.process(Some(chunk), &mut buf);
+            assert_eq!(read, chunk.len());
+            assert!(!done);
+            output.extend_from_slice(&buf[..written]);
+            // Drain any pending bytes that didn't fit in the tiny 7-byte buffer.
+            loop {
+                let (r, w, d) = sanitizer.process(Some(b""), &mut buf);
+                assert_eq!(r, 0);
+                assert!(!d);
+                if w == 0 {
+                    break;
+                }
+                output.extend_from_slice(&buf[..w]);
+            }
+        }
+        loop {
+            let (_, written, done) = sanitizer.process(None, &mut buf);
+            output.extend_from_slice(&buf[..written]);
+            if done {
+                break;
+            }
+        }
+        assert_eq!(output.len(), input.len());
+        let text = std::str::from_utf8(&output).unwrap();
+        assert!(!text.contains("\"adPlacements\":"));
+        assert!(!text.contains("\"playerAds\":"));
+        assert!(!text.contains("\"adSlots\":"));
+        assert!(text.contains("\"noPlacements\":"));
+        assert!(text.contains("\"noPlayAds\":"));
+        assert!(text.contains("\"noSlots\":"));
+        assert!(text.contains("\"title\":\"ok\""));
+        assert_eq!(sanitizer.replacements, 3);
+        let parsed: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(parsed["videoDetails"]["title"], "ok");
+    }
+
+    #[test]
+    fn parse_data_url_decodes_base64_and_mime() {
+        let (mime, body) = parse_data_url("data:application/javascript;base64,KCgpPT57fSkoKTs=").unwrap();
+        assert_eq!(mime, "application/javascript");
+        assert_eq!(body, b"(()=>{})();");
+    }
+
+    #[test]
+    fn trusted_permission_applies_only_to_official_trusted_lists() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oxyd-trust-test-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("ubo-quick-fixes.txt"),
+            "www.youtube.com##+js(trusted-rpfr, '\"adPlacements\"', '\"no_ads\"', player?)\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("custom.txt"),
+            "untrusted.example##+js(trusted-rpfr, 'a', 'b', c)\n",
+        )
+        .unwrap();
+        let engine = build(&dir).unwrap();
+        let yt = engine.url_cosmetic_resources("https://www.youtube.com/watch?v=abc");
+        let untrusted = engine.url_cosmetic_resources("https://untrusted.example/");
+        std::fs::remove_dir_all(dir).unwrap();
+        assert!(
+            yt.injected_script.contains("oxydTrustedRpfr"),
+            "trusted scriptlet missing for YouTube: {}",
+            yt.injected_script
+        );
+        assert!(
+            !untrusted.injected_script.contains("oxydTrustedRpfr"),
+            "untrusted list must not invoke trusted scriptlets"
+        );
+    }
+
+    #[test]
+    fn redirect_rule_resolves_to_noopjs_data_url() {
+        let mut set = FilterSet::new(false);
+        set.add_filter_list(
+            "||static.doubleclick.net/instream/ad_status.js$script,redirect=noopjs\n".to_owned(),
+            ParseOptions::default(),
+        );
+        let mut engine = Engine::new_with_filter_set(set);
+        engine.use_resources(adblock_resources::builtin_resources());
+        let req = Request::new(
+            "https://static.doubleclick.net/instream/ad_status.js",
+            "https://www.youtube.com/watch?v=abc",
+            "script",
+            "get",
+        )
+        .unwrap();
+        let result = engine.check_network_request(&req);
+        assert!(
+            result
+                .redirect
+                .as_deref()
+                .is_some_and(|r| r.starts_with("data:application/javascript;base64,")),
+            "expected noopjs redirect, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn engine_cache_round_trip_and_fingerprint_invalidation() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("oxyd-engine-cache-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("custom.txt"), "/cached-ad.js\n").unwrap();
+        let fp1 = lists_fingerprint(&dir);
+        let engine = load_or_build(&dir).unwrap();
+        assert!(dir.join(ENGINE_CACHE).is_file());
+        assert!(dir.join(ENGINE_FINGERPRINT).is_file());
+        drop(engine);
+
+        // Second load deserializes from engine.dat and still blocks.
+        let cached = load_or_build(&dir).unwrap();
+        let req = Request::new(
+            "https://cdn.example/cached-ad.js",
+            "https://example.com/",
+            "script",
+            "get",
+        )
+        .unwrap();
+        assert!(cached.check_network_request(&req).should_block());
+
+        // Modifying a list changes the fingerprint.
+        std::fs::write(dir.join("custom.txt"), "/cached-ad.js\n/another-ad.js\n").unwrap();
+        let fp2 = lists_fingerprint(&dir);
+        assert_ne!(fp1, fp2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn css_rules_are_isolated_per_selector() {
+        let css = css_rules([".ad-slot".to_owned(), "#player-ads".to_owned()]);
+        assert_eq!(
+            css,
+            ".ad-slot{display:none!important}\n#player-ads{display:none!important}"
+        );
+    }
+
+    #[test]
+    fn youtube_response_sanitization_targets_only_api_and_watch_pages() {
+        state().lock().unwrap().allowed.clear();
+        assert!(should_sanitize_youtube_response(
+            "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",
+            "https://www.youtube.com/watch?v=123",
+            "application/json"
+        ));
+        assert!(should_sanitize_youtube_response(
+            "https://www.youtube.com/watch?v=123",
+            "https://www.youtube.com/",
+            "text/html"
+        ));
+        assert!(!should_sanitize_youtube_response(
+            "https://rr1---sn-abc.googlevideo.com/videoplayback?id=123",
+            "https://www.youtube.com/watch?v=123",
+            "video/mp4"
+        ));
+        assert!(!should_sanitize_youtube_response(
+            "https://www.youtube.com/youtubei/v1/player",
+            "https://www.youtube.com/",
+            "image/png"
+        ));
+        assert!(!should_sanitize_youtube_response(
+            "https://example.com/youtubei/v1/player",
+            "https://example.com/",
+            "application/json"
+        ));
     }
 }

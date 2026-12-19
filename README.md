@@ -333,8 +333,10 @@ Kosmetische Filter (leere Werbeplätze ausblenden) laufen über einen kurzen
 DevTools-Austausch mit dem Renderer: Oxyd holt Klassen- und ID-Namen der Seite,
 fragt die Engine und injiziert ein Stylesheet.
 
-Grenzen gegenüber dem großen uBlock Origin: keine Scriptlets, keine
-`$redirect`-Regeln (Platzhalterbilder), keine dynamische Filter-UI pro Seite.
+Grenzen gegenüber dem großen uBlock Origin: keine dynamische Filter-UI pro
+Seite; Scriptlets, `$redirect`-Platzhalter, uAssets-Listen und die
+Streaming-Filterung für YouTube-Antworten (`/watch`, `/playlist`,
+`/youtubei/v1/*`) sind eingebaut.
 Das sind Funktionen, die eine Erweiterung mit eigenem Prozess brauchen.
 Netzwerk- und kosmetische Filter der Listen wirken vollständig. Aktualisierung
 über `python3 scripts/update.py --apply` beziehungsweise den täglichen Timer;

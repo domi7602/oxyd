@@ -3,6 +3,7 @@
 use cef::*;
 
 pub mod adblock;
+pub mod adblock_resources;
 pub mod chrome;
 #[cfg(unix)]
 pub mod control;

@@ -131,6 +131,11 @@ FILTER_SOURCES = {
     'easyprivacy.txt': 'https://easylist.to/easylist/easyprivacy.txt',
     'badware.txt': 'https://ublockorigin.github.io/uAssets/filters/badware.txt',
     'pgl.txt': 'https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext',
+    'ubo-filters.txt': 'https://ublockorigin.github.io/uAssets/filters/filters.txt',
+    'ubo-quick-fixes.txt': 'https://ublockorigin.github.io/uAssets/filters/quick-fixes.txt',
+    'ubo-privacy.txt': 'https://ublockorigin.github.io/uAssets/filters/privacy.txt',
+    'ubo-unbreak.txt': 'https://ublockorigin.github.io/uAssets/filters/unbreak.txt',
+    'ubo-filters-general.txt': 'https://ublockorigin.github.io/uAssets/filters/filters-general.txt',
 }
 
 
