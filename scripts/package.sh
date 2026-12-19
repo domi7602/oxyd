@@ -96,6 +96,9 @@ cat >"$pkg/DEBIAN/postinst" <<'POSTINST'
 set -e
 # Chromium braucht den Sandbox-Helfer mit setuid-Bit.
 chmod 4755 /usr/lib/oxyd/chrome-sandbox 2>/dev/null || true
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t -q /usr/share/icons/hicolor || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q || true
 fi
@@ -104,6 +107,9 @@ POSTINST
 cat >"$pkg/DEBIAN/postrm" <<'POSTRM'
 #!/bin/sh
 set -e
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -f -t -q /usr/share/icons/hicolor || true
+fi
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q || true
 fi
