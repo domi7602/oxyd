@@ -104,6 +104,43 @@ jobs:
           path: .cef
           key: cef-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
+      - name: CEF für Windows herunterladen
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path ".cef" | Out-Null
+          $existing = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($existing) {
+            Write-Host "CEF bereits im Cache: $($existing.DirectoryName)"
+            exit 0
+          }
+          $toml = Get-Content "oxyd\Cargo.toml" -Raw
+          if ($toml -match 'cef\s*=\s*\{\s*version\s*=\s*"[^"]+\+([0-9]+\.[0-9]+\.[0-9]+)"') {
+            $cefVer = $Matches[1]
+          } else {
+            throw "CEF-Version in oxyd/Cargo.toml nicht gefunden"
+          }
+          Write-Host "Lade CEF $cefVer fuer windows64 vom Spotify-CDN..."
+          $index = Invoke-RestMethod -Uri "https://cef-builds.spotifycdn.com/index.json"
+          $entry = $index.windows64.versions | Where-Object { $_.cef_version -like "$cefVer+*" } | Select-Object -First 1
+          if (-not $entry) {
+            $major = ($cefVer -split '\.')[0]
+            $entry = $index.windows64.versions | Where-Object { $_.cef_version -like "$major.*" -and $_.channel -eq "stable" } | Select-Object -First 1
+          }
+          if (-not $entry) { throw "Kein windows64-Build fuer CEF $cefVer gefunden" }
+          $file = $entry.files | Where-Object { $_.type -eq "minimal" } | Select-Object -First 1
+          if (-not $file) { throw "Kein minimal-Archiv fuer $($entry.cef_version) gefunden" }
+          $url = "https://cef-builds.spotifycdn.com/$($file.name)"
+          $archive = Join-Path ".cef" $file.name
+          Write-Host "Download: $url"
+          curl.exe -fsSL -o $archive $url
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          tar.exe -xf $archive -C ".cef"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Remove-Item $archive -Force
+          $found = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" | Select-Object -First 1
+          if (-not $found) { throw "libcef.dll nach dem Entpacken nicht gefunden" }
+          Write-Host "Entpackt: $($found.DirectoryName)"
+
       - name: Version bestimmen
         id: version
         shell: pwsh
@@ -122,25 +159,20 @@ jobs:
       - name: Bauen (ohne Linux-Sandbox/X11)
         shell: pwsh
         run: |
-          $env:CEF_PATH = Join-Path $PWD ".cef"
-          New-Item -ItemType Directory -Force -Path $env:CEF_PATH | Out-Null
-          cargo build --release --no-default-features -p oxyd --verbose 2>&1 | Tee-Object -Variable buildLog
-          $buildLog | Select-String -Pattern "CEF_PATH|cef_dir|libcef|download" | Select-Object -First 40
+          $lib = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" | Select-Object -First 1
+          if (-not $lib) { throw "libcef.dll fehlt unter .cef" }
+          # CEF_PATH zeigt auf das CEF-Wurzelverzeichnis (mit Release/ und Resources/).
+          $cefRoot = Split-Path $lib.DirectoryName -Parent
+          $env:CEF_PATH = $cefRoot
+          Write-Host "CEF_PATH=$cefRoot"
+          cargo build --release --no-default-features -p oxyd
           cargo build --release -p oxyd-cli
 
       - name: Bundle zusammenstellen
         shell: pwsh
         run: |
-          $found = Get-ChildItem -Path $PWD -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $found) {
-            Write-Host "libcef.dll nicht unter $PWD gefunden. Suche in CARGO_HOME und LOCALAPPDATA..."
-            Get-ChildItem -Path $env:CARGO_HOME, $env:LOCALAPPDATA -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
-            Write-Host "Inhalt von target\release\build\cef-dll-sys*:"
-            Get-ChildItem -Path "target\release\build" -Filter "cef-dll-sys*" -ErrorAction SilentlyContinue | ForEach-Object {
-              Get-ChildItem -Path $_.FullName -Recurse -Depth 2 | Select-Object -ExpandProperty FullName
-            }
-            throw "libcef.dll nicht gefunden"
-          }
+          $found = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" | Select-Object -First 1
+          if (-not $found) { throw "libcef.dll nicht gefunden" }
           $cef = $found.DirectoryName
           Write-Host "CEF: $cef"
           New-Item -ItemType Directory -Force -Path "stage", "dist" | Out-Null
