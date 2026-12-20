@@ -124,30 +124,24 @@ jobs:
         run: |
           $env:CEF_PATH = Join-Path $PWD ".cef"
           New-Item -ItemType Directory -Force -Path $env:CEF_PATH | Out-Null
-          $existing = Get-ChildItem -Path $env:CEF_PATH -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if (-not $existing) {
-            cargo clean --release -p cef-dll-sys
-          }
-          cargo build --release --no-default-features -p oxyd
+          cargo build --release --no-default-features -p oxyd --verbose 2>&1 | Tee-Object -Variable buildLog
+          $buildLog | Select-String -Pattern "CEF_PATH|cef_dir|libcef|download" | Select-Object -First 40
           cargo build --release -p oxyd-cli
 
       - name: Bundle zusammenstellen
         shell: pwsh
         run: |
-          $cef = $null
-          foreach ($root in @(".cef", "target\release")) {
-            if (Test-Path $root) {
-              $found = Get-ChildItem -Path $root -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-              if ($found) { $cef = $found.DirectoryName; break }
+          $found = Get-ChildItem -Path $PWD -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if (-not $found) {
+            Write-Host "libcef.dll nicht unter $PWD gefunden. Suche in CARGO_HOME und LOCALAPPDATA..."
+            Get-ChildItem -Path $env:CARGO_HOME, $env:LOCALAPPDATA -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+            Write-Host "Inhalt von target\release\build\cef-dll-sys*:"
+            Get-ChildItem -Path "target\release\build" -Filter "cef-dll-sys*" -ErrorAction SilentlyContinue | ForEach-Object {
+              Get-ChildItem -Path $_.FullName -Recurse -Depth 2 | Select-Object -ExpandProperty FullName
             }
-          }
-          if (-not $cef) {
-            Write-Host "Inhalt von .cef:"
-            if (Test-Path ".cef") { Get-ChildItem -Path ".cef" -Recurse -Depth 3 | Select-Object -ExpandProperty FullName }
-            Write-Host "DLLs in target\release:"
-            Get-ChildItem -Path "target\release" -Filter "*.dll" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
             throw "libcef.dll nicht gefunden"
           }
+          $cef = $found.DirectoryName
           Write-Host "CEF: $cef"
           New-Item -ItemType Directory -Force -Path "stage", "dist" | Out-Null
           Copy-Item -Path "$cef\*" -Destination "stage\" -Recurse -Force -Exclude "include", "cmake", "libcef_dll", "Debug", "tests", "*.lib", "*.pdb"
