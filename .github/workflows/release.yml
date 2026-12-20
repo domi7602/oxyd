@@ -166,7 +166,9 @@ jobs:
           $env:CEF_PATH = $cefRoot
           Write-Host "CEF_PATH=$cefRoot"
           cargo build --release --no-default-features -p oxyd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release -p oxyd-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Bundle zusammenstellen
         shell: pwsh
