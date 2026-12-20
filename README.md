@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/domi7602/oxyd/actions/workflows/ci.yml/badge.svg)](https://github.com/domi7602/oxyd/actions/workflows/ci.yml)
 
-Ein eigener Browser für Linux: Rust, CEF und Chromium 158.
+Ein eigener Browser für Linux (und Windows x64 Beta): Rust, CEF und Chromium 158.
 
 - **Werbeblocker eingebaut** – Brave's `adblock-rust` im Browserprozess, keine Erweiterung
 - **Arbeitsbereiche und Recherche** – Tab-Gruppen lokal speichern und Zitate mit Quellenangabe als Markdown exportieren
@@ -34,6 +34,27 @@ Sandbox-Helfer und legt einen Menüeintrag an. Deinstallieren mit
 `sudo apt remove oxyd`; das Profil unter `~/.local/share/oxyd` bleibt erhalten.
 Der Tor-Modus sucht `tor` im PATH oder unter `~/.local/share/oxyd/runtime`
 (`Recommends: tor`).
+
+## Installieren (Windows x64, Beta)
+
+Unter [Releases](https://github.com/domi7602/oxyd/releases) stehen zwei
+Windows-Varianten bereit:
+
+- **`oxyd_<version>_win64_setup.exe`** – Installer für den aktuellen Benutzer
+  (ohne Admin-Rechte), legt auf Wunsch eine Desktop-Verknüpfung und einen
+  Deinstallations-Eintrag an.
+- **`oxyd_<version>_win64_portable.zip`** – einfach entpacken und `oxyd.exe`
+  starten.
+
+> **Hinweis (Beta & SmartScreen):** Die Windows-Builds werden automatisch in
+> der CI erstellt, sind aber aktuell noch nicht manuell auf einem echten
+> Windows-PC getestet und nicht code-signiert. Beim ersten Start kann deshalb
+> eine **Windows SmartScreen**-Warnung erscheinen (*„Weitere Informationen“* →
+> *„Trotzdem ausführen“*). Einige Funktionen sind unter Windows noch in Arbeit
+> (z. B. Dialoge ohne `zenity`, `oxyd-cli`-Steuerung über Loopback-IPC,
+> Systemthema über die Windows-Registry und `tor.exe`).
+
+Die Profildaten liegen unter `%APPDATA%\Oxyd` bzw. `%LOCALAPPDATA%\Oxyd`.
 
 ## Setup
 

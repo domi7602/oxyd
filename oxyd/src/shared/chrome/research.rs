@@ -56,8 +56,12 @@ thread_local! {
     static LOOP_STATE: RefCell<BTreeMap<i32, (String, bool)>> = const { RefCell::new(BTreeMap::new()) };
 }
 
-pub(crate) fn forget(id: i32) {
+fn forget_pending(id: i32) {
     PENDING.with_borrow_mut(|pending| pending.remove(&id));
+}
+
+pub(crate) fn forget(id: i32) {
+    forget_pending(id);
     LOOP_STATE.with_borrow_mut(|loops| loops.remove(&id));
 }
 
@@ -185,7 +189,14 @@ wrap_context_menu_handler! {
                     1
                 }
                 MEDIA_MUTE => {
-                    run_video_js(frame, "v.muted=!v.muted;");
+                    if let Some(host) = browser.host()
+                        && host.is_audio_muted() != 0
+                    {
+                        host.set_audio_muted(0);
+                        run_video_js(frame, "v.muted=false;");
+                    } else {
+                        run_video_js(frame, "v.muted=!v.muted;");
+                    }
                     1
                 }
                 MEDIA_LOOP => {
@@ -297,7 +308,7 @@ wrap_dev_tools_message_observer! {
             } else {
                 "Seite nicht mehr verfügbar.".into()
             };
-            forget(id);
+            forget_pending(id);
             show(id, text);
         }
     }

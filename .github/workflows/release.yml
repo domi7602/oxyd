@@ -188,6 +188,45 @@ jobs:
           Copy-Item "target\release\oxyd-cli.exe" "stage\oxyd-cli.exe" -Force
           Copy-Item "LICENSE" "stage\LICENSE" -Force
 
+      - name: Headless-Smoke-Test
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          & "stage\oxyd-cli.exe" --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "oxyd-cli.exe --help fehlgeschlagen (Exit $LASTEXITCODE)" }
+          $env:OXYD_HEADLESS = "1"
+          $env:OXYD_AGENT_PORT = "9222"
+          $env:OXYD_VIEWPORT = "1280x800"
+          $proc = Start-Process -FilePath "$PWD\stage\oxyd.exe" `
+            -ArgumentList "--url=about:blank" `
+            -WorkingDirectory "$PWD\stage" `
+            -PassThru
+          try {
+            $ready = $false
+            for ($i = 0; $i -lt 40; $i++) {
+              if ($proc.HasExited) {
+                throw "oxyd.exe wurde vorzeitig beendet (Exit $($proc.ExitCode))"
+              }
+              try {
+                $ver = Invoke-RestMethod -Uri "http://127.0.0.1:9222/json/version" -TimeoutSec 2
+                Write-Host "CDP antwortet: $($ver.Browser)"
+                $ready = $true
+                break
+              } catch {
+                Start-Sleep -Milliseconds 500
+              }
+            }
+            if (-not $ready) {
+              throw "Timeout beim Warten auf CDP unter http://127.0.0.1:9222/json/version"
+            }
+          } finally {
+            if (-not $proc.HasExited) {
+              taskkill.exe /F /T /PID $proc.Id *> $null
+            }
+            Get-Process -Name "oxyd", "oxyd_helper" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 1
+          }
+
       - name: Portable ZIP erstellen
         shell: pwsh
         run: |

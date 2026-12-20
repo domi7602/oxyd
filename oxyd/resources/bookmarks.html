@@ -25,10 +25,19 @@
   .bookmark svg { color:var(--muted) }
   .bookmark:hover svg { color:var(--accent) }
   .bookmark img { width:15px; height:15px; flex:none; pointer-events:none }
-  .bookmark .title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .bookmark .title, .folder .title { overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .folder {
+    flex:none; display:flex; align-items:center; gap:7px; max-width:200px;
+    height:26px; padding:0 9px; border:0; border-radius:7px; background:transparent;
+    color:var(--fg); font:inherit; cursor:default; outline:none;
+  }
+  .folder:hover, .folder:focus-visible { background:var(--hover) }
+  .folder:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
+  .folder svg { color:var(--muted) }
+  .folder:hover svg { color:var(--accent) }
   .hint { flex:none; display:flex; align-items:center; gap:6px; padding:0 9px; pointer-events:none }
   .hint kbd { font:500 11px system-ui; border:1px solid var(--line); padding:1px 5px; border-radius:5px }
-  #bar:not(.dragover) .bookmark + .hint { display:none }
+  #bar:not(.dragover) :is(.bookmark, .folder) + .hint { display:none }
   #bar.dragover .hint { color:var(--accent) }
   #progress { position:fixed; inset:auto 0 0; height:2px; background:var(--accent);
     pointer-events:none; transform-origin:left; transform:scaleX(0) }
@@ -46,6 +55,7 @@
     progress.style.transform = `scaleX(${percent / 100})`;
   };
   const icon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4z"/></svg>';
+  const folderIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
   const addIcon = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4z"/><path d="M12 8v6M9 11h6"/></svg>';
 
   function showIcon(link, src) {
@@ -70,8 +80,25 @@
   window.renderBookmarks = (bookmarks, cool = false) => {
     document.documentElement.classList.toggle('cool', cool);
     bar.replaceChildren();
+    const seenFolders = new Set();
     for (let i = 0; i < bookmarks.length; i++) {
-      const [title, url, favicon] = bookmarks[i];
+      const [title, url, favicon, folder] = bookmarks[i];
+      if (folder) {
+        if (seenFolders.has(folder)) continue;
+        seenFolders.add(folder);
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'folder';
+        btn.dataset.folder = folder;
+        btn.title = folder;
+        btn.innerHTML = folderIcon;
+        const label = document.createElement('span');
+        label.className = 'title';
+        label.textContent = folder;
+        btn.append(label);
+        bar.append(btn);
+        continue;
+      }
       const link = document.createElement('a');
       link.className = 'bookmark';
       link.href = url;
@@ -104,6 +131,17 @@
   }
 
   bar.addEventListener('click', event => {
+    const folderBtn = event.target.closest('.folder');
+    if (folderBtn && event.button === 0) {
+      event.preventDefault();
+      const rect = folderBtn.getBoundingClientRect();
+      send('folder', {
+        name: folderBtn.dataset.folder,
+        x: Math.round(rect.left),
+        y: Math.round(rect.bottom),
+      });
+      return;
+    }
     const link = event.target.closest('.bookmark');
     if (!link || event.button !== 0) return;
     event.preventDefault();

@@ -62,29 +62,93 @@ pub(super) fn load_folders() -> HashMap<String, String> {
     serde_json::from_slice(&bytes).unwrap_or_default()
 }
 
-fn save_folders(map: &HashMap<String, String>) -> io::Result<()> {
+fn folders_lock_path() -> io::Result<std::path::PathBuf> {
+    Preferences::path()
+        .map(|p| p.with_extension("bookmark-folders.lock"))
+        .ok_or_else(|| io::Error::other("HOME fehlt"))
+}
+
+fn mutate_folders(edit: impl FnOnce(&mut HashMap<String, String>) -> bool) -> io::Result<bool> {
     let path = folders_path()?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(folders_lock_path()?)?;
+    lock.lock()?;
+    let mut map = load_folders();
+    if !edit(&mut map) {
+        return Ok(false);
+    }
     let tmp = path.with_extension("bookmark-folders.tmp");
-    let data = serde_json::to_vec(map)?;
+    let data = serde_json::to_vec(&map)?;
     std::fs::write(&tmp, data)?;
     std::fs::rename(tmp, path)?;
-    Ok(())
+    Ok(true)
 }
 
 pub(super) fn set_folder(url: &str, folder: &str) {
-    let mut map = load_folders();
-    let trimmed = folder.trim();
-    if trimmed.is_empty() {
-        map.remove(url);
-    } else {
-        map.insert(url.to_owned(), trimmed.chars().take(64).collect());
+    if !super::pages::persistent() {
+        return;
     }
-    if let Err(e) = save_folders(&map) {
+    let trimmed = folder.trim();
+    if let Err(e) = mutate_folders(|map| {
+        if trimmed.is_empty() {
+            map.remove(url).is_some()
+        } else {
+            let value: String = trimmed.chars().take(64).collect();
+            map.insert(url.to_owned(), value.clone()).as_deref() != Some(value.as_str())
+        }
+    }) {
         eprintln!("Oxyd: Lesezeichen-Ordner: {e}");
     }
+}
+
+fn cleanup_folder_key(map: &mut HashMap<String, String>, old_url: &str, new_url: Option<&str>) -> bool {
+    let Some(folder) = map.remove(old_url) else {
+        return false;
+    };
+    if let Some(new_url) = new_url
+        && !new_url.is_empty()
+    {
+        map.insert(new_url.to_owned(), folder);
+    }
+    true
+}
+
+fn update_folder_key(old_url: &str, new_url: Option<&str>) {
+    if !super::pages::persistent() {
+        return;
+    }
+    if let Err(e) = mutate_folders(|map| cleanup_folder_key(map, old_url, new_url)) {
+        eprintln!("Oxyd: Lesezeichen-Ordner: {e}");
+    }
+}
+
+fn refresh_all_bars() {
+    let current = super::CURRENT.get();
+    let bars = super::WINDOWS.with_borrow_mut(|windows| {
+        windows
+            .iter_mut()
+            .filter_map(|(&id, ui)| {
+                if id == current {
+                    Some((id, ui.bookmarks.clone()))
+                } else {
+                    ui.bookmarks.dirty = true;
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+    });
+    for (id, bar) in bars {
+        super::in_window(id, || {
+            bar.rebuild();
+        });
+    }
+    super::pages::refresh_all();
 }
 
 fn escape_html(s: &str) -> String {
@@ -285,21 +349,28 @@ wrap_task! {
     }
     impl Task {
         fn execute(&self) {
-            let mut folders = load_folders();
             let items = self.items.clone();
+            let mut folders_to_set = Vec::new();
             let _ = change(|entries| {
                 for (title, url, folder) in items {
                     if !entries.iter().any(|(_, existing)| existing == &url) {
                         entries.push((title, url.clone()));
                     }
                     if let Some(name) = folder {
-                        folders.insert(url, name);
+                        folders_to_set.push((url, name));
                     }
                 }
             });
-            let _ = save_folders(&folders);
+            if !folders_to_set.is_empty() {
+                let _ = mutate_folders(|folders| {
+                    for (url, name) in folders_to_set {
+                        folders.insert(url, name);
+                    }
+                    true
+                });
+            }
             super::in_window(self.window_id, || {
-                super::pages::refresh_all();
+                refresh_all_bars();
             });
         }
     }
@@ -511,10 +582,22 @@ impl Bar {
         let Some(frame) = self.view.browser().and_then(|b| b.main_frame()) else {
             return;
         };
+        let folders = if super::pages::persistent() {
+            load_folders()
+        } else {
+            HashMap::new()
+        };
         let entries = self
             .entries
             .iter()
-            .map(|(title, url)| (title, url, super::tabs::cached_icon(url)))
+            .map(|(title, url)| {
+                let folder = folders
+                    .get(url)
+                    .map(String::as_str)
+                    .unwrap_or("")
+                    .to_owned();
+                (title, url, super::tabs::cached_icon(url), folder)
+            })
             .collect::<Vec<_>>();
         let cool = PREFS.with_borrow(|p| p.cool);
         let script = format!(
@@ -663,6 +746,7 @@ fn current_title() -> String {
 }
 
 fn save(url: String, title: String, remove: bool) {
+    let removed_url = remove.then(|| url.clone());
     if let Err(e) = change(|entries| {
         if remove {
             entries.retain(|(_, link)| link != &url);
@@ -676,6 +760,8 @@ fn save(url: String, title: String, remove: bool) {
         }
     }) {
         eprintln!("Lesezeichen: {e}");
+    } else if let Some(old) = removed_url {
+        update_folder_key(&old, None);
     }
 }
 
@@ -701,6 +787,7 @@ enum BookmarkAction {
     Open(usize),
     New(usize),
     Context { index: usize, x: i32, y: i32 },
+    Folder { name: String, x: i32, y: i32 },
     Rename { index: usize, title: String },
     Edit { index: usize, url: String },
     Delete(usize),
@@ -720,6 +807,11 @@ fn parse_action(raw: &str) -> Option<BookmarkAction> {
         "new" => Some(BookmarkAction::New(index()?)),
         "context" => Some(BookmarkAction::Context {
             index: index()?,
+            x: params.get("x")?.parse().ok()?,
+            y: params.get("y")?.parse().ok()?,
+        }),
+        "folder" => Some(BookmarkAction::Folder {
+            name: params.get("name")?.clone(),
             x: params.get("x")?.parse().ok()?,
             y: params.get("y")?.parse().ok()?,
         }),
@@ -760,6 +852,9 @@ fn handle_action(window_id: i32, action: &BookmarkAction) {
         BookmarkAction::Context { index, x, y } => {
             show_context_menu(window_id, *index, *x, *y);
         }
+        BookmarkAction::Folder { name, x, y } => {
+            show_folder_menu(window_id, name, *x, *y);
+        }
         BookmarkAction::Rename { index, title } => {
             let title = title.trim().to_string();
             if title.is_empty() {
@@ -781,21 +876,31 @@ fn handle_action(window_id: i32, action: &BookmarkAction) {
                 return;
             };
             let url = parsed.to_string();
+            let mut old_url = None;
             if let Err(e) = change(|items| {
                 if let Some(item) = items.get_mut(*index) {
+                    if item.1 != url {
+                        old_url = Some(item.1.clone());
+                    }
                     item.1 = url.clone();
                 }
             }) {
                 eprintln!("Lesezeichen: {e}");
+            } else if let Some(old) = old_url {
+                update_folder_key(&old, Some(&url));
+                refresh_all_bars();
             }
         }
         BookmarkAction::Delete(index) => {
+            let mut removed_url = None;
             if let Err(e) = change(|items| {
                 if *index < items.len() {
-                    items.remove(*index);
+                    removed_url = Some(items.remove(*index).1);
                 }
             }) {
                 eprintln!("Lesezeichen: {e}");
+            } else if let Some(old) = removed_url {
+                update_folder_key(&old, None);
             }
         }
         BookmarkAction::Add { url, title } => {
@@ -913,7 +1018,100 @@ fn copy_url(window_id: i32, index: usize) {
     });
 }
 
+fn show_folder_menu(window_id: i32, folder_name: &str, x: i32, y: i32) {
+    if !super::pages::persistent() {
+        return;
+    }
+    super::in_window(window_id, || {
+        let Some(origin) =
+            UI.with_borrow(|ui| ui.as_ref().map(|ui| ui.bookmarks.view.bounds_in_screen()))
+        else {
+            return;
+        };
+        let Some(window) = active().and_then(|view| view.window()) else {
+            return;
+        };
+        let folders = load_folders();
+        let members: Vec<(usize, String, String)> = UI
+            .with_borrow(|ui| {
+                let ui = ui.as_ref()?;
+                Some(
+                    ui.bookmarks
+                        .entries
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, url))| {
+                            folders.get(url).map(String::as_str) == Some(folder_name)
+                        })
+                        .map(|(i, (title, url))| (i, title.clone(), url.clone()))
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        if members.is_empty() {
+            return;
+        }
+        let Some(mut model) = menu_model_create(Some(&mut FolderMenuActions::new(
+            window_id,
+            members.iter().map(|(i, _, _)| *i).collect(),
+        ))) else {
+            return;
+        };
+        for (pos, (_, title, url)) in members.iter().enumerate() {
+            let label = if title.is_empty() { url } else { title };
+            let short: String = label.chars().take(60).collect();
+            model.add_item((pos + 1) as i32, Some(&CefString::from(short.as_str())));
+        }
+        for (kind, color) in theme::menu_colors() {
+            model.set_color_at(-1, kind, color);
+        }
+        window.show_menu(
+            Some(&mut model),
+            Some(&Point {
+                x: origin.x + x,
+                y: origin.y + y,
+            }),
+            MenuAnchorPosition::TOPLEFT,
+        );
+    });
+}
+
+wrap_menu_model_delegate! {
+    struct FolderMenuActions {
+        window_id: i32,
+        indices: Vec<usize>,
+    }
+    impl MenuModelDelegate {
+        fn execute_command(&self, _model: Option<&mut MenuModel>, id: i32, _flags: EventFlags) {
+            if let Ok(pos) = usize::try_from(id - 1)
+                && let Some(&index) = self.indices.get(pos)
+            {
+                post_action(self.window_id, BookmarkAction::Open(index));
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct SetFolderTask {
+        window_id: i32,
+        url: String,
+        folder: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            super::in_window(self.window_id, || {
+                set_folder(&self.url, &self.folder);
+                refresh_all_bars();
+            });
+        }
+    }
+}
+
 fn edit_folder_with_zenity(window_id: i32, index: usize) {
+    if !super::pages::persistent() {
+        return;
+    }
     let Some((_, url)) = entry(index) else {
         return;
     };
@@ -931,8 +1129,10 @@ fn edit_folder_with_zenity(window_id: i32, index: usize) {
             && out.status.success()
         {
             let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            set_folder(&url, &value);
-            let _ = window_id;
+            post_task(
+                ThreadId::UI,
+                Some(&mut SetFolderTask::new(window_id, url, value)),
+            );
         }
     });
 }
@@ -1185,8 +1385,31 @@ mod tests {
             })
         ));
         assert!(matches!(
+            parse_action("oxyd-bookmark:folder?name=Arbeit&x=10&y=28"),
+            Some(BookmarkAction::Folder { name, x: 10, y: 28 }) if name == "Arbeit"
+        ));
+        assert!(matches!(
             parse_action("oxyd-bookmark:toggle"),
             Some(BookmarkAction::Toggle)
         ));
+    }
+
+    #[test]
+    fn ordner_schluessel_werden_bereinigt_und_umgezogen() {
+        let mut map = HashMap::new();
+        map.insert("https://a.example/".to_owned(), "News".to_owned());
+        map.insert("https://b.example/".to_owned(), "Dev".to_owned());
+
+        assert!(cleanup_folder_key(&mut map, "https://a.example/", None));
+        assert!(!map.contains_key("https://a.example/"));
+        assert!(!cleanup_folder_key(&mut map, "https://missing.example/", None));
+
+        assert!(cleanup_folder_key(
+            &mut map,
+            "https://b.example/",
+            Some("https://b-neu.example/")
+        ));
+        assert!(!map.contains_key("https://b.example/"));
+        assert_eq!(map.get("https://b-neu.example/").map(String::as_str), Some("Dev"));
     }
 }
