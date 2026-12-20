@@ -845,12 +845,47 @@ wrap_task! {
     }
 }
 
+#[derive(Clone)]
+pub struct DownloadEntry {
+    pub id: u32,
+    pub name: String,
+    pub full_path: String,
+    pub percent: i32,
+    pub received: i64,
+    pub in_progress: bool,
+    pub complete: bool,
+    pub canceled: bool,
+}
+
 thread_local! {
-    static TRANSFERS: std::cell::RefCell<std::collections::BTreeMap<u32,String>>=const {std::cell::RefCell::new(std::collections::BTreeMap::new())};
+    static TRANSFERS: std::cell::RefCell<std::collections::BTreeMap<u32, DownloadEntry>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+pub fn download_entries() -> Vec<DownloadEntry> {
+    TRANSFERS.with_borrow(|items| items.values().rev().take(8).cloned().collect())
+}
+
+pub fn clear_finished_downloads() {
+    TRANSFERS.with_borrow_mut(|items| items.retain(|_, entry| entry.in_progress));
 }
 
 pub fn download_progress() -> Vec<String> {
-    TRANSFERS.with_borrow(|items| items.values().take(4).cloned().collect())
+    TRANSFERS.with_borrow(|items| {
+        items
+            .values()
+            .filter(|e| e.in_progress)
+            .take(4)
+            .map(|e| {
+                let progress = if e.percent < 0 {
+                    format!("{} KiB", e.received / 1024)
+                } else {
+                    format!("{}%", e.percent)
+                };
+                format!("↓ {progress}   {}", e.name.replace('&', "&&"))
+            })
+            .collect()
+    })
 }
 
 wrap_download_handler! {
@@ -858,13 +893,42 @@ wrap_download_handler! {
     impl DownloadHandler {
         fn on_download_updated(&self,_browser:Option<&mut Browser>,item:Option<&mut DownloadItem>,_cb:Option<&mut DownloadItemCallback>){
             let Some(item)=item else{return};
+            let id = item.id();
+            let in_progress = item.is_in_progress() != 0;
+            let complete = item.is_complete() != 0;
+            let canceled = item.is_canceled() != 0;
+            let full_path = CefString::from(&item.full_path()).to_string();
+            let raw_name = CefString::from(&item.suggested_file_name()).to_string();
+            let fallback_name = std::path::Path::new(&full_path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let name: String = if raw_name.is_empty() { fallback_name } else { raw_name }
+                .chars()
+                .take(40)
+                .collect();
+            let entry = DownloadEntry {
+                id,
+                name,
+                full_path,
+                percent: item.percent_complete(),
+                received: item.received_bytes(),
+                in_progress,
+                complete,
+                canceled,
+            };
             TRANSFERS.with_borrow_mut(|items|{
-                if item.is_in_progress()==0 {items.remove(&item.id());return;}
-                let pct=item.percent_complete();
-                let progress=if pct<0 {format!("{} KiB",item.received_bytes()/1024)}else{format!("{pct}%")};
-                let name=CefString::from(&item.suggested_file_name()).to_string().chars().take(32).collect::<String>().replace('&',"&&");
-                items.insert(item.id(),format!("↓ {progress}   {name}"));
+                items.insert(id, entry);
+                if items.len() > 20
+                    && let Some(oldest) = items
+                        .iter()
+                        .find(|(_, e)| !e.in_progress)
+                        .map(|(k, _)| *k)
+                {
+                    items.remove(&oldest);
+                }
             });
+            super::chrome::refresh_download_badges();
         }
         fn can_download(&self,_browser:Option<&mut Browser>,_url:Option<&CefString>,_method:Option<&CefString>)->i32 {1}
         fn on_before_download(&self,_browser:Option<&mut Browser>,_item:Option<&mut DownloadItem>,_name:Option<&CefString>,callback:Option<&mut BeforeDownloadCallback>)->i32 {

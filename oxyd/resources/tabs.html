@@ -18,8 +18,11 @@
     padding-right:6px; border-radius:11px 11px 0 0; position:relative; container-type:inline-size }
   .tab:not(.active,:hover) + .tab:not(.active,:hover)::before {
     content:""; position:absolute; left:-2px; height:16px; width:1px; background:currentColor; opacity:.32 }
-  .tab:hover, #add:hover, .close:hover { background:color-mix(in srgb,var(--fg) 9%,transparent); color:var(--fg) }
+  .tab:hover, #add:hover, .close:hover, .mute:hover { background:color-mix(in srgb,var(--fg) 9%,transparent); color:var(--fg) }
   .tab.active { background:var(--toolbar); color:var(--fg); font-weight:600 }
+  .tab.pinned { flex:0 0 40px; min-width:40px; max-width:40px; padding-right:0 }
+  .tab.pinned .open { justify-content:center; padding:0; gap:0 }
+  .tab.pinned .label, .tab.pinned .close, .tab.pinned .mute { display:none }
   .active::after { content:""; position:absolute; inset:0 12px auto; height:2px;
     border-radius:2px; background:var(--accent); pointer-events:none }
   .open { display:flex; gap:9px; align-items:center; padding:0 5px 0 12px; min-width:0; flex:1 }
@@ -31,7 +34,10 @@
     border-left-color:transparent; animation:spin .85s linear infinite }
   @keyframes spin { to { transform:rotate(360deg) } }
   @media (prefers-reduced-motion:reduce) { .spinner { animation:none } }
-  .close { width:24px; height:24px; flex:none; padding:4px; color:var(--muted) }
+  .close, .mute { width:24px; height:24px; flex:none; padding:4px; color:var(--muted) }
+  .mute { display:none }
+  .tab.muted .mute, .tab:hover .mute { display:grid }
+  .tab.muted .mute { color:var(--accent) }
   @container (max-width:130px) {
     .open { gap:5px; padding:0 2px 0 8px }
     @media (hover:hover) {
@@ -59,13 +65,19 @@
     const focusID = focused.closest('.tab')?.dataset.id;
     const rows = tabs.map(tab => {
       const row = document.createElement('div');
-      row.className = tab.active ? 'tab active' : 'tab';
+      row.className = 'tab'
+        + (tab.active ? ' active' : '')
+        + (tab.pinned ? ' pinned' : '')
+        + (tab.muted ? ' muted' : '');
       row.dataset.id = tab.id;
       const open = document.createElement('button');
       open.className = 'open';
       open.setAttribute('role','tab');
       open.setAttribute('aria-selected', tab.active);
-      open.title = tab.title + (tab.sleeping ? ' · Pausiert' : '');
+      open.title = tab.title
+        + (tab.pinned ? ' · Angepinnt' : '')
+        + (tab.sleeping ? ' · Pausiert' : '')
+        + (tab.muted ? ' · Stummgeschaltet' : '');
       const icon = document.createElement('span');
       icon.setAttribute('aria-hidden', 'true');
       icon.className = 'symbol';
@@ -90,17 +102,30 @@
       label.textContent = tab.title || 'Oxyd';
       open.append(icon, label);
       open.onclick = event => { if (!event.detail) send('switch/' + tab.id); };
+      const mute = document.createElement('button');
+      mute.className = 'mute';
+      mute.title = tab.muted ? 'Ton aktivieren' : 'Tab stummschalten';
+      mute.setAttribute('aria-label', tab.muted ? 'Ton für ' + tab.title + ' aktivieren' : tab.title + ' stummschalten');
+      mute.innerHTML = tab.muted
+        ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="m22 9-6 6m0-6 6 6"/></svg>'
+        : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>';
+      mute.onclick = e => { e.stopPropagation(); send('mute/' + tab.id); };
       const close = document.createElement('button');
       close.className = 'close';
       close.title = 'Tab schließen (Strg+W)';
       close.setAttribute('aria-label', tab.title + ' schließen');
       close.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>';
       close.onclick = () => send('close/' + tab.id);
-      row.onauxclick = event => { if (event.button === 1) send('close/' + tab.id); };
-      row.append(open, close);
+      row.onauxclick = event => { if (event.button === 1 && !tab.pinned) send('close/' + tab.id); };
+      row.oncontextmenu = event => {
+        event.preventDefault();
+        send(`context/${tab.id}/${Math.round(event.clientX)}`);
+      };
+      row.append(open, mute, close);
       return row;
     });
-    strip.style.setProperty('--width', (rows.length * (__WIDTH__ + 3) - 3) + 'px');
+    const totalWidth = tabs.reduce((sum, tab) => sum + (tab.pinned ? 40 : __WIDTH__) + 3, -3);
+    strip.style.setProperty('--width', Math.max(0, totalWidth) + 'px');
     strip.replaceChildren(...rows);
     const active = strip.querySelector('.active');
     const index = rows.indexOf(active);
@@ -112,7 +137,7 @@
   strip.onwheel = e => { if (e.deltaY) strip.scrollLeft += e.deltaY; };
   strip.onpointerdown = e => {
     const row = e.target.closest('.tab');
-    if (e.button || !row || e.target.closest('.close')) return;
+    if (e.button || !row || e.target.closest('.close,.mute')) return;
     strip.setPointerCapture(e.pointerId);
     drag = { row, x:e.clientX, id:e.pointerId };
   };

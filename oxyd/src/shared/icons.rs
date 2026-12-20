@@ -42,6 +42,23 @@ pub fn set_window_icons(window: &Window) {
     }
 }
 
+pub fn set_window_favicon(window: &Window, png: Option<&[u8]>) {
+    let Some(bytes) = png else {
+        set_window_icons(window);
+        return;
+    };
+    if let Some(mut icon) = image_create()
+        && icon.add_png(1.0, Some(bytes)) != 0
+    {
+        window.set_window_icon(Some(&mut icon));
+    }
+    if let Some(mut app) = image_create()
+        && app.add_png(1.0, Some(bytes)) != 0
+    {
+        window.set_window_app_icon(Some(&mut app));
+    }
+}
+
 macro_rules! themed {
     ($($name:ident => $file:literal;)*) => {
         $(

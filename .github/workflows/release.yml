@@ -86,3 +86,96 @@ jobs:
               --generate-notes \
               --target "$GITHUB_SHA"
           fi
+
+  windows:
+    name: Windows-Installer (.exe) und Portable (.zip) bauen
+    runs-on: windows-latest
+    needs: deb
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: CEF zwischenspeichern
+        uses: actions/cache@v6
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: Version bestimmen
+        id: version
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $V = "${{ inputs.version }}"
+            $T = "v$V"
+          } else {
+            $T = "${{ github.ref_name }}"
+            $V = $T -replace '^v', ''
+          }
+          "version=$V" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=$T" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Baue Windows $V ($T)"
+
+      - name: Bauen (ohne Linux-Sandbox/X11)
+        shell: pwsh
+        run: |
+          $env:CEF_PATH = Join-Path $PWD ".cef"
+          cargo build --release --no-default-features -p oxyd
+          cargo build --release -p oxyd-cli
+
+      - name: Bundle zusammenstellen
+        shell: pwsh
+        run: |
+          $cef = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" | Select-Object -First 1 -ExpandProperty DirectoryName
+          if (-not $cef) { throw "libcef.dll nicht gefunden unter .cef" }
+          Write-Host "CEF: $cef"
+          New-Item -ItemType Directory -Force -Path "stage", "dist" | Out-Null
+          Copy-Item -Path "$cef\*" -Destination "stage\" -Recurse -Force -Exclude "include", "cmake", "libcef_dll", "Debug", "tests", "*.lib", "*.pdb"
+          $resDir = Join-Path (Split-Path $cef -Parent) "Resources"
+          if (Test-Path $resDir) {
+            Copy-Item -Path "$resDir\*" -Destination "stage\" -Recurse -Force
+          }
+          Copy-Item "target\release\oxyd.exe" "stage\oxyd.exe" -Force
+          Copy-Item "target\release\oxyd_helper.exe" "stage\oxyd_helper.exe" -Force
+          Copy-Item "target\release\oxyd-cli.exe" "stage\oxyd-cli.exe" -Force
+          Copy-Item "LICENSE" "stage\LICENSE" -Force
+
+      - name: Portable ZIP erstellen
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          Compress-Archive -Path "stage\*" -DestinationPath "dist\oxyd_${v}_win64_portable.zip" -CompressionLevel Optimal
+
+      - name: Inno-Setup-Installer (.exe) erstellen
+        shell: pwsh
+        run: |
+          $v = "${{ steps.version.outputs.version }}"
+          $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
+          if (-not $iscc) {
+            $fallback = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+            if (Test-Path $fallback) {
+              $isccPath = $fallback
+            } else {
+              choco install innosetup -y --no-progress
+              $isccPath = $fallback
+            }
+          } else {
+            $isccPath = $iscc.Source
+          }
+          & $isccPath "/DAppVersion=$v" "/DStageDir=$PWD\stage" "/DOutDir=$PWD\dist" "scripts\oxyd.iss"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-FileHash "dist\oxyd_${v}_win64_*" -Algorithm SHA256 | ForEach-Object {
+            "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
+          } | Out-File -Encoding ascii "dist\SHA256SUMS-windows.txt"
+
+      - name: Windows-Assets ins Release hochladen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.version.outputs.tag }}"
+          $files = (Get-ChildItem -File "dist").FullName
+          gh release upload $tag @files --clobber

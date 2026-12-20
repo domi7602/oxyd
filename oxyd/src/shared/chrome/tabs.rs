@@ -137,16 +137,24 @@ pub(super) fn refresh_tabs() {
         let ui = ui?;
         let frame = ui.tabstrip.browser()?.main_frame()?;
         let tabs = ui.tabs.iter().enumerate().filter_map(|(i, tab)| {
-            let id = tab.view.browser()?.identifier();
+            let browser = tab.view.browser()?;
+            let id = browser.identifier();
+            let muted = browser.host().is_some_and(|h| h.is_audio_muted() != 0);
             let title = if is_home(&tab.url) {
                 "Neuer Tab"
             } else {
                 tab.title.strip_suffix(" — Oxyd").unwrap_or(&tab.title)
             };
             Some(json!({
-                "id": id, "title": title.chars().take(256).collect::<String>(),
-                "active": i == ui.current, "loading": tab.loading,
-                "sleeping": tab.sleeping, "icon": tab.favicon, "home": super::pages::identify(&tab.url).is_some()
+                "id": id,
+                "title": title.chars().take(256).collect::<String>(),
+                "active": i == ui.current,
+                "loading": tab.loading,
+                "sleeping": tab.sleeping,
+                "pinned": tab.pinned,
+                "muted": muted,
+                "icon": tab.favicon,
+                "home": super::pages::identify(&tab.url).is_some()
             }))
         }).collect::<Vec<_>>();
         Some((frame, tabs))
@@ -176,9 +184,22 @@ fn reorder(from: usize, to: usize) {
     }
     UI.with_borrow_mut(|ui| {
         let Some(ui) = ui else { return };
+        if from >= ui.tabs.len() || to >= ui.tabs.len() {
+            return;
+        }
+        // Angepinnte und normale Tabs jeweils innerhalb ihrer Gruppe halten.
+        let pinned_count = ui.tabs.iter().filter(|t| t.pinned).count();
+        let target = if ui.tabs[from].pinned {
+            to.min(pinned_count.saturating_sub(1))
+        } else {
+            to.max(pinned_count)
+        };
+        if from == target {
+            return;
+        }
         let tab = ui.tabs.remove(from);
-        ui.tabs.insert(to, tab);
-        ui.current = reordered_index(ui.current, from, to);
+        ui.tabs.insert(target, tab);
+        ui.current = reordered_index(ui.current, from, target);
     });
     refresh_tabs();
     recovery::checkpoint();
@@ -211,9 +232,22 @@ fn action(raw: &str) {
     };
     match op {
         Some("switch") => switch(from),
+        Some("mute") => super::toggle_mute_tab(from),
+        Some("pin") => super::toggle_pin_tab(from),
+        Some("context") => {
+            let x = parts.next().and_then(|s| s.parse::<i32>().ok());
+            show_context_menu(from, x);
+        }
         Some("close") => {
-            let browser = UI.with_borrow(|ui| ui?.tabs.get(from)?.view.browser());
-            if let Some(host) = browser.and_then(|b| b.host()) {
+            let (pinned, browser) = UI.with_borrow(|ui| {
+                let Some(tab) = ui.as_ref().and_then(|u| u.tabs.get(from)) else {
+                    return (false, None);
+                };
+                (tab.pinned, tab.view.browser())
+            });
+            if !pinned
+                && let Some(host) = browser.and_then(|b| b.host())
+            {
                 host.close_browser(0);
             }
         }
@@ -230,6 +264,209 @@ fn action(raw: &str) {
             }
         }
         _ => {}
+    }
+}
+
+const TAB_MENU_DUPLICATE: i32 = 1;
+const TAB_MENU_PIN: i32 = 2;
+const TAB_MENU_MUTE: i32 = 3;
+const TAB_MENU_RELOAD: i32 = 4;
+const TAB_MENU_CLOSE_OTHERS: i32 = 5;
+const TAB_MENU_CLOSE_RIGHT: i32 = 6;
+const TAB_MENU_WORKSPACE: i32 = 7;
+const TAB_MENU_CLOSE: i32 = 8;
+
+wrap_menu_model_delegate! {
+    struct TabMenuActions { window_id: i32, browser_id: i32, }
+    impl MenuModelDelegate {
+        fn execute_command(&self, _model: Option<&mut MenuModel>, command_id: i32, _flags: EventFlags) {
+            in_window(self.window_id, || handle_context_command(self.window_id, self.browser_id, command_id));
+        }
+    }
+}
+
+fn handle_context_command(window_id: i32, browser_id: i32, cmd: i32) {
+    let Some((index, _, _)) = tab_position(browser_id) else {
+        return;
+    };
+    match cmd {
+        TAB_MENU_DUPLICATE => super::duplicate_tab(index),
+        TAB_MENU_PIN => super::toggle_pin_tab(index),
+        TAB_MENU_MUTE => super::toggle_mute_tab(index),
+        TAB_MENU_RELOAD => super::reload_tab(index),
+        TAB_MENU_CLOSE_OTHERS => super::close_other_tabs(index),
+        TAB_MENU_CLOSE_RIGHT => super::close_tabs_right(index),
+        TAB_MENU_WORKSPACE => prompt_save_workspace(window_id),
+        TAB_MENU_CLOSE => {
+            if let Some(host) = UI.with_borrow(|ui| {
+                ui?.tabs
+                    .get(index)?
+                    .view
+                    .browser()
+                    .and_then(|b| b.host())
+            }) {
+                host.close_browser(0);
+            }
+        }
+        _ => {}
+    }
+}
+
+wrap_task! {
+    struct SaveWorkspaceTask { window_id: i32, name: String, }
+    impl Task {
+        fn execute(&self) {
+            in_window(self.window_id, || {
+                if let Err(e) = super::pages::save_workspace(&self.name) {
+                    eprintln!("Oxyd: Arbeitsbereich speichern: {e}");
+                }
+            });
+        }
+    }
+}
+
+fn prompt_save_workspace(window_id: i32) {
+    if !super::pages::persistent() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let output = std::process::Command::new("zenity")
+            .args([
+                "--entry",
+                "--title=In Arbeitsbereich speichern",
+                "--text=Name für den Arbeitsbereich:",
+                "--entry-text=Recherche",
+            ])
+            .output();
+        if let Ok(out) = output
+            && out.status.success()
+        {
+            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            if !name.is_empty() {
+                post_task(
+                    ThreadId::UI,
+                    Some(&mut SaveWorkspaceTask::new(window_id, name)),
+                );
+            }
+        }
+    });
+}
+
+fn show_context_menu(index: usize, click_x: Option<i32>) {
+    let Some((window_id, browser_id, pinned, muted, has_others, has_right, tabstrip)) =
+        UI.with_borrow(|ui| {
+            let ui = ui?;
+            let tab = ui.tabs.get(index)?;
+            let browser = tab.view.browser()?;
+            let browser_id = browser.identifier();
+            let window_id = ui.tabstrip.window()?.id();
+            let muted = browser.host().is_some_and(|h| h.is_audio_muted() != 0);
+            let has_others = ui
+                .tabs
+                .iter()
+                .enumerate()
+                .any(|(i, t)| i != index && !t.pinned);
+            let has_right = ui.tabs.iter().skip(index + 1).any(|t| !t.pinned);
+            Some((
+                window_id,
+                browser_id,
+                tab.pinned,
+                muted,
+                has_others,
+                has_right,
+                ui.tabstrip.clone(),
+            ))
+        })
+    else {
+        return;
+    };
+    let Some(mut model) = menu_model_create(Some(&mut TabMenuActions::new(window_id, browser_id)))
+    else {
+        return;
+    };
+    let item = |model: &mut MenuModel, id: i32, label: &str, enabled: bool| {
+        model.add_item(id, Some(&CefString::from(label)));
+        model.set_enabled(id, enabled as i32);
+    };
+    item(&mut model, TAB_MENU_DUPLICATE, "Tab duplizieren", true);
+    item(
+        &mut model,
+        TAB_MENU_PIN,
+        if pinned {
+            "Tab loslösen"
+        } else {
+            "Tab anpinnen"
+        },
+        true,
+    );
+    item(
+        &mut model,
+        TAB_MENU_MUTE,
+        if muted {
+            "Ton aktivieren"
+        } else {
+            "Tab stummschalten"
+        },
+        true,
+    );
+    item(&mut model, TAB_MENU_RELOAD, "Tab neu laden", true);
+    model.add_separator();
+    item(
+        &mut model,
+        TAB_MENU_CLOSE_OTHERS,
+        "Alle anderen Tabs schließen",
+        has_others,
+    );
+    item(
+        &mut model,
+        TAB_MENU_CLOSE_RIGHT,
+        "Tabs rechts schließen",
+        has_right,
+    );
+    if super::pages::persistent() {
+        model.add_separator();
+        item(
+            &mut model,
+            TAB_MENU_WORKSPACE,
+            "In Arbeitsbereich speichern…",
+            true,
+        );
+    }
+    model.add_separator();
+    item(&mut model, TAB_MENU_CLOSE, "Tab schließen", true);
+    for (kind, color) in super::theme::menu_colors() {
+        model.set_color_at(-1, kind, color);
+    }
+    if let Some(window) = tabstrip.window() {
+        let mut cursor = Point::default();
+        let bounds = tabstrip.bounds_in_screen();
+        cursor.x = bounds.x + click_x.unwrap_or(120).clamp(0, bounds.width.max(1));
+        cursor.y = bounds.y + bounds.height;
+        window.show_menu(
+            Some(&mut model),
+            Some(&cursor),
+            MenuAnchorPosition::TOPLEFT,
+        );
+    }
+}
+
+wrap_context_menu_handler! {
+    struct StripContextMenu {}
+    impl ContextMenuHandler {
+        fn on_before_context_menu(&self, _b: Option<&mut Browser>, _f: Option<&mut Frame>,
+            _p: Option<&mut ContextMenuParams>, model: Option<&mut MenuModel>) {
+            if let Some(model) = model {
+                model.clear();
+            }
+        }
+        fn run_context_menu(&self, _b: Option<&mut Browser>, _f: Option<&mut Frame>,
+            _p: Option<&mut ContextMenuParams>, _m: Option<&mut MenuModel>,
+            callback: Option<&mut RunContextMenuCallback>) -> i32 {
+            if let Some(cb) = callback {
+                cb.cancel();
+            }
+            1
+        }
     }
 }
 
@@ -278,6 +515,9 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(StripLoad::new(self.window_id))
         }
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            Some(StripContextMenu::new())
+        }
     }
 }
 
@@ -304,13 +544,17 @@ pub(super) fn cached_icon(url: &str) -> Option<String> {
 }
 
 pub(crate) fn reset_icon(id: i32) {
-    if let Some((index, _, _)) = tab_position(id) {
+    if let Some((index, current, _)) = tab_position(id) {
         UI.with_borrow_mut(|ui| {
             let tab = &mut ui.unwrap().tabs[index];
             tab.icon_request += 1;
             tab.favicon = None;
+            tab.favicon_png = None;
         });
         refresh_tabs();
+        if index == current {
+            super::sync_window_icon();
+        }
     }
 }
 
@@ -415,11 +659,12 @@ wrap_download_image_callback! {
             if png.data(Some(&mut bytes), 0) != bytes.len() { return; }
             let data = format!("data:image/png;base64,{}", CefString::from(&base64_encode(Some(&bytes))));
             for_browser(self.id, || {
-                let Some((index, _, _)) = tab_position(self.id) else { return };
+                let Some((index, current, _)) = tab_position(self.id) else { return };
                 let updated = UI.with_borrow_mut(|ui| {
                     let tab = &mut ui.unwrap().tabs[index];
                     if tab.icon_request != self.request { return false; }
                     tab.favicon = Some(data.clone());
+                    tab.favicon_png = Some(bytes.clone());
                     true
                 });
                 if !updated { return; }
@@ -433,6 +678,9 @@ wrap_download_image_callback! {
                     }
                 });
                 refresh_tabs();
+                if index == current {
+                    super::sync_window_icon();
+                }
                 super::bookmarks::update_icon(&self.origin, &data);
             });
         }

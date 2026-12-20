@@ -909,6 +909,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "url",
+ "windows-sys 0.61.2",
  "x11-dl",
 ]
 

@@ -24,6 +24,10 @@ fn collect_startup_urls(
     urls
 }
 
+thread_local! {
+    static RESTORING_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 wrap_window_delegate! {
     struct SimpleWindowDelegate {
         browser_view: RefCell<Option<BrowserView>>,
@@ -92,7 +96,31 @@ wrap_window_delegate! {
             }
 
             if self.initial_show_state != ShowState::HIDDEN {
+                let state = if self.start_url.is_some() {
+                    Some(super::chrome::load_window_state())
+                } else {
+                    None
+                };
+                RESTORING_WINDOW.set(true);
+                if let Some(st) = state
+                    && !st.maximized
+                    && let (Some(x), Some(y)) = (st.x, st.y)
+                {
+                    window.set_bounds(Some(&Rect {
+                        x,
+                        y,
+                        width: st.width,
+                        height: st.height,
+                    }));
+                }
                 window.show();
+                if let Some(st) = state
+                    && st.maximized
+                    && self.initial_show_state == ShowState::NORMAL
+                {
+                    window.maximize();
+                }
+                RESTORING_WINDOW.set(false);
                 super::chrome::sync_overlays();
             }
             super::icons::set_window_icons(window);
@@ -116,8 +144,12 @@ wrap_window_delegate! {
             }
             if let Some(window) = window {
                 let id = window.id();
+                if !RESTORING_WINDOW.get() {
+                    let bounds = window.bounds();
+                    let maximized = window.is_maximized() != 0;
+                    super::chrome::save_window_state(&bounds, maximized);
+                }
                 let size = window.size();
-                super::chrome::save_window_size(size.width, size.height);
                 super::chrome::in_window(id, || {
                     super::chrome::fit_toolbar(size.width);
                     window.layout();

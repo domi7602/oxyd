@@ -58,13 +58,9 @@ fn history_path() -> Option<PathBuf> {
     if super::super::session::private() {
         return None;
     }
-    let home = std::env::var_os("HOME")?;
+    let dir = super::super::config_dir()?;
     let profile = super::super::session::profile()?;
-    Some(
-        PathBuf::from(home)
-            .join(".config/oxyd")
-            .join(format!("{profile}.history.json")),
-    )
+    Some(dir.join(format!("{profile}.history.json")))
 }
 
 fn load_history() -> Vec<Visit> {

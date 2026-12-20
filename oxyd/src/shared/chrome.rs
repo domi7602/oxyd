@@ -53,6 +53,11 @@ const ZOOM_OUT: i32 = 39;
 const ZOOM_RESET: i32 = 40;
 const MUTE_TAB: i32 = 41;
 const DUPLICATE_TAB: i32 = 42;
+const TAB_SEARCH: i32 = 43;
+const CLEAR_DOWNLOADS: i32 = 44;
+const IMPORT_BOOKMARKS: i32 = 45;
+const EXPORT_BOOKMARKS: i32 = 46;
+const FIRST_DOWNLOAD: i32 = 80;
 const FIRST_TAB: i32 = 100;
 const EVENTFLAG_CONTROL_DOWN: u32 = 1 << 2;
 
@@ -70,13 +75,9 @@ impl Preferences {
         if let Some(dir) = super::session::root() {
             return Some(dir.join("private.conf"));
         }
-        let home = std::env::var_os("HOME")?;
+        let dir = super::config_dir()?;
         let profile = super::session::profile()?;
-        Some(
-            PathBuf::from(home)
-                .join(".config/oxyd")
-                .join(format!("{profile}.conf")),
-        )
+        Some(dir.join(format!("{profile}.conf")))
     }
 
     fn load() -> Self {
@@ -208,7 +209,9 @@ struct Tab {
     sleeping: bool,
     loading: bool,
     progress: u8,
+    pinned: bool,
     favicon: Option<String>,
+    favicon_png: Option<Vec<u8>>,
     icon_request: u64,
     last_active: std::time::Instant,
     media_active: bool,
@@ -219,6 +222,198 @@ struct FindBar {
     input: Textfield,
     count: LabelButton,
     query: String,
+}
+
+struct TabSearchBar {
+    panel: Panel,
+    input: Textfield,
+    rows: Vec<(LabelButton, i32)>,
+    active: bool,
+}
+
+fn tab_search_bar() -> Option<TabSearchBar> {
+    let panel = themed_panel(PanelKind::Surface)?;
+    let _layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: 2,
+        inside_border_insets: Insets {
+            top: 4,
+            left: 10,
+            bottom: 6,
+            right: 10,
+        },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..Default::default()
+    }))?;
+    let input = textfield_create(Some(&mut TabSearchInputDelegate::new()))?;
+    input.set_placeholder_text(Some(&CefString::from("Offene Tabs filtern… (Enter zum Wechseln, Esc zum Schließen)")));
+    input.set_accessible_name(Some(&CefString::from("Tabs durchsuchen")));
+    panel.add_child_view(Some(&mut View::from(&input)));
+    panel.set_visible(0);
+    Some(TabSearchBar {
+        panel,
+        input,
+        rows: Vec::new(),
+        active: false,
+    })
+}
+
+fn open_tab_search() {
+    let Some((panel, input)) = UI.with_borrow_mut(|state| {
+        let ui = state?;
+        ui.tab_search.active = true;
+        Some((ui.tab_search.panel.clone(), ui.tab_search.input.clone()))
+    }) else {
+        return;
+    };
+    input.set_text(Some(&CefString::from("")));
+    panel.set_visible(1);
+    update_tab_search("");
+    if let Some(window) = panel.window() {
+        window.layout();
+        sync_overlays();
+    }
+    input.request_focus();
+}
+
+fn close_tab_search() {
+    let Some(panel) = UI.with_borrow_mut(|state| {
+        let ui = state?;
+        if !ui.tab_search.active {
+            return None;
+        }
+        ui.tab_search.active = false;
+        Some(ui.tab_search.panel.clone())
+    }) else {
+        return;
+    };
+    panel.set_visible(0);
+    if let Some(window) = panel.window() {
+        window.layout();
+        sync_overlays();
+    }
+    if let Some(view) = active() {
+        view.request_focus();
+    }
+}
+
+fn update_tab_search(query: &str) {
+    let needle = query.trim().to_lowercase();
+    let palette = theme::palette();
+    let matches: Vec<(i32, String, bool)> = UI.with_borrow(|state| {
+        let Some(ui) = state else { return Vec::new() };
+        ui.tabs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tab)| {
+                let id = tab.view.browser()?.identifier();
+                let title = if is_home(&tab.url) {
+                    "Neuer Tab"
+                } else {
+                    tab.title.strip_suffix(" — Oxyd").unwrap_or(&tab.title)
+                };
+                let host = super::adblock::host_of(&tab.url).unwrap_or_default();
+                if !needle.is_empty()
+                    && !title.to_lowercase().contains(&needle)
+                    && !host.to_lowercase().contains(&needle)
+                    && !tab.url.to_lowercase().contains(&needle)
+                {
+                    return None;
+                }
+                let mut prefix = String::new();
+                if tab.pinned {
+                    prefix.push_str("📌 ");
+                }
+                if tab.sleeping {
+                    prefix.push_str("❄ ");
+                }
+                if tab
+                    .view
+                    .browser()
+                    .and_then(|b| b.host())
+                    .is_some_and(|h| h.is_audio_muted() != 0)
+                {
+                    prefix.push_str("🔇 ");
+                }
+                let short: String = title.chars().take(60).collect();
+                let label = if host.is_empty() {
+                    format!("{prefix}{short}")
+                } else {
+                    format!("{prefix}{short}  ·  {host}")
+                };
+                Some((id, label, i == ui.current))
+            })
+            .take(8)
+            .collect()
+    });
+    let panel = UI.with_borrow_mut(|state| {
+        let ui = state?;
+        for (btn, _) in ui.tab_search.rows.drain(..) {
+            ui.tab_search.panel.remove_child_view(Some(&mut View::from(&btn)));
+        }
+        for (id, label, is_current) in matches {
+            let mut delegate = TabSearchRowButton::new(id);
+            let Some(btn) = label_button_create(Some(&mut delegate), Some(&CefString::from(label.as_str()))) else {
+                continue;
+            };
+            btn.set_horizontal_alignment(HorizontalAlignment::LEFT);
+            btn.set_enabled_text_colors(if is_current { palette.accent } else { palette.text });
+            View::from(&btn).set_background_color(palette.surface);
+            ui.tab_search.panel.add_child_view(Some(&mut View::from(&btn)));
+            ui.tab_search.rows.push((btn, id));
+        }
+        Some(ui.tab_search.panel.clone())
+    });
+    if let Some(window) = panel.and_then(|p| p.window()) {
+        window.layout();
+        sync_overlays();
+    }
+}
+
+wrap_button_delegate! {
+    struct TabSearchRowButton { browser_id: i32, }
+    impl ViewDelegate {}
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            close_tab_search();
+            if let Some((index, _, _)) = tab_position(self.browser_id) {
+                switch(index);
+            }
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct TabSearchInputDelegate {}
+    impl ViewDelegate {}
+    impl TextfieldDelegate {
+        fn on_after_user_action(&self, textfield: Option<&mut Textfield>) {
+            let Some(field) = textfield else { return };
+            let query = CefString::from(&field.text()).to_string();
+            update_tab_search(&query);
+        }
+        fn on_key_event(&self, _textfield: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
+            let Some(event) = event else { return 0 };
+            if event.type_ != KeyEventType::RAWKEYDOWN && event.type_ != KeyEventType::KEYDOWN {
+                return 0;
+            }
+            if event.windows_key_code == 27 {
+                close_tab_search();
+                return 1;
+            }
+            if event.windows_key_code == 13 {
+                let first = UI.with_borrow(|ui| ui?.tab_search.rows.first().map(|(_, id)| *id));
+                close_tab_search();
+                if let Some(id) = first
+                    && let Some((index, _, _)) = tab_position(id)
+                {
+                    switch(index);
+                }
+                return 1;
+            }
+            0
+        }
+    }
 }
 
 fn find_bar() -> Option<FindBar> {
@@ -442,38 +637,91 @@ fn clamp_window_size(width: i32, height: i32) -> (i32, i32) {
     )
 }
 
-pub fn load_window_size() -> (i32, i32) {
-    let Some(path) = window_size_path() else {
-        return DEFAULT_WINDOW_SIZE;
-    };
-    let Ok(bytes) = std::fs::read(path) else {
-        return DEFAULT_WINDOW_SIZE;
-    };
-    serde_json::from_slice::<(i32, i32)>(&bytes)
-        .map(|(w, h)| clamp_window_size(w, h))
-        .unwrap_or(DEFAULT_WINDOW_SIZE)
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WindowBounds {
+    pub width: i32,
+    pub height: i32,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub maximized: bool,
 }
 
-pub fn save_window_size(width: i32, height: i32) {
-    if width < MIN_WINDOW_SIZE.0 || height < MIN_WINDOW_SIZE.1 {
-        return;
+impl Default for WindowBounds {
+    fn default() -> Self {
+        Self {
+            width: DEFAULT_WINDOW_SIZE.0,
+            height: DEFAULT_WINDOW_SIZE.1,
+            x: None,
+            y: None,
+            maximized: false,
+        }
     }
+}
+
+pub fn load_window_state() -> WindowBounds {
+    let Some(path) = window_size_path() else {
+        return WindowBounds::default();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return WindowBounds::default();
+    };
+    if let Ok(mut state) = serde_json::from_slice::<WindowBounds>(&bytes) {
+        let (w, h) = clamp_window_size(state.width, state.height);
+        state.width = w;
+        state.height = h;
+        return state;
+    }
+    // Abwaertskompatibilitaet fuer altes [width, height]-Format.
+    serde_json::from_slice::<(i32, i32)>(&bytes)
+        .map(|(w, h)| {
+            let (width, height) = clamp_window_size(w, h);
+            WindowBounds {
+                width,
+                height,
+                ..Default::default()
+            }
+        })
+        .unwrap_or_default()
+}
+
+pub fn load_window_size() -> (i32, i32) {
+    let state = load_window_state();
+    (state.width, state.height)
+}
+
+pub fn save_window_state(bounds: &Rect, maximized: bool) {
     let Some(path) = window_size_path() else {
         return;
     };
-    let size = clamp_window_size(width, height);
     thread_local! {
-        static LAST_SAVED: std::cell::Cell<Option<(i32, i32)>> = const { std::cell::Cell::new(None) };
+        static LAST_SAVED: std::cell::Cell<Option<WindowBounds>> = const { std::cell::Cell::new(None) };
     }
-    if LAST_SAVED.get() == Some(size) {
+    let mut state = LAST_SAVED.get().unwrap_or_else(load_window_state);
+    if maximized {
+        state.maximized = true;
+    } else {
+        if bounds.width < MIN_WINDOW_SIZE.0 || bounds.height < MIN_WINDOW_SIZE.1 {
+            return;
+        }
+        let (width, height) = clamp_window_size(bounds.width, bounds.height);
+        state.width = width;
+        state.height = height;
+        state.x = Some(bounds.x);
+        state.y = Some(bounds.y);
+        state.maximized = false;
+    }
+    if LAST_SAVED.get() == Some(state) {
         return;
     }
-    LAST_SAVED.set(Some(size));
+    LAST_SAVED.set(Some(state));
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
     let tmp = path.with_extension("window.tmp");
-    if let Ok(data) = serde_json::to_vec(&size)
+    if let Ok(data) = serde_json::to_vec(&state)
         && std::fs::write(&tmp, data).is_ok()
     {
         let _ = std::fs::rename(tmp, path);
@@ -526,15 +774,53 @@ fn save_zoom_map(map: &HashMap<String, f64>) {
 }
 
 fn apply_zoom_for_url(browser: &Browser, url: &str) {
-    let Some(host) = super::adblock::host_of(url) else {
+    let level = super::adblock::host_of(url)
+        .map(|host| with_zoom_map(|map| map.get(&host).copied().unwrap_or(0.0)))
+        .unwrap_or(0.0);
+    if let Some(bhost) = browser.host() {
+        if (bhost.zoom_level() - level).abs() > 0.01 {
+            bhost.set_zoom_level(level);
+        }
+        let is_active = active()
+            .and_then(|v| v.browser())
+            .is_some_and(|b| b.identifier() == browser.identifier());
+        if is_active {
+            update_zoom_badge(level);
+        }
+    }
+}
+
+fn update_zoom_badge(level: f64) {
+    let Some(button) = UI.with_borrow(|ui| Some(ui?.toolbar.zoom.clone())) else {
         return;
     };
-    let level = with_zoom_map(|map| map.get(&host).copied().unwrap_or(0.0));
-    if level != 0.0
-        && let Some(bhost) = browser.host()
-    {
-        bhost.set_zoom_level(level);
+    let pct = zoom_percent(level);
+    let visible = (pct - 100).abs() >= 1;
+    let was_visible = button.is_visible() != 0;
+    if visible {
+        let text = format!("{pct}%");
+        if CefString::from(&button.text()).to_string() != text {
+            button.set_text(Some(&CefString::from(text.as_str())));
+        }
+        button.set_tooltip_text(Some(&CefString::from(format!(
+            "Zoom: {pct} % (Klick zum Zurücksetzen auf 100 %)"
+        ).as_str())));
     }
+    if visible != was_visible {
+        button.set_visible(visible as i32);
+        if let Some(window) = button.window() {
+            window.layout();
+        }
+    }
+}
+
+fn refresh_zoom_badge() {
+    let level = active()
+        .and_then(|v| v.browser())
+        .and_then(|b| b.host())
+        .map(|h| h.zoom_level())
+        .unwrap_or(0.0);
+    update_zoom_badge(level);
 }
 
 fn change_zoom(delta: Option<f64>) {
@@ -547,6 +833,7 @@ fn change_zoom(delta: Option<f64>) {
         None => 0.0,
     };
     host_obj.set_zoom_level(next);
+    update_zoom_badge(next);
     if let Some(host) = super::adblock::host_of(&url) {
         with_zoom_map(|map| {
             if next.abs() < 0.01 {
@@ -565,12 +852,121 @@ fn change_zoom(delta: Option<f64>) {
 }
 
 fn toggle_mute_active_tab() {
-    let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) else {
+    let Some(index) = UI.with_borrow(|ui| Some(ui?.current)) else {
+        return;
+    };
+    toggle_mute_tab(index);
+}
+
+pub(super) fn toggle_mute_tab(index: usize) {
+    let Some(host) = UI.with_borrow(|ui| {
+        ui?.tabs
+            .get(index)?
+            .view
+            .browser()
+            .and_then(|b| b.host())
+    }) else {
         return;
     };
     let muted = host.is_audio_muted() != 0;
     host.set_audio_muted((!muted) as i32);
     refresh_tabs();
+}
+
+pub(super) fn toggle_pin_tab(index: usize) {
+    UI.with_borrow_mut(|state| {
+        let Some(ui) = state else { return };
+        if index >= ui.tabs.len() {
+            return;
+        }
+        let next = !ui.tabs[index].pinned;
+        ui.tabs[index].pinned = next;
+        // Angepinnte Tabs immer buendig links halten.
+        let pinned_before = ui.tabs.iter().filter(|t| t.pinned).count();
+        let target = if next {
+            pinned_before.saturating_sub(1)
+        } else {
+            pinned_before
+        };
+        if index != target && target < ui.tabs.len() {
+            let tab = ui.tabs.remove(index);
+            ui.tabs.insert(target, tab);
+            ui.current = if ui.current == index {
+                target
+            } else if index < ui.current && ui.current <= target {
+                ui.current - 1
+            } else if target <= ui.current && ui.current < index {
+                ui.current + 1
+            } else {
+                ui.current
+            };
+        }
+    });
+    refresh_tabs();
+    recovery::checkpoint();
+}
+
+pub(super) fn duplicate_tab(index: usize) {
+    let url = UI.with_borrow(|ui| {
+        let tab = ui?.tabs.get(index)?;
+        let u = current_url(&tab.view);
+        (!u.is_empty()).then_some(u)
+    });
+    if let Some(url) = url {
+        new_tab(&url);
+    }
+}
+
+pub(super) fn reload_tab(index: usize) {
+    if let Some(browser) = UI.with_borrow(|ui| ui?.tabs.get(index)?.view.browser()) {
+        if browser.is_loading() != 0 {
+            browser.stop_load();
+        } else {
+            browser.reload();
+        }
+    }
+}
+
+pub(super) fn close_other_tabs(keep: usize) {
+    let hosts: Vec<BrowserHost> = UI.with_borrow(|ui| {
+        let Some(ui) = ui else { return Vec::new() };
+        ui.tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, tab)| *i != keep && !tab.pinned)
+            .filter_map(|(_, tab)| tab.view.browser().and_then(|b| b.host()))
+            .collect()
+    });
+    for host in hosts {
+        host.close_browser(0);
+    }
+}
+
+pub(super) fn close_tabs_right(index: usize) {
+    let hosts: Vec<BrowserHost> = UI.with_borrow(|ui| {
+        let Some(ui) = ui else { return Vec::new() };
+        ui.tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, tab)| *i > index && !tab.pinned)
+            .filter_map(|(_, tab)| tab.view.browser().and_then(|b| b.host()))
+            .collect()
+    });
+    for host in hosts {
+        host.close_browser(0);
+    }
+}
+
+pub(super) fn sync_window_icon() {
+    let Some((window, png)) = UI.with_borrow(|ui| {
+        let ui = ui?;
+        let tab = ui.tabs.get(ui.current)?;
+        let window = tab.view.window()?;
+        Some((window, tab.favicon_png.clone()))
+    }) else {
+        return;
+    };
+    super::icons::set_window_favicon(&window, png.as_deref());
 }
 
 struct Ui {
@@ -582,6 +978,7 @@ struct Ui {
     recovery_bar: Panel,
     recovery_button: LabelButton,
     find: FindBar,
+    tab_search: TabSearchBar,
     tabs: Vec<Tab>,
     current: usize,
     last_web: Option<i32>,
@@ -612,6 +1009,7 @@ fn display_url(url: &str) {
         update_navigation(&browser);
     }
     update_security(url);
+    refresh_zoom_badge();
     if let Some(badge) = UI.with_borrow(|ui| ui?.toolbar.shield.clone()) {
         update_shield(&badge);
     }
@@ -1008,6 +1406,7 @@ fn switch(index: usize) {
         window.set_title(Some(&CefString::from(title.as_str())));
         window.layout();
     }
+    sync_window_icon();
     display_url(&current_url(&view));
     view.request_focus();
     pages::refresh();
@@ -1081,7 +1480,9 @@ fn attach_tab_mode(view: &BrowserView, background: bool) -> bool {
             sleeping: false,
             loading: view.browser().is_some_and(|b| b.is_loading() != 0),
             progress: 0,
+            pinned: false,
             favicon: None,
+            favicon_png: None,
             icon_request: 0,
             last_active: std::time::Instant::now(),
             media_active: false,
@@ -1240,6 +1641,12 @@ pub fn command(id: i32) {
         SETTINGS => pages::open("settings"),
         WORKSPACES => pages::open("workspaces"),
         RESEARCH => pages::open("research"),
+        IMPORT_BOOKMARKS => {
+            if let Some(id) = UI.with_borrow(|ui| ui?.tabstrip.window().map(|w| w.id())) {
+                bookmarks::prompt_import_html(id);
+            }
+        }
+        EXPORT_BOOKMARKS => bookmarks::prompt_export_html(),
         NEW => new_tab(&home_url()),
         CLOSE => close_tab(),
         REOPEN => {
@@ -1254,6 +1661,7 @@ pub fn command(id: i32) {
         FIND => open_find(),
         FIND_NEXT => find_step(true),
         FIND_PREV => find_step(false),
+        TAB_SEARCH => open_tab_search(),
         ZOOM_IN => change_zoom(Some(ZOOM_STEP)),
         ZOOM_OUT => change_zoom(Some(-ZOOM_STEP)),
         ZOOM_RESET => change_zoom(None),
@@ -1315,6 +1723,23 @@ pub fn command(id: i32) {
                 };
                 super::simple_app::manager(&host, url);
             }
+        }
+        FIRST_DOWNLOAD..FIRST_TAB => {
+            let idx = (id - FIRST_DOWNLOAD) as usize;
+            let entries = super::simple_handler::download_entries();
+            if let Some(entry) = entries.get(idx)
+                && !entry.full_path.is_empty()
+                && let Some(parent) = std::path::Path::new(&entry.full_path).parent()
+            {
+                #[cfg(target_os = "windows")]
+                let _ = std::process::Command::new("explorer").arg(parent).spawn();
+                #[cfg(not(target_os = "windows"))]
+                let _ = std::process::Command::new("xdg-open").arg(parent).spawn();
+            }
+        }
+        CLEAR_DOWNLOADS => {
+            super::simple_handler::clear_finished_downloads();
+            refresh_download_badges();
         }
         FIRST_TAB.. => switch((id - FIRST_TAB) as usize),
         SEARCH | COOL | KEEP_SESSION_COOKIES | GOOGLE | DUCK => {
@@ -1400,28 +1825,82 @@ fn menu(button: &Button, action: Action) {
     };
     if matches!(action, Action::Shield) {
         shield_items(&model, true);
+    } else if matches!(action, Action::Downloads) {
+        let entries = super::simple_handler::download_entries();
+        if entries.is_empty() {
+            model.add_item(FIRST_DOWNLOAD, Some(&CefString::from("Keine aktuellen Downloads")));
+            model.set_enabled(FIRST_DOWNLOAD, 0);
+        } else {
+            for (i, entry) in entries.iter().enumerate() {
+                let id = FIRST_DOWNLOAD + i as i32;
+                let name = entry.name.replace('&', "&&");
+                let label = if entry.in_progress {
+                    let pct = if entry.percent < 0 {
+                        format!("{} KiB", entry.received / 1024)
+                    } else {
+                        format!("{}%", entry.percent)
+                    };
+                    format!("↓ {pct}   {name}")
+                } else if entry.complete {
+                    format!("✓  {name}  (Ordner öffnen)")
+                } else if entry.canceled {
+                    format!("✕  {name}  (abgebrochen)")
+                } else {
+                    name
+                };
+                model.add_item(id, Some(&CefString::from(label.as_str())));
+                model.set_enabled(id, (!entry.full_path.is_empty()) as i32);
+            }
+        }
+        model.add_separator();
+        if !super::session::private() {
+            model.add_item(DOWNLOADS, Some(&CefString::from("Alle Downloads    Strg+J")));
+        }
+        model.add_item(CLEAR_DOWNLOADS, Some(&CefString::from("Abgeschlossene leeren")));
+        model.set_enabled(
+            CLEAR_DOWNLOADS,
+            entries.iter().any(|e| !e.in_progress) as i32,
+        );
     } else if matches!(action, Action::Tabs) {
+        model.add_item(
+            TAB_SEARCH,
+            Some(&CefString::from("Tabs durchsuchen…    Strg+Umschalt+A")),
+        );
+        model.add_separator();
         UI.with_borrow(|s| {
             if let Some(ui) = s {
                 for (i, tab) in ui.tabs.iter().enumerate() {
                     let id = FIRST_TAB + i as i32;
-                    let title = tab
-                        .title
+                    let raw = if is_home(&tab.url) {
+                        "Neuer Tab"
+                    } else {
+                        tab.title.strip_suffix(" — Oxyd").unwrap_or(&tab.title)
+                    };
+                    let title = raw
                         .chars()
-                        .take(50)
+                        .take(48)
                         .collect::<String>()
                         .replace('&', "&&");
+                    let host = super::adblock::host_of(&tab.url).unwrap_or_default();
                     let muted = tab
                         .view
                         .browser()
                         .and_then(|b| b.host())
                         .is_some_and(|h| h.is_audio_muted() != 0);
-                    let title = if tab.sleeping {
-                        format!("❄  {title}")
-                    } else if muted {
-                        format!("🔇  {title}")
+                    let mut prefix = String::new();
+                    if tab.pinned {
+                        prefix.push_str("📌 ");
+                    }
+                    if tab.sleeping {
+                        prefix.push_str("❄ ");
+                    }
+                    if muted {
+                        prefix.push_str("🔇 ");
+                    }
+                    let title = if host.is_empty() {
+                        format!("{prefix}{title}")
                     } else {
-                        title
+                        format!("{prefix}{title}  ·  {host}")
                     };
                     model.add_radio_item(id, Some(&CefString::from(title.as_str())), 1);
                     model.set_checked(id, (i == ui.current) as i32);
@@ -1499,6 +1978,14 @@ fn menu(button: &Button, action: Action) {
             if pages::persistent() {
                 model.add_item(WORKSPACES, Some(&CefString::from("Arbeitsbereiche")));
                 model.add_item(RESEARCH, Some(&CefString::from("Recherche · Quellen")));
+                model.add_item(
+                    IMPORT_BOOKMARKS,
+                    Some(&CefString::from("Lesezeichen importieren (HTML)…")),
+                );
+                model.add_item(
+                    EXPORT_BOOKMARKS,
+                    Some(&CefString::from("Lesezeichen exportieren (HTML)…")),
+                );
             }
             for (id, label) in [
                 (HISTORY, "Verlauf    Strg+H"),
@@ -1832,6 +2319,8 @@ enum Action {
     Forward,
     Reload,
     Bookmark,
+    Zoom,
+    Downloads,
     Shield,
     Tabs,
     Menu,
@@ -1863,7 +2352,8 @@ wrap_button_delegate! {
                     }
                 }
                 Action::Bookmark => command(BOOKMARK),
-                Action::Tabs | Action::Menu | Action::Shield => {
+                Action::Zoom => command(ZOOM_RESET),
+                Action::Downloads | Action::Tabs | Action::Menu | Action::Shield => {
                     if let Some(button) = button { menu(button, self.action); }
                 }
             }
@@ -2077,6 +2567,8 @@ struct Toolbar {
     tabs: LabelButton,
     menu: LabelButton,
     security: LabelButton,
+    zoom: LabelButton,
+    downloads: LabelButton,
     shield: Option<LabelButton>,
     compact: bool,
 }
@@ -2187,6 +2679,41 @@ fn toolbar() -> Option<Toolbar> {
         panel.add_child_view(Some(&mut View::from(&badge)));
     }
 
+    // Kompaktes Zoom-Badge: erscheint nur, wenn der Zoom != 100 % ist.
+    let zoom = label_button_create(
+        Some(&mut ToolbarButton::new(Action::Zoom)),
+        Some(&CefString::from("100%")),
+    )?;
+    View::from(&zoom).set_background_color(theme::palette().toolbar);
+    zoom.set_enabled_text_colors(theme::palette().text_muted);
+    zoom.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    zoom.set_minimum_size(Some(&Size {
+        width: 44,
+        height: theme::TOOLBAR_BUTTON.height,
+    }));
+    zoom.set_focusable(0);
+    zoom.set_visible(0);
+    zoom.set_accessible_name(Some(&CefString::from("Zoomstufe zurücksetzen")));
+    panel.add_child_view(Some(&mut View::from(&zoom)));
+
+    // Kompaktes Downloads-Popout: erscheint erst, sobald ein Download laeuft/abgeschlossen ist.
+    let downloads = label_button_create(
+        Some(&mut ToolbarButton::new(Action::Downloads)),
+        Some(&CefString::from("↓")),
+    )?;
+    View::from(&downloads).set_background_color(theme::palette().toolbar);
+    downloads.set_enabled_text_colors(theme::palette().text_muted);
+    downloads.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    downloads.set_minimum_size(Some(&Size {
+        width: 44,
+        height: theme::TOOLBAR_BUTTON.height,
+    }));
+    downloads.set_focusable(0);
+    downloads.set_visible(0);
+    downloads.set_tooltip_text(Some(&CefString::from("Downloads")));
+    downloads.set_accessible_name(Some(&CefString::from("Downloads")));
+    panel.add_child_view(Some(&mut View::from(&downloads)));
+
     // Brave-artiges Shield rechts der Adressleiste. Die Zahl bleibt kompakt,
     // die ausfuehrliche Beschreibung liefert der Tooltip.
     let shield = if super::adblock::enabled() {
@@ -2230,11 +2757,54 @@ fn toolbar() -> Option<Toolbar> {
         tabs,
         menu,
         security,
+        zoom,
+        downloads,
         shield,
         compact: false,
     };
     toolbar.set_layout(false)?;
     Some(toolbar)
+}
+
+pub fn refresh_download_badges() {
+    let entries = super::simple_handler::download_entries();
+    let visible = !entries.is_empty();
+    let active_count = entries.iter().filter(|e| e.in_progress).count();
+    let (label, color) = if active_count > 0 {
+        if let Some(first) = entries.iter().find(|e| e.in_progress)
+            && first.percent >= 0
+            && active_count == 1
+        {
+            (format!("↓ {}%", first.percent), theme::palette().accent)
+        } else {
+            (format!("↓ {active_count}"), theme::palette().accent)
+        }
+    } else {
+        ("↓ ✓".to_owned(), theme::palette().success)
+    };
+    let buttons: Vec<LabelButton> = WINDOWS.with_borrow(|all| {
+        all.values()
+            .map(|ui| ui.toolbar.downloads.clone())
+            .collect()
+    });
+    for button in buttons {
+        let was_visible = button.is_visible() != 0;
+        if visible {
+            if CefString::from(&button.text()).to_string() != label {
+                button.set_text(Some(&CefString::from(label.as_str())));
+            }
+            button.set_enabled_text_colors(color);
+            button.set_tooltip_text(Some(&CefString::from(
+                format!("Downloads ({} aktiv, {} gesamt)", active_count, entries.len()).as_str(),
+            )));
+        }
+        if visible != was_visible {
+            button.set_visible(visible as i32);
+            if let Some(window) = button.window() {
+                window.layout();
+            }
+        }
+    }
 }
 
 fn update_shield(button: &LabelButton) {
@@ -2393,6 +2963,10 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
         return;
     };
     let find_panel = find.panel.clone();
+    let Some(tab_search) = tab_search_bar() else {
+        return;
+    };
+    let tab_search_panel = tab_search.panel.clone();
     let mut row = View::from(&bookmarks.panel);
     let mut controls = View::from(&toolbar.panel);
     view.set_prefer_accelerators(1);
@@ -2410,6 +2984,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
                 recovery_bar: recovery_bar.clone(),
                 recovery_button,
                 find,
+                tab_search,
                 tabs: vec![Tab {
                     view: view.clone(),
                     title: "Oxyd".into(),
@@ -2417,7 +2992,9 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
                     sleeping: false,
                     loading: false,
                     progress: 0,
+                    pinned: false,
                     favicon: None,
+                    favicon_png: None,
                     icon_request: 0,
                     last_active: std::time::Instant::now(),
                     media_active: false,
@@ -2436,6 +3013,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     window.add_child_view(Some(&mut row));
     window.add_child_view(Some(&mut View::from(&recovery_bar)));
     window.add_child_view(Some(&mut View::from(&find_panel)));
+    window.add_child_view(Some(&mut View::from(&tab_search_panel)));
     let mut content = View::from(view);
     window.add_child_view(Some(&mut content));
     layout.set_flex_for_view(Some(&mut content), 1);
@@ -2464,6 +3042,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
         window.set_accelerator(WINDOW, b'N'.into(), 0, 1, 0, 1);
     }
     window.set_accelerator(REOPEN, b'T'.into(), 1, 1, 0, 1);
+    window.set_accelerator(TAB_SEARCH, b'A'.into(), 1, 1, 0, 1);
     window.set_accelerator(SLEEP, b'Y'.into(), 1, 1, 0, 1);
     window.set_accelerator(FIND_NEXT, 0x72, 0, 0, 0, 1); // F3
     window.set_accelerator(FIND_PREV, 0x72, 1, 0, 0, 1); // Shift+F3

@@ -94,7 +94,7 @@ fn tor_runtime() -> PathBuf {
     env::var_os("OXYD_TOR_RUNTIME")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            PathBuf::from(env::var_os("HOME").unwrap_or_default()).join(".local/share/oxyd/runtime")
+            super::data_dir().unwrap_or_default().join("runtime")
         })
 }
 

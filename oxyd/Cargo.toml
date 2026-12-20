@@ -35,3 +35,6 @@ cef = { version = "158.1.1+158.0.7", features = ["build-util"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2"
 x11-dl = { version = "2", optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }

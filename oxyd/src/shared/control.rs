@@ -6,11 +6,19 @@
 //! OSR-Browser mit demselben Client wie beim Start erzeugt.
 
 use cef::*;
+#[cfg(unix)]
 use std::io::{Read, Write};
+#[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
+#[cfg(unix)]
 use std::os::unix::net::UnixListener;
+#[cfg(unix)]
 use std::time::Duration;
 
+#[cfg(not(unix))]
+pub fn start(_client: Client) {}
+
+#[cfg(unix)]
 pub fn start(client: Client) {
     let Ok(path) = std::env::var("OXYD_CONTROL_SOCKET") else {
         return;

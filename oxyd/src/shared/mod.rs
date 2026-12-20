@@ -92,6 +92,33 @@ pub fn headless_active() -> bool {
 }
 
 #[allow(dead_code)]
+pub fn config_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("APPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|base| std::path::PathBuf::from(base).join("Oxyd"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config/oxyd"))
+    }
+}
+
+pub fn data_dir() -> Option<std::path::PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var_os("LOCALAPPDATA")
+            .or_else(|| std::env::var_os("USERPROFILE"))
+            .map(|base| std::path::PathBuf::from(base).join("Oxyd"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        std::env::var_os("HOME")
+            .map(|home| std::path::PathBuf::from(home).join(".local/share/oxyd"))
+    }
+}
+
 pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut u8) {
     let switch = CefString::from("type");
     let is_browser_process = cmd_line.has_switch(Some(&switch)) != 1;
@@ -121,11 +148,9 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     let cache_dir = if let Some(root) = session::root() {
         root.join("cef")
     } else if let Some(name) = session::profile() {
-        let home = std::env::var("HOME").expect("Profile requires HOME");
-        assert!(std::path::Path::new(&home).is_absolute());
-        std::path::Path::new(&home)
-            .join(".local/share/oxyd/profiles")
-            .join(name)
+        let base = data_dir().expect("Profile requires HOME or LOCALAPPDATA");
+        assert!(base.is_absolute());
+        base.join("profiles").join(name)
     } else {
         temporary = session::temporary().expect("Temporäres Agentenprofil");
         temporary.cef_path()

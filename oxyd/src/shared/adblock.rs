@@ -157,7 +157,7 @@ pub fn enabled() -> bool {
 }
 
 pub fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share/oxyd/filters"))
+    super::data_dir().map(|dir| dir.join("filters"))
 }
 
 fn read_allowlist() -> Vec<String> {

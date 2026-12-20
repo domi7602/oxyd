@@ -46,6 +46,296 @@ fn load() -> io::Result<Entries> {
     }
 }
 
+fn folders_path() -> io::Result<std::path::PathBuf> {
+    Preferences::path()
+        .map(|p| p.with_extension("bookmark-folders.json"))
+        .ok_or_else(|| io::Error::other("HOME fehlt"))
+}
+
+pub(super) fn load_folders() -> HashMap<String, String> {
+    let Ok(path) = folders_path() else {
+        return HashMap::new();
+    };
+    let Ok(bytes) = std::fs::read(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_folders(map: &HashMap<String, String>) -> io::Result<()> {
+    let path = folders_path()?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("bookmark-folders.tmp");
+    let data = serde_json::to_vec(map)?;
+    std::fs::write(&tmp, data)?;
+    std::fs::rename(tmp, path)?;
+    Ok(())
+}
+
+pub(super) fn set_folder(url: &str, folder: &str) {
+    let mut map = load_folders();
+    let trimmed = folder.trim();
+    if trimmed.is_empty() {
+        map.remove(url);
+    } else {
+        map.insert(url.to_owned(), trimmed.chars().take(64).collect());
+    }
+    if let Err(e) = save_folders(&map) {
+        eprintln!("Oxyd: Lesezeichen-Ordner: {e}");
+    }
+}
+
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+}
+
+fn unescape_html(s: &str) -> String {
+    s.replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+pub(super) fn export_netscape_html(
+    items: &[(String, String)],
+    folders: &HashMap<String, String>,
+) -> String {
+    let mut out = String::from(
+        "<!DOCTYPE NETSCAPE-Bookmark-file-1>\n\
+         <!-- Oxyd Lesezeichen-Export -->\n\
+         <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
+         <TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
+    );
+    let mut grouped: std::collections::BTreeMap<String, Vec<&(String, String)>> =
+        std::collections::BTreeMap::new();
+    let mut root = Vec::new();
+    for item in items {
+        if let Some(folder) = folders.get(&item.1)
+            && !folder.is_empty()
+        {
+            grouped.entry(folder.clone()).or_default().push(item);
+        } else {
+            root.push(item);
+        }
+    }
+    for (title, url) in root {
+        out.push_str(&format!(
+            "    <DT><A HREF=\"{}\">{}</A>\n",
+            escape_html(url),
+            escape_html(title)
+        ));
+    }
+    for (folder, members) in grouped {
+        out.push_str(&format!(
+            "    <DT><H3>{}</H3>\n    <DL><p>\n",
+            escape_html(&folder)
+        ));
+        for (title, url) in members {
+            out.push_str(&format!(
+                "        <DT><A HREF=\"{}\">{}</A>\n",
+                escape_html(url),
+                escape_html(title)
+            ));
+        }
+        out.push_str("    </DL><p>\n");
+    }
+    out.push_str("</DL><p>\n");
+    out
+}
+
+fn find_ascii_ci(haystack: &str, needle: &str, from: usize) -> Option<usize> {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.is_empty() || from + n.len() > h.len() {
+        return None;
+    }
+    (from..=h.len() - n.len()).find(|&i| h[i..i + n.len()].eq_ignore_ascii_case(n))
+}
+
+fn starts_with_ascii_ci(s: &str, prefix: &str) -> bool {
+    let sb = s.as_bytes();
+    let pb = prefix.as_bytes();
+    sb.len() >= pb.len() && sb[..pb.len()].eq_ignore_ascii_case(pb)
+}
+
+fn extract_href(tag: &str) -> Option<String> {
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        let at_boundary = i == 0 || bytes[i - 1].is_ascii_whitespace();
+        if at_boundary && bytes[i..i + 4].eq_ignore_ascii_case(b"href") {
+            let mut j = i + 4;
+            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                j += 1;
+            }
+            if j < bytes.len() && bytes[j] == b'=' {
+                j += 1;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && (bytes[j] == b'"' || bytes[j] == b'\'') {
+                    let quote = bytes[j];
+                    let start = j + 1;
+                    if let Some(rel_end) = bytes[start..].iter().position(|&b| b == quote) {
+                        return Some(unescape_html(&tag[start..start + rel_end]));
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub(super) fn parse_netscape_html(html: &str) -> Vec<(String, String, Option<String>)> {
+    let mut out = Vec::new();
+    let mut folder_stack: Vec<String> = Vec::new();
+    let mut pos = 0;
+    while let Some(rel_lt) = html[pos..].find('<') {
+        let start = pos + rel_lt;
+        let Some(rel_gt) = html[start..].find('>') else {
+            break;
+        };
+        let end = start + rel_gt;
+        let raw_tag = &html[start + 1..end];
+        if starts_with_ascii_ci(raw_tag, "h3")
+            && raw_tag
+                .as_bytes()
+                .get(2)
+                .is_none_or(|b| b.is_ascii_whitespace())
+        {
+            let content_start = end + 1;
+            if let Some(close) = find_ascii_ci(html, "</h3>", content_start) {
+                let name = unescape_html(html[content_start..close].trim());
+                if !name.is_empty() {
+                    folder_stack.push(name);
+                }
+                pos = close + 5;
+                continue;
+            }
+        } else if starts_with_ascii_ci(raw_tag, "/dl") {
+            folder_stack.pop();
+        } else if starts_with_ascii_ci(raw_tag, "a")
+            && raw_tag
+                .as_bytes()
+                .get(1)
+                .is_some_and(|b| b.is_ascii_whitespace())
+            && let Some(url) = extract_href(raw_tag)
+        {
+            let content_start = end + 1;
+            let title = find_ascii_ci(html, "</a>", content_start)
+                .map(|close| unescape_html(html[content_start..close].trim()))
+                .unwrap_or_default();
+            if allowed(&url) {
+                let title = if title.is_empty() { url.clone() } else { title };
+                let folder = folder_stack.last().cloned();
+                out.push((title, url, folder));
+            }
+        }
+        pos = end + 1;
+    }
+    out
+}
+
+pub(super) fn prompt_import_html(window_id: i32) {
+    if !super::pages::persistent() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let output = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=Lesezeichen importieren (HTML)",
+                "--file-filter=HTML-Lesezeichen (*.html *.htm)|*.html *.htm",
+            ])
+            .output();
+        let Ok(out) = output else { return };
+        if !out.status.success() {
+            return;
+        }
+        let file = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if file.is_empty() {
+            return;
+        }
+        let Ok(content) = std::fs::read_to_string(&file) else {
+            eprintln!("Oxyd: Konnte Lesezeichen-Datei nicht lesen: {file}");
+            return;
+        };
+        let parsed = parse_netscape_html(&content);
+        if parsed.is_empty() {
+            return;
+        }
+        post_task(
+            ThreadId::UI,
+            Some(&mut ImportBookmarksTask::new(window_id, parsed)),
+        );
+    });
+}
+
+wrap_task! {
+    struct ImportBookmarksTask {
+        window_id: i32,
+        items: Vec<(String, String, Option<String>)>,
+    }
+    impl Task {
+        fn execute(&self) {
+            let mut folders = load_folders();
+            let items = self.items.clone();
+            let _ = change(|entries| {
+                for (title, url, folder) in items {
+                    if !entries.iter().any(|(_, existing)| existing == &url) {
+                        entries.push((title, url.clone()));
+                    }
+                    if let Some(name) = folder {
+                        folders.insert(url, name);
+                    }
+                }
+            });
+            let _ = save_folders(&folders);
+            super::in_window(self.window_id, || {
+                super::pages::refresh_all();
+            });
+        }
+    }
+}
+
+pub(super) fn prompt_export_html() {
+    if !super::pages::persistent() {
+        return;
+    }
+    let items = entries();
+    let folders = load_folders();
+    std::thread::spawn(move || {
+        let output = Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                "--title=Lesezeichen exportieren (HTML)",
+                "--filename=oxyd-lesezeichen.html",
+            ])
+            .output();
+        let Ok(out) = output else { return };
+        if !out.status.success() {
+            return;
+        }
+        let file = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if file.is_empty() {
+            return;
+        }
+        let html = export_netscape_html(&items, &folders);
+        if let Err(e) = std::fs::write(&file, html) {
+            eprintln!("Oxyd: Lesezeichen-Export fehlgeschlagen: {e}");
+        }
+    });
+}
+
 pub(super) fn entries() -> Vec<(String, String)> {
     load().unwrap_or_default()
 }
@@ -563,8 +853,16 @@ fn show_context_menu(window_id: i32, index: usize, x: i32, y: i32) {
         model.add_item(3, Some(&CefString::from("Umbenennen")));
         model.add_item(4, Some(&CefString::from("URL bearbeiten")));
         model.add_item(5, Some(&CefString::from("Adresse kopieren")));
+        if super::pages::persistent() {
+            model.add_item(7, Some(&CefString::from("Ordner setzen…")));
+        }
         model.add_separator();
         model.add_item(6, Some(&CefString::from("Löschen")));
+        if super::pages::persistent() {
+            model.add_separator();
+            model.add_item(8, Some(&CefString::from("Lesezeichen importieren (HTML)…")));
+            model.add_item(9, Some(&CefString::from("Lesezeichen exportieren (HTML)…")));
+        }
         for (kind, color) in theme::menu_colors() {
             model.set_color_at(-1, kind, color);
         }
@@ -587,6 +885,9 @@ fn handle_context_command(window_id: i32, index: usize, command_id: i32) {
         4 => edit_with_zenity(window_id, index, true),
         5 => copy_url(window_id, index),
         6 => post_action(window_id, BookmarkAction::Delete(index)),
+        7 => edit_folder_with_zenity(window_id, index),
+        8 => prompt_import_html(window_id),
+        9 => prompt_export_html(),
         _ => {}
     });
 }
@@ -609,6 +910,30 @@ fn copy_url(window_id: i32, index: usize) {
             r#"(async()=>{{const text={quoted};try{{await navigator.clipboard.writeText(text)}}catch{{const field=document.createElement('textarea');field.value=text;field.style.position='fixed';field.style.opacity='0';document.body.append(field);field.select();document.execCommand('copy');field.remove();}}}})()"#
         );
         frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+    });
+}
+
+fn edit_folder_with_zenity(window_id: i32, index: usize) {
+    let Some((_, url)) = entry(index) else {
+        return;
+    };
+    let current = load_folders().get(&url).cloned().unwrap_or_default();
+    std::thread::spawn(move || {
+        let output = Command::new("zenity")
+            .args([
+                "--entry",
+                "--title=Lesezeichen-Ordner",
+                "--text=Ordnername (leer lassen zum Entfernen):",
+            ])
+            .arg(format!("--entry-text={current}"))
+            .output();
+        if let Ok(out) = output
+            && out.status.success()
+        {
+            let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            set_folder(&url, &value);
+            let _ = window_id;
+        }
     });
 }
 

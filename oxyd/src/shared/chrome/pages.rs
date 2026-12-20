@@ -273,6 +273,27 @@ fn window_ids() -> Vec<i32> {
     WINDOWS.with_borrow(|windows| windows.keys().copied().collect())
 }
 
+pub(super) fn save_workspace(name: &str) -> io::Result<()> {
+    if !persistent() {
+        return Err(io::Error::other(
+            "Arbeitsbereiche sind in privaten Sitzungen deaktiviert.",
+        ));
+    }
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(io::Error::other(
+            "Bitte einen Namen mit 1–64 Zeichen wählen.",
+        ));
+    }
+    let mut library = Library::load()?;
+    let snapshot =
+        workspace().ok_or_else(|| io::Error::other("Keine Web-Tabs in diesem Fenster."))?;
+    library.workspaces.insert(name.to_owned(), snapshot);
+    library.save()?;
+    refresh_all();
+    Ok(())
+}
+
 pub(super) fn refresh_all() {
     for id in window_ids() {
         in_window(id, refresh);

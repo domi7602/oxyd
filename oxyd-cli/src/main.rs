@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -424,6 +425,12 @@ fn headless_control_socket() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
+#[cfg(not(unix))]
+fn new_tab_via_control(_port: u16, _socket: &Path) -> Result<Value, String> {
+    Err("Steuer-Socket wird auf diesem System nicht unterstuetzt".into())
+}
+
+#[cfg(unix)]
 fn new_tab_via_control(port: u16, socket: &Path) -> Result<Value, String> {
     let before: HashSet<String> = page_targets(port)?
         .into_iter()
@@ -1286,10 +1293,18 @@ fn same_display(a: &str, b: &str) -> bool {
 }
 
 fn display_ready(display: &str) -> bool {
-    let Some(num) = display_number(display) else {
-        return false;
-    };
-    std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{num}")).is_ok()
+    #[cfg(unix)]
+    {
+        let Some(num) = display_number(display) else {
+            return false;
+        };
+        std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{num}")).is_ok()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = display;
+        false
+    }
 }
 
 fn cdp_ready(port: u16) -> bool {
