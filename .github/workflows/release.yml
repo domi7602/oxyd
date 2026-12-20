@@ -123,14 +123,27 @@ jobs:
         shell: pwsh
         run: |
           $env:CEF_PATH = Join-Path $PWD ".cef"
+          New-Item -ItemType Directory -Force -Path $env:CEF_PATH | Out-Null
           cargo build --release --no-default-features -p oxyd
           cargo build --release -p oxyd-cli
 
       - name: Bundle zusammenstellen
         shell: pwsh
         run: |
-          $cef = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" | Select-Object -First 1 -ExpandProperty DirectoryName
-          if (-not $cef) { throw "libcef.dll nicht gefunden unter .cef" }
+          $cef = $null
+          foreach ($root in @(".cef", "target\release")) {
+            if (Test-Path $root) {
+              $found = Get-ChildItem -Path $root -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+              if ($found) { $cef = $found.DirectoryName; break }
+            }
+          }
+          if (-not $cef) {
+            Write-Host "Inhalt von .cef:"
+            if (Test-Path ".cef") { Get-ChildItem -Path ".cef" -Recurse -Depth 3 | Select-Object -ExpandProperty FullName }
+            Write-Host "DLLs in target\release:"
+            Get-ChildItem -Path "target\release" -Filter "*.dll" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName
+            throw "libcef.dll nicht gefunden"
+          }
           Write-Host "CEF: $cef"
           New-Item -ItemType Directory -Force -Path "stage", "dist" | Out-Null
           Copy-Item -Path "$cef\*" -Destination "stage\" -Recurse -Force -Exclude "include", "cmake", "libcef_dll", "Debug", "tests", "*.lib", "*.pdb"
