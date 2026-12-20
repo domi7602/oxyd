@@ -330,24 +330,16 @@ fn prompt_save_workspace(window_id: i32) {
         return;
     }
     std::thread::spawn(move || {
-        let output = std::process::Command::new("zenity")
-            .args([
-                "--entry",
-                "--title=In Arbeitsbereich speichern",
-                "--text=Name für den Arbeitsbereich:",
-                "--entry-text=Recherche",
-            ])
-            .output();
-        if let Ok(out) = output
-            && out.status.success()
+        if let Some(name) = crate::shared::dialog::prompt_text(
+            "In Arbeitsbereich speichern",
+            "Name für den Arbeitsbereich:",
+            "Recherche",
+        ) && !name.is_empty()
         {
-            let name = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            if !name.is_empty() {
-                post_task(
-                    ThreadId::UI,
-                    Some(&mut SaveWorkspaceTask::new(window_id, name)),
-                );
-            }
+            post_task(
+                ThreadId::UI,
+                Some(&mut SaveWorkspaceTask::new(window_id, name)),
+            );
         }
     });
 }

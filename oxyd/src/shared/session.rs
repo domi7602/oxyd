@@ -373,20 +373,15 @@ pub fn status() -> String {
 pub fn open(use_tor: bool, url: Option<&str>) {
     let target = url.map(str::to_owned);
     std::thread::spawn(move || {
-        if target.is_some() {
-            let ok = Command::new("zenity")
-                .env_remove("LD_LIBRARY_PATH")
-                .args([
-                    "--question",
-                    "--title=Oxyd",
-                    "--text=Diese Adresse benötigt Tor. In einem privaten Tor-Fenster öffnen?",
-                    "--ok-label=Tor öffnen",
-                    "--cancel-label=Abbrechen",
-                ])
-                .status();
-            if !ok.is_ok_and(|s| s.success()) {
-                return;
-            }
+        if target.is_some()
+            && !crate::shared::dialog::confirm(
+                "Oxyd",
+                "Diese Adresse benötigt Tor. In einem privaten Tor-Fenster öffnen?",
+                "Tor öffnen",
+                "Abbrechen",
+            )
+        {
+            return;
         }
         let Ok(exe) = env::current_exe() else { return };
         let mut cmd = Command::new(exe);
@@ -398,10 +393,10 @@ pub fn open(use_tor: bool, url: Option<&str>) {
             cmd.arg(format!("--url={url}"));
         }
         if !cmd.status().is_ok_and(|s| s.success()) {
-            let _ = Command::new("zenity")
-                .env_remove("LD_LIBRARY_PATH")
-                .args(["--error", "--title=Oxyd", "--text=Private Sitzung konnte nicht gestartet werden. Tor-Installation prüfen."])
-                .status();
+            crate::shared::dialog::alert_error(
+                "Oxyd",
+                "Private Sitzung konnte nicht gestartet werden. Tor-Installation prüfen.",
+            );
         }
     });
 }

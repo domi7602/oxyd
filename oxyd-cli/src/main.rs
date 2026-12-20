@@ -425,19 +425,31 @@ fn headless_control_socket() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 fn new_tab_via_control(_port: u16, _socket: &Path) -> Result<Value, String> {
     Err("Steuer-Socket wird auf diesem System nicht unterstuetzt".into())
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 fn new_tab_via_control(port: u16, socket: &Path) -> Result<Value, String> {
     let before: HashSet<String> = page_targets(port)?
         .into_iter()
         .filter_map(|t| t.get("id").and_then(|id| id.as_str()).map(str::to_owned))
         .collect();
+    #[cfg(unix)]
     let mut stream = UnixStream::connect(socket)
         .map_err(|e| format!("Steuer-Socket {}: {e}", socket.display()))?;
+    #[cfg(windows)]
+    let mut stream = {
+        let raw = std::fs::read_to_string(socket)
+            .map_err(|e| format!("Steuer-Portdatei {}: {e}", socket.display()))?;
+        let ctrl_port: u16 = raw
+            .trim()
+            .parse()
+            .map_err(|_| format!("Ungueltiger Steuer-Port in {}", socket.display()))?;
+        TcpStream::connect(("127.0.0.1", ctrl_port))
+            .map_err(|e| format!("Steuer-Port 127.0.0.1:{ctrl_port}: {e}"))?
+    };
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     stream

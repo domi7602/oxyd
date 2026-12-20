@@ -217,6 +217,10 @@ fn detect_mode() -> Mode {
             return mode;
         }
     }
+    #[cfg(target_os = "windows")]
+    if let Some(mode) = windows_registry_mode() {
+        return mode;
+    }
     if let Some(mode) = gsettings_color_scheme() {
         return mode;
     }
@@ -224,6 +228,43 @@ fn detect_mode() -> Mode {
         return mode;
     }
     Mode::Dark
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn mode_from_windows_reg_output(output: &str) -> Option<Mode> {
+    for line in output.lines() {
+        if !line.to_ascii_lowercase().contains("appsuselighttheme") {
+            continue;
+        }
+        let val = line.split_whitespace().last()?;
+        return match val.to_ascii_lowercase().as_str() {
+            "0x0" | "0" => Some(Mode::Dark),
+            "0x1" | "1" => Some(Mode::Light),
+            _ => None,
+        };
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn windows_registry_mode() -> Option<Mode> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let output = std::process::Command::new("reg")
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "/v",
+            "AppsUseLightTheme",
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    mode_from_windows_reg_output(&text)
 }
 
 fn gsettings_value(key: &str) -> Option<String> {
@@ -331,5 +372,14 @@ mod tests {
     #[test]
     fn alpha_erhaelt_rgb() {
         assert_eq!(with_alpha(0xffb4572f, 0x29), 0x29b4572f);
+    }
+
+    #[test]
+    fn windows_registry_ausgabe_erkennen() {
+        let dark = "\r\nHKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize\r\n    AppsUseLightTheme    REG_DWORD    0x0\r\n";
+        let light = "    AppsUseLightTheme    REG_DWORD    0x1\n";
+        assert_eq!(mode_from_windows_reg_output(dark), Some(Mode::Dark));
+        assert_eq!(mode_from_windows_reg_output(light), Some(Mode::Light));
+        assert_eq!(mode_from_windows_reg_output("kein wert"), None);
     }
 }

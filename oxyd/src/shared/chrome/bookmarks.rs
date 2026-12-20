@@ -8,7 +8,6 @@ use super::{PREFS, Preferences, UI, active, current_url, navigate};
 use cef::*;
 use std::collections::HashMap;
 use std::io;
-use std::process::Command;
 
 type Entries = Vec<(String, String)>; // (title, URL)
 
@@ -312,23 +311,11 @@ pub(super) fn prompt_import_html(window_id: i32) {
         return;
     }
     std::thread::spawn(move || {
-        let output = Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--title=Lesezeichen importieren (HTML)",
-                "--file-filter=HTML-Lesezeichen (*.html *.htm)|*.html *.htm",
-            ])
-            .output();
-        let Ok(out) = output else { return };
-        if !out.status.success() {
+        let Some(file) = crate::shared::dialog::pick_open_html_file("Lesezeichen importieren (HTML)") else {
             return;
-        }
-        let file = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if file.is_empty() {
-            return;
-        }
+        };
         let Ok(content) = std::fs::read_to_string(&file) else {
-            eprintln!("Oxyd: Konnte Lesezeichen-Datei nicht lesen: {file}");
+            eprintln!("Oxyd: Konnte Lesezeichen-Datei nicht lesen: {}", file.display());
             return;
         };
         let parsed = parse_netscape_html(&content);
@@ -383,23 +370,12 @@ pub(super) fn prompt_export_html() {
     let items = entries();
     let folders = load_folders();
     std::thread::spawn(move || {
-        let output = Command::new("zenity")
-            .args([
-                "--file-selection",
-                "--save",
-                "--confirm-overwrite",
-                "--title=Lesezeichen exportieren (HTML)",
-                "--filename=oxyd-lesezeichen.html",
-            ])
-            .output();
-        let Ok(out) = output else { return };
-        if !out.status.success() {
+        let Some(file) = crate::shared::dialog::pick_save_html_file(
+            "Lesezeichen exportieren (HTML)",
+            "oxyd-lesezeichen.html",
+        ) else {
             return;
-        }
-        let file = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if file.is_empty() {
-            return;
-        }
+        };
         let html = export_netscape_html(&items, &folders);
         if let Err(e) = std::fs::write(&file, html) {
             eprintln!("Oxyd: Lesezeichen-Export fehlgeschlagen: {e}");
@@ -1117,23 +1093,17 @@ fn edit_folder_with_zenity(window_id: i32, index: usize) {
     };
     let current = load_folders().get(&url).cloned().unwrap_or_default();
     std::thread::spawn(move || {
-        let output = Command::new("zenity")
-            .args([
-                "--entry",
-                "--title=Lesezeichen-Ordner",
-                "--text=Ordnername (leer lassen zum Entfernen):",
-            ])
-            .arg(format!("--entry-text={current}"))
-            .output();
-        if let Ok(out) = output
-            && out.status.success()
-        {
-            let value = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-            post_task(
-                ThreadId::UI,
-                Some(&mut SetFolderTask::new(window_id, url, value)),
-            );
-        }
+        let Some(value) = crate::shared::dialog::prompt_text(
+            "Lesezeichen-Ordner",
+            "Ordnername (leer lassen zum Entfernen):",
+            &current,
+        ) else {
+            return;
+        };
+        post_task(
+            ThreadId::UI,
+            Some(&mut SetFolderTask::new(window_id, url, value)),
+        );
     });
 }
 
@@ -1142,39 +1112,24 @@ fn edit_with_zenity(window_id: i32, index: usize, edit_url: bool) {
         return;
     };
     std::thread::spawn(move || {
-        let mut command = Command::new("zenity");
-        if edit_url {
-            command
-                .args(["--entry", "--title=URL bearbeiten", "--text=URL"])
-                .arg(format!("--entry-text={url}"));
+        let value = if edit_url {
+            crate::shared::dialog::prompt_text("URL bearbeiten", "URL", &url)
         } else {
-            command
-                .args(["--entry", "--title=Lesezeichen umbenennen", "--text=Name"])
-                .arg(format!("--entry-text={title}"));
+            crate::shared::dialog::prompt_text("Lesezeichen umbenennen", "Name", &title)
+        };
+        let Some(value) = value else { return };
+        if value.is_empty() {
+            return;
         }
-        match command.output() {
-            Ok(output) => {
-                if !output.status.success() {
-                    let error = String::from_utf8_lossy(&output.stderr);
-                    eprintln!("Lesezeichen-Dialog: {error}");
-                    return;
-                }
-                let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                if value.is_empty() {
-                    return;
-                }
-                let action = if edit_url {
-                    BookmarkAction::Edit { index, url: value }
-                } else {
-                    BookmarkAction::Rename {
-                        index,
-                        title: value,
-                    }
-                };
-                post_action(window_id, action);
+        let action = if edit_url {
+            BookmarkAction::Edit { index, url: value }
+        } else {
+            BookmarkAction::Rename {
+                index,
+                title: value,
             }
-            Err(error) => eprintln!("Lesezeichen-Dialog: {error}"),
-        }
+        };
+        post_action(window_id, action);
     });
 }
 
