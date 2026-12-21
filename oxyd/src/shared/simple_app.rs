@@ -1,5 +1,7 @@
+use cef::wrapper::message_router::MessageRouterRendererSideHandlerCallbacks;
 use cef::*;
 use std::cell::RefCell;
+use std::sync::Arc;
 
 use super::simple_handler::*;
 
@@ -133,9 +135,8 @@ wrap_window_delegate! {
         }
 
         fn on_window_activation_changed(&self, window: Option<&mut Window>, active: i32) {
-            if self.start_url.is_some() && active != 0 {
-                if let Some(w) = window { super::chrome::activate(w); }
-            }
+            if self.start_url.is_some() && active != 0
+                && let Some(w) = window { super::chrome::activate(w); }
         }
 
         fn on_window_bounds_changed(&self, window: Option<&mut Window>, _new_bounds: Option<&Rect>) {
@@ -165,9 +166,8 @@ wrap_window_delegate! {
         }
 
         fn on_window_destroyed(&self, window: Option<&mut Window>) {
-            if self.start_url.is_some() {
-                if let Some(w) = window { super::chrome::clear(w.id()); }
-            }
+            if self.start_url.is_some()
+                && let Some(w) = window { super::chrome::clear(w.id()); }
             let mut browser_view = self.browser_view.borrow_mut();
             *browser_view = None;
         }
@@ -190,13 +190,10 @@ wrap_window_delegate! {
                 return window.map_or(1, |w|super::chrome::in_window(w.id(),super::chrome::can_close));
             }
             let browser_view = self.browser_view.borrow();
-            let browser_view = browser_view.as_ref().expect("BrowserView is None");
-            if let Some(browser) = browser_view.browser() {
-                let browser_host = browser.host().expect("BrowserHost is None");
-                browser_host.try_close_browser()
-            } else {
-                1
-            }
+            let Some(browser) = browser_view.as_ref().and_then(|view| view.browser()) else {
+                return 1;
+            };
+            browser.host().map_or(1, |host| host.try_close_browser())
         }
 
         fn initial_show_state(&self, _window: Option<&mut Window>) -> ShowState {
@@ -224,8 +221,12 @@ wrap_browser_view_delegate! {
             _client: Option<&mut Client>,
             is_devtools: i32,
         ) -> Option<BrowserViewDelegate> {
-            if is_devtools != 0 { return None; }
-            Some(SimpleBrowserViewDelegate::new(self.runtime_style))
+            let style = if is_devtools != 0 {
+                RuntimeStyle::ALLOY
+            } else {
+                self.runtime_style
+            };
+            Some(SimpleBrowserViewDelegate::new(style))
         }
 
         fn on_popup_browser_view_created(
@@ -236,16 +237,20 @@ wrap_browser_view_delegate! {
         ) -> i32 {
             if is_devtools == 0 && self.runtime_style == RuntimeStyle::ALLOY {
                 if let Some(w)=_browser_view.and_then(|v|v.window()){super::chrome::activate(&w);}
-                if let Some(view) = popup_browser_view.as_deref() {
-                    if super::chrome::attach_tab(view) {
+                if let Some(view) = popup_browser_view.as_deref()
+                    && super::chrome::attach_tab(view) {
                         return 1;
                     }
-                }
             }
             // DevTools and Chrome-style windows need a separate host.
+            let runtime_style = if is_devtools != 0 {
+                RuntimeStyle::ALLOY
+            } else {
+                self.runtime_style
+            };
             let mut window_delegate = SimpleWindowDelegate::new(
                 RefCell::new(popup_browser_view.cloned()),
-                self.runtime_style,
+                runtime_style,
                 ShowState::NORMAL,
                 None,
                 Vec::new(),
@@ -292,31 +297,58 @@ wrap_app! {
                 );
             }
 
-            let port = std::env::var("OXYD_AGENT_PORT")
-                .ok()
-                .filter(|p| p.parse::<u16>().is_ok())
-                .or_else(|| {
-                    let from_switch = CefString::from(&cl.switch_value(Some(&CefString::from(
-                        "agent-port",
-                    ))))
-                    .to_string();
-                    from_switch
-                        .parse::<u16>()
-                        .is_ok()
-                        .then_some(from_switch)
-                });
-
-            if let Some(port) = port {
-                cl.append_switch_with_value(
-                    Some(&CefString::from("remote-debugging-port")),
-                    Some(&CefString::from(port.as_str())),
-                );
-                println!("agent steering active: CDP on 127.0.0.1:{port}");
-            }
+            super::cdp::configure(cl);
         }
 
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(SimpleBrowserProcessHandler::new(RefCell::new(None)))
+        }
+
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(SimpleRenderProcessHandler::new(
+                super::chrome::editor::renderer_router(),
+            ))
+        }
+    }
+}
+
+wrap_render_process_handler! {
+    struct SimpleRenderProcessHandler {
+        router: Arc<cef::wrapper::message_router::RendererSideRouter>,
+    }
+    impl RenderProcessHandler {
+        fn on_context_created(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            context: Option<&mut V8Context>,
+        ) {
+            self.router
+                .on_context_created(browser.cloned(), frame.cloned(), context.cloned());
+        }
+        fn on_context_released(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            context: Option<&mut V8Context>,
+        ) {
+            self.router
+                .on_context_released(browser.cloned(), frame.cloned(), context.cloned());
+        }
+        fn on_process_message_received(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> i32 {
+            self.router.on_process_message_received(
+                browser.cloned(),
+                frame.cloned(),
+                Some(source_process),
+                message.cloned(),
+            )
+                .into()
         }
     }
 }
@@ -355,6 +387,9 @@ wrap_browser_process_handler! {
                     use_alloy_style,
                 )));
             }
+            // Strg+Mausrad-Zoom wird von Chromium ohne CEF-Callback veraendert;
+            // der Poll haelt den Prozent-Badge dazu aktuell.
+            super::chrome::start_zoom_poll();
 
             // Specify CEF browser settings here.
             let settings = BrowserSettings {

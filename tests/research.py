@@ -165,6 +165,7 @@ def stop(env, port):
 def research_run(base, run_number):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, HOME=tmp, XDG_RUNTIME_DIR=tmp)
+        env.pop('OXYD_AGENT_SOCKET', None)
         env.pop('DISPLAY', None)
         env.pop('WAYLAND_DISPLAY', None)
         # Keine Filterdownloads waehrend des Tests: Platzhalter listen wie im

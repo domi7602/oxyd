@@ -6,14 +6,12 @@
 //! sodass keine String-Escaping- oder Injection-Probleme entstehen.
 
 use std::path::PathBuf;
-#[cfg(not(target_os = "windows"))]
-use std::process::Command;
 
 #[cfg(target_os = "windows")]
 fn run_powershell(script: &str, envs: &[(&str, &str)]) -> Option<std::process::Output> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let mut cmd = std::process::Command::new("powershell.exe");
+    let mut cmd = super::command("powershell.exe");
     cmd.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", script])
         .creation_flags(CREATE_NO_WINDOW);
     for (k, v) in envs {
@@ -76,7 +74,7 @@ exit 1
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let out = Command::new("zenity")
+        let out = super::command("zenity")
             .args([
                 "--entry",
                 &format!("--title={title}"),
@@ -115,10 +113,11 @@ exit 1
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Command::new("zenity")
+        super::command("zenity")
             .env_remove("LD_LIBRARY_PATH")
             .args([
                 "--question",
+                "--default-cancel",
                 &format!("--title={title}"),
                 &format!("--text={text}"),
                 &format!("--ok-label={ok_label}"),
@@ -148,7 +147,7 @@ Add-Type -AssemblyName System.Windows.Forms
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = Command::new("zenity")
+        let _ = super::command("zenity")
             .env_remove("LD_LIBRARY_PATH")
             .args([
                 "--error",
@@ -156,6 +155,54 @@ Add-Type -AssemblyName System.Windows.Forms
                 &format!("--text={text}"),
             ])
             .status();
+    }
+}
+
+pub fn pick_save_text_file(title: &str, default_name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.SaveFileDialog
+$dlg.Title = $env:OXYD_DLG_TITLE
+$dlg.FileName = $env:OXYD_DLG_DEFAULT
+$dlg.Filter = 'Text und Markdown (*.txt;*.md;*.markdown)|*.txt;*.md;*.markdown|Alle Dateien (*.*)|*.*'
+$dlg.OverwritePrompt = $true
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.FileName)
+    exit 0
+}
+exit 1
+"#;
+        let out = run_powershell(
+            script,
+            &[("OXYD_DLG_TITLE", title), ("OXYD_DLG_DEFAULT", default_name)],
+        )?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let out = super::command("zenity")
+            .args([
+                "--file-selection",
+                "--save",
+                "--confirm-overwrite",
+                &format!("--title={title}"),
+                &format!("--filename={default_name}"),
+                "--file-filter=Text und Markdown (*.txt *.md *.markdown)|*.txt *.md *.markdown",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!path.is_empty()).then(|| PathBuf::from(path))
     }
 }
 
@@ -183,11 +230,52 @@ exit 1
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let out = Command::new("zenity")
+        let out = super::command("zenity")
             .args([
                 "--file-selection",
                 &format!("--title={title}"),
                 "--file-filter=HTML-Lesezeichen (*.html *.htm)|*.html *.htm",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+}
+
+pub fn pick_open_theme_file(title: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = $env:OXYD_DLG_TITLE
+$dlg.Filter = 'BetterDiscord-Themes (*.theme.css;*.css)|*.theme.css;*.css|Alle Dateien (*.*)|*.*'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.FileName)
+    exit 0
+}
+exit 1
+"#;
+        let out = run_powershell(script, &[("OXYD_DLG_TITLE", title)])?;
+        if !out.status.success() {
+            return None;
+        }
+        let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        (!path.is_empty()).then(|| PathBuf::from(path))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let out = super::command("zenity")
+            .env_remove("LD_LIBRARY_PATH")
+            .args([
+                "--file-selection",
+                &format!("--title={title}"),
+                "--file-filter=BetterDiscord-Themes (*.theme.css *.css)|*.theme.css *.css",
             ])
             .output()
             .ok()?;
@@ -228,7 +316,7 @@ exit 1
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let out = Command::new("zenity")
+        let out = super::command("zenity")
             .args([
                 "--file-selection",
                 "--save",

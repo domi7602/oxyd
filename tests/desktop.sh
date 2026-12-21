@@ -10,9 +10,31 @@ export HOME=$root XDG_RUNTIME_DIR=$root DBUS_SESSION_BUS_ADDRESS=unix:path=$root
 export GTK_USE_PORTAL=0 OXYD_PROFILE=test
 unset WAYLAND_DISPLAY OXYD_HEADLESS OXYD_TOR_PORT OXYD_SESSION_DIR
 export OXYD_AGENT_PORT=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1])')
-# Kein Netzzugriff beim Teststart: Platzhalterlisten genuegen der Engine.
+sock=$XDG_RUNTIME_DIR/oxyd/cdp-$OXYD_AGENT_PORT.sock
+fixture_port=$(python3 -c 'import socket;s=socket.socket();s.bind(("127.0.0.1",0));print(s.getsockname()[1]);s.close()')
+python3 - "$fixture_port" <<'PY' &
+import http.server, socketserver, sys
+routes = {
+    "/json/version": b'{"Browser":"fixture"}',
+    "/json/list": b"[]",
+    "/json/protocol": b"{}",
+}
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        body = routes.get(self.path, b"{}")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+    def log_message(self, *_args):
+        pass
+socketserver.TCPServer(("127.0.0.1", int(sys.argv[1])), Handler).serve_forever()
+PY
+fixture_pid=$!
+# Kein Netzzugriff beim Teststart: Platzhalterlisten fuer alle Quellen genuegen der Engine.
 mkdir -p "$HOME/.local/share/oxyd/filters"
-for name in easylist easyprivacy badware pgl; do
+for name in easylist easyprivacy badware pgl ubo-filters ubo-quick-fixes ubo-privacy ubo-unbreak ubo-filters-general; do
     for _ in $(seq 200); do echo '! offline placeholder'; done >"$HOME/.local/share/oxyd/filters/$name.txt"
 done
 openbox >"$root/wm" 2>&1 & wm=$!
@@ -22,11 +44,13 @@ cleanup(){
         wait "$pid" 2>/dev/null || :
     fi
     kill "$wm" 2>/dev/null || :
+    kill "$fixture_pid" 2>/dev/null || :
+    wait "$fixture_pid" 2>/dev/null || :
     sleep .4
     rm -rf "$root"
 }
 trap cleanup EXIT
-trap 'echo "Desktop-Test fehlgeschlagen: Zeile $LINENO" >&2; cli list >&2 || true; if [[ -f ${journal:-} ]]; then cat "$journal" >&2; fi' ERR
+trap 'echo "Desktop-Test fehlgeschlagen: Zeile $LINENO" >&2; cli list >&2 || true; if [[ -f ${journal:-} ]]; then cat "$journal" >&2; fi; if [[ -f $root/log ]]; then tail -120 "$root/log" >&2; fi' ERR
 cli(){ "${OXYD_TEST_CLI:-target/release/oxyd-cli}" --port "$OXYD_AGENT_PORT" "$@"; }
 key(){ xdotool key --clearmodifiers "$1"; sleep .5; }
 start(){
@@ -41,7 +65,7 @@ start(){
 }
 start
 [[ $(cli list | wc -l) == 1 ]] # Tab-Leiste, Stern und Lesezeichen sind keine Benutzer-Tabs.
-url=http://127.0.0.1:$OXYD_AGENT_PORT/json
+url=http://127.0.0.1:$fixture_port/json
 journal=$root/.config/oxyd/test.session.json
 cli goto "$url/version"
 # Die Omnibox merkt sich besuchte HTTP(S)-Seiten im Profil.
@@ -58,6 +82,36 @@ key Return
 # remove from the first without navigating or reloading it.
 bookmarks=$root/.config/oxyd/test.bookmarks.json
 first=$(xdotool getactivewindow)
+# Der Tabs-Umschalter zeigt Favicons/Zustände, filtert und wechselt Tabs,
+# ohne als eigener Tab in der CLI aufzutauchen.
+eval "$(xdotool getactivewindow getwindowgeometry --shell)"
+key ctrl+t
+xdotool mousemove --window "$first" $((WIDTH - 63)) 62 click 1
+sleep .4
+xdotool type --clearmodifiers json/version
+key Return
+[[ $(cli --page 'json/version' eval 'document.visibilityState') == visible ]]
+[[ $(cli --page Oxyd eval 'document.visibilityState') == hidden ]]
+[[ $(cli list | wc -l) == 2 ]]
+# Escape und ein Klick außerhalb schließen das Popover jeweils.
+xdotool mousemove --window "$first" $((WIDTH - 63)) 62 click 1
+sleep .4
+[[ $(cli --page 'json/version' eval 'document.hasFocus()') == false ]]
+key Escape
+[[ $(cli --page 'json/version' eval 'document.hasFocus()') == true ]]
+xdotool mousemove --window "$first" $((WIDTH - 63)) 62 click 1
+sleep .4
+xdotool mousemove --window "$first" 420 320 click 1
+sleep .3
+[[ $(cli --page 'json/version' eval 'document.hasFocus()') == true ]]
+# Zurück zum Start-Tab und den zusätzlichen Tab wieder schließen.
+xdotool mousemove --window "$first" $((WIDTH - 63)) 62 click 1
+sleep .4
+xdotool type --clearmodifiers Oxyd
+key Return
+[[ $(cli --page Oxyd eval 'document.visibilityState') == visible ]]
+key ctrl+w
+[[ $(cli list | wc -l) == 1 ]]
 key ctrl+n
 [[ $(xdotool getactivewindow) != "$first" ]]
 key ctrl+l
@@ -85,8 +139,9 @@ key ctrl+shift+t
 cli list |grep -Fq "$url/list"
 # Verschieben per Maus und Tastatur behält den aktiven Browser und seine Seite.
 cp "$journal" "$root/order"
-xdotool mousemove --window "$first" 286 20 mousedown 1 \
-    mousemove --window "$first" 212 20 mousemove --window "$first" 48 20 mouseup 1
+eval "$(xdotool getactivewindow getwindowgeometry --shell)"
+xdotool mousemove --window "$first" $((WIDTH - 180)) 20 mousedown 1 \
+    mousemove --window "$first" $((WIDTH / 2)) 20 mousemove --window "$first" 180 20 mouseup 1
 sleep .5
 python3 - "$journal" "$url" <<'PY'
 import json, sys
@@ -129,7 +184,15 @@ sleep .5
 cli --page Einstellungen click --selector '#hide_links'
 sleep .3
 grep -qx hide_links "$root/.config/oxyd/test.conf"
+cli --page Einstellungen wait --selector '#search'
+cli --page Einstellungen click --selector '#search'
+xdotool key --clearmodifiers b
+sleep .2
+xdotool key --clearmodifiers Return
+sleep .3
+grep -qx search=brave "$root/.config/oxyd/test.conf"
 key ctrl+w
+[[ $(cli --page Oxyd eval 'searchBase') == 'https://search.brave.com/search?q=' ]]
 [[ $(cli --page Oxyd eval 'document.querySelector("#quick").hidden') == true ]]
 key ctrl+w
 key ctrl+Tab
@@ -186,6 +249,7 @@ key Return
 grep -Fq "$url/rapid" "$journal"
 cli goto "$url/version" >/dev/null
 # Der native Werbeblocker baut seine Engine auf einem Hintergrundthread.
+for _ in {1..100}; do [[ -f $HOME/.local/share/oxyd/filters/status ]] && break; sleep .1; done
 [[ -f $HOME/.local/share/oxyd/filters/status ]]
 key ctrl+h
 cli list |grep -q chrome://history/
@@ -204,7 +268,7 @@ cli goto "$url/version"
 [[ ! -e "$journal" ]]
 [[ $(sha256sum "$history") == "$history_before" ]]
 [[ $(sha256sum "$library") == "$library_before" ]]
-! curl -s http://127.0.0.1:$OXYD_AGENT_PORT/json/list | grep -q 'js/background.js'
+! curl -s --unix-socket "$sock" http://oxyd/json/list | grep -q 'js/background.js'
 key alt+F4
 wait "$pid"; unset pid
 start

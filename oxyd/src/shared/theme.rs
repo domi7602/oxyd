@@ -134,6 +134,8 @@ pub const BOOKMARK_BAR_HEIGHT: i32 = 32;
 
 pub const TAB_HEIGHT: i32 = 36;
 pub const TAB_MAX_WIDTH: i32 = 220;
+/// Der aktive Tab darf wachsen, soll aber nicht die ganze Leiste als Fläche markieren.
+pub const TAB_ACTIVE_MAX_WIDTH: i32 = 360;
 pub const TAB_CLOSE: i32 = 26;
 
 /// Setzt den Alphateil einer 0xAARRGGBB-Farbe (nur fuer Flächen).
@@ -185,7 +187,8 @@ pub fn chrome_html(template: &str) -> String {
     let rgb = |color| color & 0x00ff_ffff;
     let css = format!(
         ":root {{ color-scheme:{}; --strip:#{:06x}; --toolbar:#{:06x}; --hover:#{:06x};
-         --line:#{:06x}; --fg:#{:06x}; --muted:#{:06x}; --accent:#{:06x} }}
+         --line:#{:06x}; --fg:#{:06x}; --muted:#{:06x}; --accent:#{:06x};
+         --surface:#{:06x}; --success:#{:06x}; --warning:#{:06x}; --danger:#{:06x} }}
          :root.cool {{ --accent:#{:06x} }}",
         mode().class(),
         rgb(p.tab_strip),
@@ -195,6 +198,10 @@ pub fn chrome_html(template: &str) -> String {
         rgb(p.text),
         rgb(p.text_muted),
         rgb(p.accent),
+        rgb(p.surface),
+        rgb(p.success),
+        rgb(p.warning),
+        rgb(p.danger),
         rgb(p.cool),
     );
     template.replace("__PALETTE__", &css)
@@ -212,11 +219,10 @@ pub fn menu_colors() -> [(MenuColorType, u32); 4] {
 }
 
 fn detect_mode() -> Mode {
-    if let Ok(value) = env::var("OXYD_THEME") {
-        if let Some(mode) = Mode::parse(&value) {
+    if let Ok(value) = env::var("OXYD_THEME")
+        && let Some(mode) = Mode::parse(&value) {
             return mode;
         }
-    }
     #[cfg(target_os = "windows")]
     if let Some(mode) = windows_registry_mode() {
         return mode;
@@ -250,7 +256,7 @@ fn mode_from_windows_reg_output(output: &str) -> Option<Mode> {
 fn windows_registry_mode() -> Option<Mode> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let output = std::process::Command::new("reg")
+    let output = super::command("reg")
         .args([
             "query",
             r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
@@ -268,7 +274,7 @@ fn windows_registry_mode() -> Option<Mode> {
 }
 
 fn gsettings_value(key: &str) -> Option<String> {
-    let output = std::process::Command::new("gsettings")
+    let output = super::command("gsettings")
         .args(["get", "org.gnome.desktop.interface", key])
         .output()
         .ok()?;
@@ -294,11 +300,10 @@ fn gtk_settings_mode() -> Option<Mode> {
     let home = PathBuf::from(env::var_os("HOME")?);
     for version in ["gtk-3.0", "gtk-4.0"] {
         let path = home.join(".config").join(version).join("settings.ini");
-        if let Ok(text) = std::fs::read_to_string(path) {
-            if let Some(mode) = mode_from_gtk_settings(&text) {
+        if let Ok(text) = std::fs::read_to_string(path)
+            && let Some(mode) = mode_from_gtk_settings(&text) {
                 return Some(mode);
             }
-        }
     }
     None
 }
@@ -332,11 +337,11 @@ pub(crate) fn mode_from_gtk_settings(text: &str) -> Option<Mode> {
     if let Some(dark) = prefer_dark {
         return Some(if dark { Mode::Dark } else { Mode::Light });
     }
-    theme_name.and_then(|name| {
+    theme_name.map(|name| {
         if name.contains("dark") || name.contains("night") {
-            Some(Mode::Dark)
+            Mode::Dark
         } else {
-            Some(Mode::Light)
+            Mode::Light
         }
     })
 }

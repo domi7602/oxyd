@@ -33,7 +33,7 @@ jobs:
             libgtk-3-dev libnss3 libnspr4 libasound2t64 libgbm1 \
             libxkbcommon0 libx11-xcb1 libxcomposite1 libxdamage1 libxrandr2 \
             libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 \
-            libexpat1 libpci3
+            libexpat1 libpci3 zenity
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -50,6 +50,7 @@ jobs:
           cargo build --release -p oxyd -p oxyd-cli
           cargo test -p oxyd-cli
           cargo test -p oxyd --bin oxyd
+          cargo clippy -p oxyd --all-targets -- -D warnings
           cargo clippy -p oxyd-cli --all-targets -- -D warnings
 
       - name: Headless-Testbundle
@@ -72,22 +73,40 @@ jobs:
       - name: Desktop-Integration
         run: bash tests/desktop.sh
 
+      - name: Sicherheitsgrenzen
+        run: bash tests/security.sh
+
+      - name: Editor-Integration
+        run: bash tests/editor.sh
+
       - name: Werbeblocker-Integration
         run: bash tests/adblock.sh
 
       - name: Werbeblocker-Engine gegen die echten Listen
         run: |
           mkdir -p "$HOME/.local/share/oxyd/filters"
-          curl -fsSL --location --proto '=https' --max-time 120 \
+          curl -fsSL --location --proto '=https' --proto-redir '=https' --max-time 120 \
             -o "$HOME/.local/share/oxyd/filters/easylist.txt" \
             https://easylist.to/easylist/easylist.txt
-          curl -fsSL --location --proto '=https' --max-time 120 \
+          curl -fsSL --location --proto '=https' --proto-redir '=https' --max-time 120 \
             -o "$HOME/.local/share/oxyd/filters/easyprivacy.txt" \
             https://easylist.to/easylist/easyprivacy.txt
-          curl -fsSL --location --proto '=https' --max-time 120 \
+          curl -fsSL --location --proto '=https' --proto-redir '=https' --max-time 120 \
             -o "$HOME/.local/share/oxyd/filters/pgl.txt" \
             'https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext'
           cargo test -p oxyd --test engine -- --nocapture
+
+  audit:
+    name: Abhängigkeiten prüfen (cargo audit)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - name: cargo-audit installieren
+        run: cargo install cargo-audit --locked
+      - name: Bekannte Schwachstellen prüfen
+        run: cargo audit
 
   shellcheck:
     name: Skripte prüfen

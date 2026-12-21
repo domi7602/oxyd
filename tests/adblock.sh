@@ -9,7 +9,7 @@ root=$(mktemp -d)
 bundle=${OXYD_BUNDLE:-$PWD/target/bundle}
 export HOME=$root XDG_RUNTIME_DIR=$root GTK_USE_PORTAL=0 OXYD_PROFILE=test
 export DBUS_SESSION_BUS_ADDRESS=unix:path=$root/none
-unset WAYLAND_DISPLAY OXYD_HEADLESS OXYD_SESSION_DIR
+unset WAYLAND_DISPLAY OXYD_HEADLESS OXYD_SESSION_DIR OXYD_AGENT_SOCKET
 port=19310
 export OXYD_AGENT_PORT=$port
 filters=$HOME/.local/share/oxyd/filters
@@ -64,7 +64,14 @@ stop_browser(){
 start_browser(){
     LD_LIBRARY_PATH=$bundle "$bundle/oxyd.exe" --ozone-platform=x11 >>"$root/log" 2>&1 & pid=$!
     for _ in {1..100}; do
-        cli list 2>/dev/null | grep -q 'oxyd://home' && return 0
+        if cli list 2>/dev/null | grep -q 'oxyd://home'; then
+            for _ in {1..50}; do
+                if [[ $(cli eval 'document.readyState === "complete"' 2>/dev/null) == true ]]; then
+                    return 0
+                fi
+                sleep .1
+            done
+        fi
         sleep .2
     done
     echo 'FEHLER: Browser nicht gestartet'; tail -5 "$root/log"; exit 1

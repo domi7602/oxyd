@@ -39,7 +39,10 @@ fn video_resume(frame: &Frame) {
     let Some(host) = super::adblock::host_of(&url) else {
         return;
     };
-    if !matches!(host.as_str(), "www.youtube.com" | "m.youtube.com" | "youtube.com") {
+    if !matches!(
+        host.as_str(),
+        "www.youtube.com" | "m.youtube.com" | "youtube.com"
+    ) {
         return;
     }
     let js = r#"(() => {
@@ -189,7 +192,8 @@ wrap_completion_callback! {
     impl CompletionCallback {
         fn on_complete(&self) {
             if let Some(handler) = SimpleHandler::instance() {
-                if !handler.lock().expect("SimpleHandler").browser_list.is_empty() {
+                let lock = handler.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                if !lock.browser_list.is_empty() {
                     return;
                 }
             }
@@ -275,6 +279,9 @@ impl SimpleHandler {
 
         // Branding: "Seitentitel — Oxyd", Startseite bleibt einfach "Oxyd".
         let title = title.map(CefString::to_string).unwrap_or_default();
+        if let Some(browser) = browser.as_ref() {
+            super::cdp::update_title(browser, &title);
+        }
         let branded = if title.is_empty() || title == "Oxyd" {
             "Oxyd".to_string()
         } else {
@@ -307,7 +314,7 @@ impl SimpleHandler {
     fn on_after_created(&mut self, browser: Option<&mut Browser>) {
         debug_assert_ne!(currently_on(ThreadId::UI), 0);
 
-        let mut browser = browser.cloned().expect("Browser is None");
+        let Some(mut browser) = browser.cloned() else { return };
         super::adblock::prearm_youtube(Some(&mut browser));
 
         // The extension manager uses Chrome style, desktop tabs use Alloy.
@@ -325,7 +332,8 @@ impl SimpleHandler {
         }
 
         // Add to the list of existing browsers.
-        self.browser_list.push(browser);
+        self.browser_list.push(browser.clone());
+        super::cdp::register_browser(&browser);
     }
 
     fn do_close(&mut self, _browser: Option<&mut Browser>) -> bool {
@@ -348,7 +356,8 @@ impl SimpleHandler {
         debug_assert_ne!(currently_on(ThreadId::UI), 0);
 
         // Remove from the list of existing browsers.
-        let mut browser = browser.cloned().expect("Browser is None");
+        let Some(mut browser) = browser.cloned() else { return };
+        super::cdp::unregister_browser(&browser);
         if let Some(index) = self
             .browser_list
             .iter()
@@ -365,15 +374,14 @@ impl SimpleHandler {
             }
             // Bei Abwahl würde CEF die zuvor gespeicherten Sitzungscookies
             // beim nächsten Start noch ein letztes Mal wiederherstellen.
-            if self.started_with_session_cookies && !super::chrome::persist_session_cookies() {
-                if let Some(manager) = cookie_manager_get_global_manager(None) {
+            if self.started_with_session_cookies && !super::chrome::persist_session_cookies()
+                && let Some(manager) = cookie_manager_get_global_manager(None) {
                     let mut visitor = RemoveSessionCookies::new(Arc::new(AfterVisit));
                     if manager.visit_all_cookies(Some(&mut visitor)) == 0 {
                         eprintln!("Oxyd: Sitzungscookies konnten nicht entfernt werden.");
                     }
                     return;
                 }
-            }
             flush_and_quit();
         }
     }
@@ -400,7 +408,7 @@ impl SimpleHandler {
         }
         let error_code = error_code as i32;
 
-        let frame = frame.expect("Frame is None");
+        let Some(frame) = frame else { return };
 
         // Display a load error message using a data: URI.
         let error_text = error_text.map(CefString::to_string).unwrap_or_default();
@@ -424,10 +432,7 @@ impl SimpleHandler {
         let thread_id = ThreadId::UI;
         if currently_on(thread_id) == 0 {
             // Execute on the UI thread.
-            let this = self
-                .weak_self
-                .upgrade()
-                .expect("Weak reference to SimpleHandler is None");
+            let Some(this) = self.weak_self.upgrade() else { return };
             let mut task = ShowMainWindow::new(this);
             post_task(thread_id, Some(&mut task));
             return;
@@ -451,18 +456,16 @@ impl SimpleHandler {
         let thread_id = ThreadId::UI;
         if currently_on(thread_id) == 0 {
             // Execute on the UI thread.
-            let this = self
-                .weak_self
-                .upgrade()
-                .expect("Weak reference to SimpleHandler is None");
+            let Some(this) = self.weak_self.upgrade() else { return };
             let mut task = CloseAllBrowsers::new(this, force_close);
             post_task(thread_id, Some(&mut task));
             return;
         }
 
         for browser in self.browser_list.iter() {
-            let browser_host = browser.host().expect("BrowserHost is None");
-            browser_host.close_browser(force_close.into());
+            if let Some(browser_host) = browser.host() {
+                browser_host.close_browser(force_close.into());
+            }
         }
     }
 
@@ -482,7 +485,7 @@ wrap_task! {
     impl Task {
         fn execute(&self) {
             if let Some(handler) = SimpleHandler::instance() {
-                handler.lock().expect("SimpleHandler").prearm_browsers();
+                handler.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).prearm_browsers();
             }
         }
     }
@@ -490,6 +493,26 @@ wrap_task! {
 
 pub fn prearm_all_browsers() {
     let mut task = PrearmBrowsers::new();
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct CloseAllBrowsersRequest;
+    impl Task {
+        fn execute(&self) {
+            if let Some(handler) = SimpleHandler::instance() {
+                handler
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .close_all_browsers(true);
+            }
+        }
+    }
+}
+
+pub fn close_all_browsers(force: bool) {
+    debug_assert!(force);
+    let mut task = CloseAllBrowsersRequest::new();
     post_task(ThreadId::UI, Some(&mut task));
 }
 
@@ -573,6 +596,22 @@ wrap_client! {
             Some(super::session::NetworkPolicy::new())
         }
 
+        fn on_process_message_received(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            source_process: ProcessId,
+            message: Option<&mut ProcessMessage>,
+        ) -> i32 {
+            super::chrome::editor::on_process_message_received(
+                browser,
+                frame,
+                source_process,
+                message,
+            )
+            .into()
+        }
+
         fn display_handler(&self) -> Option<DisplayHandler> {
             Some(SimpleHandlerDisplayHandler::new(self.inner.clone()))
         }
@@ -640,7 +679,7 @@ wrap_display_handler! {
         }
 
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
-            let mut inner = self.inner.lock().expect("Failed to lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.on_title_change(browser, title);
         }
 
@@ -650,11 +689,11 @@ wrap_display_handler! {
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
-            if let (Some(browser), Some(frame), Some(url)) = (browser, frame, url) {
-                if frame.is_main() != 0 {
+            if let (Some(browser), Some(frame), Some(url)) = (browser, frame, url)
+                && frame.is_main() != 0 {
+                    super::cdp::update_url(browser, &url.to_string());
                     super::chrome::for_browser(browser.identifier(), || super::chrome::update_address(browser, &url.to_string()));
                 }
-            }
         }
 
         fn on_media_access_change(
@@ -712,12 +751,12 @@ wrap_life_span_handler! {
         }
 
         fn on_after_created(&self, browser: Option<&mut Browser>) {
-            let mut inner = self.inner.lock().expect("Failed to lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.on_after_created(browser);
         }
 
         fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
-            let mut inner = self.inner.lock().expect("Failed to lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             if browser.as_ref().is_some_and(|b| super::chrome::for_browser(b.identifier(), || super::chrome::handle_close(b.identifier()))) {
                 return 1;
             }
@@ -726,11 +765,15 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(browser) = browser.as_ref() {
+                let mut router_browser = (*browser).clone();
+                super::chrome::editor::on_before_close(Some(&mut router_browser));
                 super::adblock::forget_browser(browser.identifier());
                 super::chrome::forget_sleep_observer(browser.identifier());
                 super::chrome::research::forget(browser.identifier());
+                super::chrome::editor::forget(browser.identifier());
+                super::chrome::editor::closed(browser.identifier());
             }
-            let mut inner = self.inner.lock().expect("Failed to lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.on_before_close(browser);
         }
     }
@@ -747,6 +790,7 @@ wrap_load_handler! {
                 let id = browser.identifier();
                 super::chrome::for_browser(id, || super::chrome::tabs::reset_icon(id));
                 let url = CefString::from(&frame.url()).to_string();
+                super::chrome::editor::started(browser, &url);
                 super::adblock::prepare_document(Some(browser), &url);
             }
         }
@@ -778,11 +822,10 @@ wrap_load_handler! {
                 }
                 brand_manager(frame);
                 video_resume(frame);
-                if let Some(host) = browser.as_ref().and_then(|b| b.host()) {
-                    if host.runtime_style() == RuntimeStyle::CHROME && frame.is_main() != 0 {
+                if let Some(host) = browser.as_ref().and_then(|b| b.host())
+                    && host.runtime_style() == RuntimeStyle::CHROME && frame.is_main() != 0 {
                         page_background(frame);
                     }
-                }
             }
             super::adblock::inject_cosmetic(browser, frame);
         }
@@ -795,7 +838,7 @@ wrap_load_handler! {
             error_text: Option<&CefString>,
             failed_url: Option<&CefString>,
         ) {
-            let mut inner = self.inner.lock().expect("Failed to lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.on_load_error(browser, frame, error_code, error_text, failed_url);
         }
     }
@@ -823,7 +866,7 @@ wrap_task! {
         fn execute(&self) {
             debug_assert_ne!(currently_on(ThreadId::UI), 0);
 
-            let mut inner = self.inner.lock().expect("Failed to lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.show_main_window();
         }
     }
@@ -839,7 +882,7 @@ wrap_task! {
         fn execute(&self) {
             debug_assert_ne!(currently_on(ThreadId::UI), 0);
 
-            let mut inner = self.inner.lock().expect("Failed to lock inner");
+            let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.close_all_browsers(self.force_close);
         }
     }

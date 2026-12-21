@@ -1,16 +1,15 @@
 //! Profile-backed desktop pages. The HTML is static: no browsing data in
 //! data: URLs, titles, the clipboard or Chromium's navigation history.
 use super::{
-    PREFS, Preferences, UI, WINDOWS, active, bookmarks, current_url, home_url, in_window, is_home,
-    omnibox, recovery, switch, tabs, theme,
+    PREFS, Preferences, SearchEngine, TimeOfDay, UI, WINDOWS, active, bookmarks, current_url,
+    editor, home_url, in_window, is_home, omnibox, recovery, switch, tabs, theme,
 };
-use crate::shared::{session, simple_app};
+use crate::shared::{dialog, mods, session, simple_app};
 use cef::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io;
 
@@ -27,6 +26,9 @@ pub(crate) fn persistent() -> bool {
 }
 
 pub(super) fn identify(url: &str) -> Option<&'static str> {
+    if editor::identify(url).is_some() {
+        return Some("editor");
+    }
     if !url.starts_with("data:") {
         return None;
     }
@@ -39,19 +41,26 @@ pub(super) fn identify(url: &str) -> Option<&'static str> {
     }
     match page {
         "settings" => Some("settings"),
+        "tor-internals" => Some("tor-internals"),
+        "mods" if persistent() => Some("mods"),
         "workspaces" if persistent() => Some("workspaces"),
         "research" if persistent() => Some("research"),
         _ => None,
     }
 }
 
-pub(super) fn address(url: &str) -> &str {
+pub(super) fn address(url: &str) -> std::borrow::Cow<'_, str> {
+    if let Some(path) = editor::address(url) {
+        return std::borrow::Cow::Owned(path);
+    }
     match identify(url) {
-        Some("home") => "",
-        Some("settings") => "oxyd://settings",
-        Some("workspaces") => "oxyd://workspaces",
-        Some("research") => "oxyd://research",
-        _ => url,
+        Some("home") => std::borrow::Cow::Borrowed(""),
+        Some("settings") => std::borrow::Cow::Borrowed("oxyd://settings"),
+        Some("tor-internals") => std::borrow::Cow::Borrowed("oxyd://tor-internals"),
+        Some("mods") => std::borrow::Cow::Borrowed("oxyd://mods"),
+        Some("workspaces") => std::borrow::Cow::Borrowed("oxyd://workspaces"),
+        Some("research") => std::borrow::Cow::Borrowed("oxyd://research"),
+        _ => std::borrow::Cow::Borrowed(url),
     }
 }
 
@@ -59,8 +68,9 @@ pub(super) fn resolve(address: &str) -> Option<String> {
     let page = address.strip_prefix("oxyd://")?.trim_end_matches('/');
     match page {
         "home" => Some(home_url()),
-        "settings" => Some(manager_url(page)),
-        "workspaces" | "research" if persistent() => Some(manager_url(page)),
+        "settings" | "tor-internals" => Some(manager_url(page)),
+        "tor" => Some(manager_url("tor-internals")),
+        "mods" | "workspaces" | "research" if persistent() => Some(manager_url(page)),
         _ => None,
     }
 }
@@ -70,7 +80,7 @@ fn manager_url(page: &str) -> String {
 }
 
 pub(super) fn open(page: &str) {
-    if page != "settings" && !persistent() {
+    if !matches!(page, "settings" | "tor-internals") && !persistent() {
         return;
     }
     let target = UI.with_borrow(|ui| {
@@ -102,25 +112,21 @@ impl Library {
     }
 
     fn load() -> io::Result<Self> {
-        match fs::read(Self::path()?) {
-            Ok(data) => Ok(serde_json::from_slice(&data)?),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(e) => Err(e),
+        let path = Self::path()?;
+        match crate::shared::read_bounded(&path, 16 * 1024 * 1024) {
+            Some(data) => Ok(serde_json::from_slice(&data)?),
+            None if !path.exists() => Ok(Self::default()),
+            None => Err(io::Error::other(
+                "Bibliotheksdatei ist zu gross oder nicht lesbar",
+            )),
         }
     }
 
     // Window actions are serialized by the CEF UI thread for this profile.
     fn save(&self) -> io::Result<()> {
         let path = Self::path()?;
-        fs::create_dir_all(path.parent().unwrap())?;
-        let tmp = path.with_extension("tmp");
-        let mut options = fs::OpenOptions::new();
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let mut file = options.create(true).write(true).truncate(true).open(&tmp)?;
-        serde_json::to_writer_pretty(&mut file, self)?;
-        file.sync_all()?;
-        fs::rename(tmp, path)
+        let data = serde_json::to_vec_pretty(self)?;
+        crate::shared::atomic_write(&path, &data)
     }
 }
 
@@ -216,22 +222,75 @@ pub(super) fn refresh() {
     };
     let url = CefString::from(&frame.url()).to_string();
     let Some(page) = identify(&url) else { return };
+    if page == "editor" {
+        editor::refresh_active();
+        return;
+    }
     let prefs = PREFS.with_borrow(|p| *p);
+    let mode = theme::mode();
+    let search_engines: Vec<Value> = SearchEngine::ALL
+        .into_iter()
+        .map(|engine| json!({"id": engine.as_str(), "label": engine.label()}))
+        .collect();
     let mut state = json!({
         "page": page, "key": ACTION_KEY.with(Clone::clone),
         "persistent": persistent(),
-        "theme": theme::mode().class(), "cool": prefs.cool,
-        "google": prefs.google, "blank": prefs.blank, "hide_links": prefs.hide_links,
+        "theme": mode.class(), "cool": prefs.cool,
+        "search": prefs.search.as_str(), "search_base": prefs.search.base(),
+        "search_engines": search_engines,
+        "blank": prefs.blank, "hide_links": prefs.hide_links,
         "keep_session_cookies": prefs.keep_session_cookies,
+        "tod": prefs.tod.as_str(),
     });
+    if let Some(mod_theme) = mods::active_theme_colors(mode) {
+        state["mod_theme"] = json!({
+            "accent": mod_theme.accent,
+            "bright": mod_theme.bright,
+            "on_accent": mod_theme.on_accent,
+            "secondary_base": mod_theme.secondary_base,
+        });
+    }
     if page == "home" {
+        if let Some(wp) = mods::active_wallpaper(mode) {
+            state["mod_wallpaper"] = json!({
+                "color": wp.color,
+                "gradient": wp.gradient,
+                "image": wp.image_data_url,
+                "text_color": wp.text_color,
+                "text_shadow": wp.text_shadow,
+            });
+        }
         if persistent() && !prefs.blank && !prefs.hide_links {
             state["links"] = home_links();
         }
     } else {
         state["notice"] =
             json!(UI.with_borrow_mut(|ui| ui.map(|ui| std::mem::take(&mut ui.notice))));
-        if page == "workspaces" || page == "research" {
+        if page == "mods" {
+            state["mods"] = mods::ui_state(mode);
+        } else if page == "tor-internals" {
+            let active = session::tor();
+            let info = if active {
+                #[cfg(unix)]
+                {
+                    session::tor_info()
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            } else {
+                None
+            };
+            state["tor"] = json!({
+                "active": active,
+                "status": session::status(),
+                "info": info,
+                "logs": if active { session::tor_log() } else { String::new() },
+            });
+        } else if page == "workspaces" || page == "research" {
             match Library::load() {
                 Ok(library) if page == "workspaces" => {
                     state["count"] = json!(workspace().map_or(0, |(_, urls)| urls.len()));
@@ -257,7 +316,15 @@ pub(super) fn refresh() {
 }
 
 pub(crate) fn loaded(browser: &Browser, frame: &Frame) {
-    if frame.is_main() != 0 && identify(&CefString::from(&frame.url()).to_string()).is_some() {
+    if frame.is_main() == 0 {
+        return;
+    }
+    let url = CefString::from(&frame.url()).to_string();
+    if editor::identify(&url).is_some() {
+        super::for_browser(browser.identifier(), || editor::loaded(browser));
+        return;
+    }
+    if identify(&url).is_some() {
         super::for_browser(browser.identifier(), || {
             if active()
                 .and_then(|v| v.browser())
@@ -266,6 +333,16 @@ pub(crate) fn loaded(browser: &Browser, frame: &Frame) {
                 refresh();
             }
         });
+        return;
+    }
+    if matches!(url.split_once(':'), Some(("http" | "https", _)))
+        && let Some(css) = mods::page_styles_css_for(&url)
+    {
+        let script = format!(
+            "(()=>{{const id='oxyd-mod-styles';let s=document.getElementById(id);if(!s){{s=document.createElement('style');s.id=id;(document.head||document.documentElement).appendChild(s);}}s.textContent={};}})();",
+            json!(css)
+        );
+        frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
     }
 }
 
@@ -333,10 +410,72 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             let target = get("page");
             if target == "home" {
                 super::command(super::GO_HOME);
-            } else if matches!(target, "settings" | "workspaces" | "research") {
+            } else if matches!(
+                target,
+                "settings" | "tor-internals" | "mods" | "workspaces" | "research"
+            ) {
                 open(target);
             }
             return Ok(());
+        }
+        ("mods", "refresh") if persistent() => {}
+        ("mods", "scaffold") if persistent() => {
+            let dir = mods::create_starter_mod()?;
+            notice(format!("Beispiel-Mod angelegt: {}", dir.display()));
+        }
+        ("mods", "import_bd") if persistent() => {
+            if let Some(path) =
+                dialog::pick_open_theme_file("BetterDiscord-Theme (.theme.css) importieren")
+            {
+                let res = mods::import_betterdiscord_theme(&path)?;
+                let mut msg = format!(
+                    "„{}“ importiert und aktiviert (Akzent {}, Hintergrund {}).",
+                    res.name, res.accent, res.background
+                );
+                if res.skipped_imports > 0 {
+                    msg.push_str(&format!(
+                        " {} externe(r) @import aus Datenschutzgründen übersprungen.",
+                        res.skipped_imports
+                    ));
+                }
+                notice(msg);
+            }
+        }
+        ("mods", "activate") if persistent() => {
+            let id = get("id");
+            mods::set_active(Some(id))?;
+            notice(format!("Mod „{id}“ aktiviert."));
+        }
+        ("mods", "deactivate") if persistent() => {
+            mods::set_active(None)?;
+            notice("Mod deaktiviert.".into());
+        }
+        ("mods", "toggle") if persistent() => {
+            let on = get("value") == "true";
+            mods::set_toggle(get("key"), on)?;
+        }
+        ("mods", "bg") if persistent() => {
+            let mode = get("mode");
+            let value = params.get("value").map(String::as_str);
+            mods::set_background(mode, value)?;
+        }
+        ("tor-internals", "refresh") => {}
+        ("tor-internals", "open_tor") => {
+            session::open(true, None);
+            notice("Tor-Fenster wird gestartet…".into());
+        }
+        ("tor-internals", "newnym") => {
+            #[cfg(unix)]
+            {
+                session::tor_newnym()?;
+                notice("Neue Tor-Identität angefordert (SIGNAL NEWNYM).".into());
+            }
+            #[cfg(not(unix))]
+            {
+                return Err(io::Error::other(
+                    "Tor-Control wird aktuell nur unter Unix unterstützt.",
+                ));
+            }
         }
         ("home", "hide") if persistent() => {
             let site = url::Url::parse(get("site"))
@@ -351,9 +490,23 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             match get("key") {
                 "blank" => prefs.blank = on,
                 "cool" => prefs.cool = on,
-                "google" => prefs.google = on,
+                "search" => {
+                    prefs.search = SearchEngine::parse(get("value"))
+                        .ok_or_else(|| io::Error::other("Unbekannte Suchmaschine"))?;
+                }
+                "google" => {
+                    prefs.search = if on {
+                        SearchEngine::Google
+                    } else {
+                        SearchEngine::DuckDuckGo
+                    }
+                }
                 "hide_links" if persistent() => prefs.hide_links = on,
                 "keep_session_cookies" if persistent() => prefs.keep_session_cookies = on,
+                "tod" => {
+                    prefs.tod = TimeOfDay::parse(get("value"))
+                        .ok_or_else(|| io::Error::other("Unbekannte Tageszeit"))?;
+                }
                 _ => return Err(io::Error::other("Unbekannte Einstellung")),
             }
             return save_preferences(prefs);
@@ -383,7 +536,9 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             }
             match op {
                 "open" => {
-                    let (selected, urls) = existing.unwrap();
+                    let Some((selected, urls)) = library.workspaces.get(name) else {
+                        return Err(io::Error::other("Arbeitsbereich nicht mehr vorhanden."));
+                    };
                     return restore(*selected, urls.clone());
                 }
                 "delete" => {

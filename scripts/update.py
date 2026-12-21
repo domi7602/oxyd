@@ -95,7 +95,7 @@ def update_cef(apply):
         work = Path(tmp)
         archive = work / info['name']
         run('curl', '--fail', '--silent', '--show-error', '--proto', '=https',
-            '--max-time', '900', '-o', archive, CDN + archive.name)
+            '--proto-redir', '=https', '--max-time', '900', '-o', archive, CDN + archive.name)
         with archive.open('rb') as src:
             if archive.stat().st_size != info['size'] or hashlib.file_digest(src, 'sha1').hexdigest() != info['sha1']:
                 raise RuntimeError('CEF archive mismatch')
@@ -165,7 +165,8 @@ def update_filters(apply):
             temp = FILTERS / f'.{name}.{os.getpid()}.download'
             try:
                 run('curl', '--fail', '--silent', '--show-error', '--location',
-                    '--proto', '=https', '--max-time', '120', '--output', temp, url)
+                    '--proto', '=https', '--proto-redir', '=https',
+                    '--max-time', '120', '--output', temp, url)
                 if not valid_filter(temp):
                     raise RuntimeError(f'{name}: Liste ungültig oder zu klein')
                 temp.replace(target)

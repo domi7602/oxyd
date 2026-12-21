@@ -38,10 +38,13 @@ fn path() -> io::Result<std::path::PathBuf> {
 }
 
 fn load() -> io::Result<Entries> {
-    match std::fs::read(path()?) {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
+    let path = path()?;
+    match crate::shared::read_bounded(&path, 16 * 1024 * 1024) {
+        Some(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        None if !path.exists() => Ok(Vec::new()),
+        None => Err(io::Error::other(
+            "Lesezeichen-Datei ist zu gross oder nicht lesbar",
+        )),
     }
 }
 
@@ -55,7 +58,7 @@ pub(super) fn load_folders() -> HashMap<String, String> {
     let Ok(path) = folders_path() else {
         return HashMap::new();
     };
-    let Ok(bytes) = std::fs::read(path) else {
+    let Some(bytes) = crate::shared::read_bounded(&path, 1024 * 1024) else {
         return HashMap::new();
     };
     serde_json::from_slice(&bytes).unwrap_or_default()
@@ -82,10 +85,9 @@ fn mutate_folders(edit: impl FnOnce(&mut HashMap<String, String>) -> bool) -> io
     if !edit(&mut map) {
         return Ok(false);
     }
-    let tmp = path.with_extension("bookmark-folders.tmp");
     let data = serde_json::to_vec(&map)?;
-    std::fs::write(&tmp, data)?;
-    std::fs::rename(tmp, path)?;
+    crate::shared::atomic_write(&path, &data)?;
+    drop(lock);
     Ok(true)
 }
 
@@ -314,8 +316,12 @@ pub(super) fn prompt_import_html(window_id: i32) {
         let Some(file) = crate::shared::dialog::pick_open_html_file("Lesezeichen importieren (HTML)") else {
             return;
         };
-        let Ok(content) = std::fs::read_to_string(&file) else {
+        let Some(bytes) = crate::shared::read_bounded(&file, 32 * 1024 * 1024) else {
             eprintln!("Oxyd: Konnte Lesezeichen-Datei nicht lesen: {}", file.display());
+            return;
+        };
+        let Ok(content) = String::from_utf8(bytes) else {
+            eprintln!("Oxyd: Lesezeichen-Datei ist kein UTF-8: {}", file.display());
             return;
         };
         let parsed = parse_netscape_html(&content);
@@ -652,7 +658,9 @@ pub(super) fn sync_preferences() {
 
 fn change(edit: impl FnOnce(&mut Entries)) -> io::Result<()> {
     let path = path()?;
-    std::fs::create_dir_all(path.parent().unwrap())?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
     // Lock a stable inode: the JSON file itself is replaced on each edit.
     let lock = std::fs::OpenOptions::new()
         .create(true)
@@ -662,15 +670,8 @@ fn change(edit: impl FnOnce(&mut Entries)) -> io::Result<()> {
     lock.lock()?;
     let mut entries = load()?;
     edit(&mut entries);
-    let temp = path.with_extension("tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temp)?;
-    serde_json::to_writer_pretty(&mut file, &entries)?;
-    file.sync_all()?;
-    std::fs::rename(temp, &path)?;
+    let data = serde_json::to_vec_pretty(&entries)?;
+    crate::shared::atomic_write(&path, &data)?;
     drop(lock);
     // CEF layout callbacks can re-enter the window registry. Only the active
     // window reloads its overlay now; background windows catch up on focus.

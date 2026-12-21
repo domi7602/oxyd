@@ -3,12 +3,11 @@
 use super::bookmarks;
 use super::theme;
 use super::{
-    PREFS, PanelKind, UI, WINDOWS, active, home_url, is_home, navigate, percent_encode,
+    PREFS, PanelKind, UI, WINDOWS, active, home_url, is_home, navigate, search_url,
     themed_panel,
 };
 use cef::*;
 use serde_json::Value;
-use std::fs;
 use std::io;
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,7 +66,7 @@ fn load_history() -> Vec<Visit> {
     let Some(path) = history_path() else {
         return Vec::new();
     };
-    let Ok(bytes) = fs::read(path) else {
+    let Some(bytes) = crate::shared::read_bounded(&path, 8 * 1024 * 1024) else {
         return Vec::new();
     };
     let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
@@ -102,7 +101,6 @@ fn save_history(history: &[Visit]) -> io::Result<()> {
     let Some(path) = history_path() else {
         return Ok(());
     };
-    fs::create_dir_all(path.parent().unwrap())?;
     let value = history
         .iter()
         .map(|visit| {
@@ -113,19 +111,15 @@ fn save_history(history: &[Visit]) -> io::Result<()> {
             })
         })
         .collect::<Vec<_>>();
-    let temp = path.with_extension("tmp");
-    let mut options = fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&temp)?;
-    serde_json::to_writer_pretty(&mut file, &Value::Array(value))?;
-    file.sync_all()?;
-    fs::rename(temp, path)
+    let data = serde_json::to_vec_pretty(&Value::Array(value))?;
+    crate::shared::atomic_write(&path, &data)
 }
 
 pub(super) fn record(url: &str, title: &str) {
-    if !url.starts_with("http://") && !url.starts_with("https://") {
+    // Dieselben Regeln wie für die Sitzungsdatei: Adressen mit Zugangsdaten,
+    // Onion-Adressen und überlange Adressen gehören nicht in den
+    // Klartext-Verlauf (GET-Logins, OAuth-Parameter).
+    if !super::recovery::safe(url) {
         return;
     }
     if is_home(url) || history_path().is_none() {
@@ -175,17 +169,6 @@ fn looks_like_url(value: &str) -> bool {
             || value.contains(':'))
 }
 
-fn search_url(query: &str) -> String {
-    let base = PREFS.with_borrow(|prefs| {
-        if prefs.google {
-            "https://www.google.com/search?q="
-        } else {
-            "https://duckduckgo.com/?q="
-        }
-    });
-    format!("{base}{}", percent_encode(query))
-}
-
 fn score(title: &str, url: &str, query: &str) -> u32 {
     if query.is_empty() {
         return 1;
@@ -223,12 +206,7 @@ fn suggest(query: &str) -> Vec<Suggestion> {
         } else {
             items.push(Suggestion {
                 title: format!("„{query}“ suchen"),
-                subtitle: if PREFS.with_borrow(|prefs| prefs.google) {
-                    "Google"
-                } else {
-                    "DuckDuckGo"
-                }
-                .into(),
+                subtitle: PREFS.with_borrow(|prefs| prefs.search.label()).into(),
                 url: search_url(query),
                 kind: Kind::Search,
             });
@@ -540,7 +518,7 @@ fn activate_url(url: &str, kind: Kind) {
                 let index = ui.tabs.iter().position(|tab| {
                     tab.url == url && tab.view.browser().is_some_and(|b| b.identifier() == id)
                 })?;
-                Some((ui.tabs[index].view.window()?, index))
+                Some((ui.tabs.get(index)?.view.window()?, index))
             })
         });
         if let Some((window, index)) = target {

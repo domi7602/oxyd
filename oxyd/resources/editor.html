@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'">
+<title>Oxyd Editor</title>
+<style>
+  __PALETTE__
+  * { box-sizing:border-box }
+  html, body { width:100%; height:100%; margin:0; overflow:hidden }
+  body { font:14px system-ui; color:var(--fg); background:var(--surface) }
+  button, textarea { font:inherit }
+  button { color:inherit }
+  .app { height:100%; display:flex; flex-direction:column; background:var(--surface) }
+  header { display:flex; align-items:center; gap:12px; padding:12px 16px; border-bottom:1px solid var(--line); background:var(--toolbar) }
+  .mark { width:26px; height:26px; color:var(--accent); flex:none }
+  .mark svg { width:100%; height:100%; fill:none; stroke:currentColor; stroke-width:1.7 }
+  .file { min-width:0; flex:1; display:flex; flex-direction:column; gap:2px }
+  .name { font-weight:650; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .path { color:var(--muted); font-size:11.5px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap }
+  .status { color:var(--muted); font-size:12px; white-space:nowrap }
+  .status.dirty { color:var(--warning) }
+  .actions { display:flex; gap:6px; flex:none }
+  .action { height:32px; padding:0 11px; border:1px solid var(--line); border-radius:8px; background:var(--surface); color:var(--fg); cursor:default }
+  .action:hover { background:var(--hover) }
+  .action:disabled { opacity:.45; cursor:default }
+  .action.primary { background:var(--accent); border-color:transparent; color:var(--surface) }
+  .error { padding:9px 16px; background:color-mix(in srgb,var(--danger) 14%,var(--surface)); color:var(--danger); border-bottom:1px solid var(--line) }
+  .error[hidden] { display:none }
+  main { flex:1; min-height:0; display:flex }
+  .pane { flex:1; min-width:0; min-height:0; display:flex }
+  .editor-pane { border-right:1px solid var(--line) }
+  #editor { flex:1; width:100%; height:100%; resize:none; border:0; outline:0; padding:18px 20px; background:var(--surface); color:var(--fg);
+    font:14px/1.65 ui-monospace,SFMono-Regular,Consolas,monospace; tab-size:2; white-space:pre; overflow:auto }
+  .preview-pane { background:var(--surface) }
+  #preview { flex:1; min-width:0; overflow:auto; padding:22px 26px; line-height:1.65 }
+  body.preview-only .editor-pane { display:none }
+  body:not(.preview-only) .preview-pane { display:none }
+  #preview h1,#preview h2,#preview h3,#preview h4,#preview h5,#preview h6 { line-height:1.25; margin:1.2em 0 .55em }
+  #preview h1 { font-size:1.9em } #preview h2 { font-size:1.55em } #preview h3 { font-size:1.3em }
+  #preview p { margin:.65em 0 }
+  #preview a { color:var(--accent) }
+  #preview code { padding:.15em .35em; border-radius:5px; background:color-mix(in srgb,var(--fg) 8%,transparent); font-family:ui-monospace,SFMono-Regular,Consolas,monospace; font-size:.92em }
+  #preview pre { padding:14px; border-radius:10px; overflow:auto; background:var(--strip); border:1px solid var(--line) }
+  #preview pre code { padding:0; background:none }
+  #preview blockquote { margin:.7em 0; padding:.1em 0 .1em 14px; border-left:3px solid var(--accent); color:var(--muted) }
+  #preview ul,#preview ol { padding-left:1.5em }
+  #preview hr { border:0; border-top:1px solid var(--line); margin:1.2em 0 }
+  #preview pre.plain { white-space:pre-wrap; font:13px/1.6 ui-monospace,SFMono-Regular,Consolas,monospace }
+  footer { display:flex; align-items:center; gap:14px; padding:7px 14px; border-top:1px solid var(--line); background:var(--toolbar); color:var(--muted); font-size:11.5px }
+  .spacer { flex:1 }
+  @media (max-width:640px) {
+    header { padding:10px; gap:8px }
+    .status { display:none }
+    .action { padding:0 8px }
+    #editor { padding:14px }
+    #preview { padding:16px }
+  }
+</style>
+<div class="app">
+  <header>
+    <span class="mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M12 2 22 12 12 22 2 12Z"/><path d="M12 7 17 12 12 17 7 12Z"/></svg></span>
+    <div class="file">
+      <span class="name" id="name">Oxyd Editor</span>
+      <span class="path" id="path"></span>
+    </div>
+    <span class="status" id="status">Gespeichert</span>
+    <div class="actions">
+      <button class="action" id="preview-toggle" title="Vorschau umschalten">Vorschau</button>
+      <button class="action" id="save-as" title="Speichern unter (Strg+Umschalt+S)" disabled>Speichern unter</button>
+      <button class="action primary" id="save" title="Speichern (Strg+S)" disabled>Speichern</button>
+    </div>
+  </header>
+  <div class="error" id="error" hidden></div>
+  <main>
+    <section class="pane editor-pane" aria-label="Editor">
+      <textarea id="editor" spellcheck="false" autocomplete="off" aria-label="Dateiinhalt" readonly></textarea>
+    </section>
+    <section class="pane preview-pane" aria-label="Vorschau">
+      <article id="preview"></article>
+    </section>
+  </main>
+  <footer>
+    <span id="kind">Text</span>
+    <span id="counts">0 Zeilen · 0 Zeichen</span>
+    <span class="spacer"></span>
+    <span>UTF-8</span>
+  </footer>
+</div>
+<script>
+  const editor = document.getElementById('editor');
+  const preview = document.getElementById('preview');
+  const state = { path:'', name:'Oxyd Editor', dirty:false, markdown:false, token:'', instance:'', error:'', lineEnding:'\n' };
+  let initialized = false;
+  let saving = false;
+  let reloading = false;
+  let lastReloadAt = 0;
+  let savedContent = '';
+  let previewTimer;
+
+  const normalizeNewlines = value => String(value).replaceAll('\r\n', '\n');
+  const contentForSave = () => state.lineEnding === '\r\n'
+    ? editor.value.replaceAll('\n', '\r\n')
+    : editor.value;
+
+  const escapeHtml = value => String(value)
+    .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+
+  function safeUrl(value) {
+    const url = value.trim();
+    if (/^(https?:\/\/|mailto:)/i.test(url)) return url;
+    if (/^[\w./#?-]+$/.test(url) && !url.startsWith('//')) return url;
+    return '#';
+  }
+
+  function inline(text) {
+    let out = escapeHtml(text);
+    out = out.replace(/`([^`]+)`/g, '<code>$1</code>');
+    out = out.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (match, label, url) => `<a href="${safeUrl(url)}" target="_blank" rel="noopener noreferrer">${label}</a>`);
+    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/__([^_]+)__/g, '<strong>$1</strong>');
+    out = out.replace(/(^|[^*])\*([^*]+)\*/g, '$1<em>$2</em>');
+    out = out.replace(/(^|[^_])_([^_]+)_/g, '$1<em>$2</em>');
+    return out;
+  }
+
+  function markdown(source) {
+    const lines = source.replaceAll('\r\n', '\n').split('\n');
+    const out = [];
+    let paragraph = [];
+    let list = null;
+    let code = null;
+    const flushParagraph = () => {
+      if (paragraph.length) out.push('<p>' + inline(paragraph.join(' ')) + '</p>');
+      paragraph = [];
+    };
+    const closeList = () => {
+      if (list) out.push(`</${list}>`);
+      list = null;
+    };
+    for (const line of lines) {
+      if (/^```/.test(line)) {
+        flushParagraph(); closeList();
+        if (code === null) code = [];
+        else { out.push('<pre><code>' + escapeHtml(code.join('\n')) + '</code></pre>'); code = null; }
+        continue;
+      }
+      if (code !== null) { code.push(line); continue; }
+      if (!line.trim()) { flushParagraph(); closeList(); continue; }
+      const heading = line.match(/^(#{1,6})\s+(.*)$/);
+      if (heading) {
+        flushParagraph(); closeList();
+        const level = heading[1].length;
+        out.push(`<h${level}>${inline(heading[2])}</h${level}>`);
+        continue;
+      }
+      if (/^---+$/.test(line.trim())) { flushParagraph(); closeList(); out.push('<hr>'); continue; }
+      const quote = line.match(/^>\s?(.*)$/);
+      if (quote) {
+        flushParagraph(); closeList();
+        out.push('<blockquote>' + inline(quote[1]) + '</blockquote>');
+        continue;
+      }
+      const unordered = line.match(/^[-*+]\s+(.*)$/);
+      const ordered = line.match(/^\d+\.\s+(.*)$/);
+      if (unordered || ordered) {
+        flushParagraph();
+        const tag = unordered ? 'ul' : 'ol';
+        if (list !== tag) { closeList(); out.push(`<${tag}>`); list = tag; }
+        out.push('<li>' + inline((unordered || ordered)[1]) + '</li>');
+        continue;
+      }
+      closeList();
+      paragraph.push(line.trim());
+    }
+    flushParagraph(); closeList();
+    if (code !== null) out.push('<pre><code>' + escapeHtml(code.join('\n')) + '</code></pre>');
+    return out.join('\n');
+  }
+
+  function updatePreview() {
+    if (state.markdown) preview.innerHTML = markdown(editor.value);
+    else {
+      preview.replaceChildren();
+      const pre = document.createElement('pre');
+      pre.className = 'plain';
+      pre.textContent = editor.value;
+      preview.append(pre);
+    }
+  }
+
+  function schedulePreview() {
+    clearTimeout(previewTimer);
+    previewTimer = setTimeout(updatePreview, 120);
+  }
+
+  function updateStatus() {
+    const lines = editor.value ? editor.value.split('\n').length : 0;
+    document.getElementById('counts').textContent = `${lines} Zeilen · ${editor.value.length} Zeichen`;
+    const status = document.getElementById('status');
+    status.textContent = state.error ? 'Fehler' : state.dirty ? 'Ungespeichert' : 'Gespeichert';
+    status.classList.toggle('dirty', state.dirty || !!state.error);
+    document.title = state.name + (state.dirty ? ' •' : '') + ' — Oxyd';
+  }
+
+  function updateControls() {
+    const disabled = saving || !!state.error;
+    editor.readOnly = disabled;
+    document.getElementById('save').disabled = disabled;
+    document.getElementById('save-as').disabled = disabled;
+  }
+
+  function editorQuery(payload) {
+    return new Promise((resolve, reject) => {
+      if (!window.oxydEditorQuery) {
+        reject(new Error('Editor-Speicherkanal ist nicht verfügbar.'));
+        return;
+      }
+      window.oxydEditorQuery({
+        request: JSON.stringify({...payload, instance:state.instance}),
+        onSuccess: resolve,
+        onFailure: (_code, message) => reject(new Error(message || 'Editor-Aktion fehlgeschlagen.')),
+      });
+    });
+  }
+
+  function showError(message) {
+    const error = document.getElementById('error');
+    error.hidden = !message;
+    error.textContent = message || '';
+  }
+
+  function sendDirty() {
+    editorQuery({action:'dirty', token:state.token, value:state.dirty}).catch(showError);
+  }
+
+  async function save(mode) {
+    if (saving || state.error) return;
+    saving = true;
+    updateControls();
+    showError('');
+    try {
+      await editorQuery({action:mode === 'as' ? 'saveas' : 'save', token:state.token, content:contentForSave()});
+    } catch (error) {
+      showError(error.message);
+    } finally {
+      saving = false;
+      updateControls();
+    }
+  }
+
+  window.renderEditor = data => {
+    if (!initialized) window.__oxydAllowUnload = false;
+    const previousSaved = savedContent;
+    state.path = data.path || '';
+    state.name = data.name || 'Oxyd Editor';
+    state.markdown = !!data.markdown;
+    state.token = data.token || '';
+    state.instance = data.instance || '';
+    state.error = data.error || '';
+    state.lineEnding = data.lineEnding === '\r\n' ? '\r\n' : '\n';
+    if (data.content !== undefined) {
+      savedContent = normalizeNewlines(data.content);
+      if (!initialized || editor.value === previousSaved) editor.value = savedContent;
+    }
+    initialized = true;
+    state.dirty = editor.value !== savedContent;
+    document.getElementById('name').textContent = state.name;
+    document.getElementById('path').textContent = state.path;
+    document.getElementById('kind').textContent = state.markdown ? 'Markdown' : 'Text';
+    document.documentElement.dataset.editorReady = 'true';
+    document.documentElement.dataset.editorPath = state.path;
+    const error = document.getElementById('error');
+    error.hidden = !state.error;
+    error.textContent = state.error;
+    updatePreview();
+    updateStatus();
+    updateControls();
+    if (state.dirty !== !!data.dirty) sendDirty();
+  };
+
+  editor.addEventListener('input', () => {
+    state.dirty = editor.value !== savedContent;
+    showError('');
+    schedulePreview();
+    updateStatus();
+    sendDirty();
+  });
+  editor.addEventListener('keydown', event => {
+    if (event.key === 'Tab') {
+      event.preventDefault();
+      const start = editor.selectionStart;
+      const end = editor.selectionEnd;
+      editor.setRangeText('  ', start, end, 'end');
+      editor.dispatchEvent(new Event('input', {bubbles:true}));
+    }
+  });
+  document.getElementById('save').onclick = () => save('normal');
+  document.getElementById('save-as').onclick = () => save('as');
+  document.getElementById('preview-toggle').onclick = () => document.body.classList.toggle('preview-only');
+  window.addEventListener('beforeunload', event => {
+    if (state.dirty && !window.__oxydAllowUnload) {
+      event.preventDefault();
+      event.returnValue = '';
+    }
+  });
+  document.addEventListener('keydown', event => {
+    const key = event.key.toLowerCase();
+    if (key === 'f5' || ((event.ctrlKey || event.metaKey) && key === 'r')) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (!saving && !reloading && Date.now() - lastReloadAt > 500) {
+        reloading = true;
+        lastReloadAt = Date.now();
+        editorQuery({action:'reload', token:state.token, dirty:state.dirty})
+          .catch(showError)
+          .finally(() => { reloading = false; });
+      }
+    } else if ((event.ctrlKey || event.metaKey) && key === 's') {
+      event.preventDefault();
+      save(event.shiftKey ? 'as' : 'normal');
+    } else if ((event.ctrlKey || event.metaKey) && key === 'e') {
+      event.preventDefault();
+      document.body.classList.toggle('preview-only');
+    } else if (event.key === 'Escape' && document.body.classList.contains('preview-only')) {
+      document.body.classList.remove('preview-only');
+    }
+  });
+</script>
+</body>
+</html>

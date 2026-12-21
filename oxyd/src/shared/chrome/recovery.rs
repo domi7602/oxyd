@@ -58,7 +58,9 @@ fn restore_selection_tracks_filtered_tabs() {
 
 pub(super) fn load() {
     let Some(file) = path() else { return };
-    let Ok(data) = fs::read(file) else { return };
+    let Some(data) = crate::shared::read_bounded(&file, 2 * 1024 * 1024) else {
+        return;
+    };
     if let Ok(windows) = serde_json::from_slice::<Snapshot>(&data) {
         PENDING.replace(
             windows
@@ -118,15 +120,8 @@ fn save(file: &std::path::Path, snapshot: &Snapshot) -> io::Result<()> {
             result => result,
         };
     }
-    fs::create_dir_all(file.parent().unwrap())?;
-    let tmp = file.with_extension("tmp-session");
-    let mut options = fs::OpenOptions::new();
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut out = options.write(true).create(true).truncate(true).open(&tmp)?;
-    serde_json::to_writer(&mut out, snapshot)?;
-    out.sync_all()?;
-    fs::rename(tmp, file)
+    let data = serde_json::to_vec(snapshot)?;
+    crate::shared::atomic_write(file, &data)
 }
 
 pub(super) fn restore() {

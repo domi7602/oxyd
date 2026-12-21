@@ -1,31 +1,57 @@
 <!doctype html>
 <html lang="de">
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Oxyd Tab-Leiste</title>
 <style>
   __PALETTE__
   * { box-sizing:border-box }
-  body { margin:0; height:100vh; display:flex; align-items:center; gap:5px; background:var(--strip);
-    padding:5px 8px 0; font:13px system-ui; color:var(--muted); user-select:none; overflow:hidden }
+  body { margin:0; height:100vh; display:flex; align-items:center; gap:4px; background:var(--strip);
+    padding:5px 8px 0; font:13px system-ui; color:var(--muted); user-select:none; overflow:hidden; position:relative }
   button { display:grid; place-items:center; background:none; color:inherit; border:0; font:inherit;
     padding:0; border-radius:7px; height:100% }
   button:focus-visible { outline:2px solid var(--accent); outline-offset:-2px }
   svg { width:100%; height:100%; fill:none; stroke:currentColor; stroke-width:1.8;
     stroke-linecap:round; stroke-linejoin:round; pointer-events:none }
-  #tabs { display:flex; overflow:auto hidden; scrollbar-width:none; height:100%; gap:3px; touch-action:none; width:var(--width) }
-  .tab { flex:1 1 __WIDTH__px; min-width:90px; max-width:__WIDTH__px; display:flex; align-items:center;
-    padding-right:6px; border-radius:11px 11px 0 0; position:relative; container-type:inline-size }
+  #tabs { display:flex; flex:1; min-width:0; padding-right:9px; overflow:auto hidden; scrollbar-width:none;
+    height:100%; gap:2px; touch-action:none }
+  /* Dezente Overflow-Pfeile: Ohne sichtbaren Scrollbalken wuerden weitere
+     Tabs ausserhalb des Streifens unbemerkt "verschwinden". */
+  .scroll-nav { display:none; position:absolute; top:3px; bottom:3px; width:24px; height:auto;
+    z-index:30; border-radius:7px; background:var(--strip); color:var(--muted); font-size:20px;
+    box-shadow:0 0 8px 4px var(--strip) }
+  .scroll-nav:hover { background:var(--hover); color:var(--fg) }
+  #scroll-left { left:0 }
+  #scroll-right { right:40px }
+  body.can-scroll-left #scroll-left, body.can-scroll-right #scroll-right { display:grid }
+  /* Wenige Tabs teilen sich die freie Breite; der aktive Tab bleibt auf 360 px
+     begrenzt. Bei Platzmangel schrumpfen alle bis 90 px, dann scrollt #tabs. */
+  .tab { flex:1 1 __WIDTH__px; min-width:90px; max-width:none; display:flex; align-items:center;
+    padding-right:4px; border-radius:11px 11px 0 0; position:relative; container-type:inline-size }
   .tab:not(.active,:hover) + .tab:not(.active,:hover)::before {
     content:""; position:absolute; left:-2px; height:16px; width:1px; background:currentColor; opacity:.32 }
   .tab:hover, #add:hover, .close:hover, .mute:hover { background:color-mix(in srgb,var(--fg) 9%,transparent); color:var(--fg) }
-  .tab.active { background:var(--toolbar); color:var(--fg); font-weight:600 }
+  .tab.active { flex:1.35 1 __WIDTH__px; max-width:__ACTIVE_WIDTH__px; color:var(--fg); font-weight:600; z-index:1;
+    background-color:var(--toolbar);
+    background-image:
+      linear-gradient(90deg,transparent,var(--accent) 15%,var(--accent) 85%,transparent),
+      linear-gradient(180deg,color-mix(in srgb,var(--accent) 32%,transparent),transparent);
+    background-repeat:no-repeat; background-size:100% 2px,100% 10px; background-position:top }
+  .tab.active::before, .tab.active::after { content:""; position:absolute; bottom:0;
+    width:9px; height:9px; pointer-events:none }
+  .tab.active::before { left:-9px;
+    background:radial-gradient(circle 9px at 100% 100%,var(--toolbar) 8.5px,transparent 9px) }
+  .tab.active::after { right:-9px;
+    background:radial-gradient(circle 9px at 0 100%,var(--toolbar) 8.5px,transparent 9px) }
   .tab.pinned { flex:0 0 40px; min-width:40px; max-width:40px; padding-right:0 }
   .tab.pinned .open { justify-content:center; padding:0; gap:0 }
   .tab.pinned .label, .tab.pinned .close, .tab.pinned .mute { display:none }
-  .active::after { content:""; position:absolute; inset:0 12px auto; height:2px;
-    border-radius:2px; background:var(--accent); pointer-events:none }
-  .open { display:flex; gap:9px; align-items:center; padding:0 5px 0 12px; min-width:0; flex:1 }
+  .bar { position:absolute; left:8px; right:8px; bottom:1px; height:2px; border-radius:2px;
+    background:var(--accent); transform:scaleX(var(--p,0)); transform-origin:0 50%;
+    opacity:0; transition:transform .18s linear,opacity .15s ease; pointer-events:none }
+  .tab.loading .bar { opacity:1 }
+  .open { display:flex; gap:7px; align-items:center; padding:0 4px 0 10px; min-width:0; flex:1 }
   .label { text-overflow:ellipsis; white-space:nowrap; overflow:hidden }
   img, .symbol { flex:none; width:16px; height:16px; pointer-events:none }
   .symbol { display:grid; place-items:center; color:var(--muted) }
@@ -33,106 +59,205 @@
   .spinner { border-radius:50%; border:2px solid var(--accent); border-top-color:var(--muted);
     border-left-color:transparent; animation:spin .85s linear infinite }
   @keyframes spin { to { transform:rotate(360deg) } }
-  @media (prefers-reduced-motion:reduce) { .spinner { animation:none } }
-  .close, .mute { width:24px; height:24px; flex:none; padding:4px; color:var(--muted) }
+  @media (prefers-reduced-motion:reduce) {
+    .spinner { animation:none }
+    .tab.enter { animation:none }
+    .bar { transition:none }
+  }
+  .close, .mute { width:22px; height:22px; flex:none; padding:3px; color:var(--muted) }
   .mute { display:none }
   .tab.muted .mute, .tab:hover .mute { display:grid }
   .tab.muted .mute { color:var(--accent) }
   @container (max-width:130px) {
     .open { gap:5px; padding:0 2px 0 8px }
     @media (hover:hover) {
-      .tab:not(.active,:hover,:focus-within) .close { position:absolute; right:6px; opacity:0; pointer-events:none }
+      .tab:not(.active,:hover,:focus-within) .close { position:absolute; right:4px; opacity:0; pointer-events:none }
     }
   }
-  #add { width:29px; height:29px; flex:none; padding:5px; margin-bottom:3px }
+  #add { width:27px; height:27px; flex:none; padding:4px; margin-bottom:3px }
   .dragging { opacity:.55 }
   .before { box-shadow:inset 3px 0 var(--accent) }
   .after { box-shadow:inset -3px 0 var(--accent) }
+  .tab.enter { animation:tab-in .16s ease-out both }
+  @keyframes tab-in { from { opacity:0; transform:translateY(6px) } }
 </style>
+<button id="scroll-left" class="scroll-nav" title="Tabs nach links" aria-label="Tabs nach links">‹</button>
+<button id="scroll-right" class="scroll-nav" title="Tabs nach rechts" aria-label="Tabs nach rechts">›</button>
 <div id="tabs" role="tablist" aria-label="Tabs"></div>
 <button id="add" title="Neuer Tab (Strg+T)" aria-label="Neuer Tab">
   <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14M12 5v14"/></svg>
 </button>
 <script>
+  // Zeilen bleiben zwischen Renders bestehen (Reconciliation nach Tab-ID):
+  // Nur so ueberleben Ein-/Aus-Animationen und Fokus die haeufigen Aktualisierungen.
   const strip = document.getElementById('tabs');
   const send = op => { location.href = 'oxyd-tab:' + op; };
   document.getElementById('add').onclick = () => send('new');
+  const reduce = matchMedia('(prefers-reduced-motion: reduce)');
+  const scrollLeftButton = document.getElementById('scroll-left');
+  const scrollRightButton = document.getElementById('scroll-right');
+  const updateScrollNav = () => {
+    const max = strip.scrollWidth - strip.clientWidth;
+    document.body.classList.toggle('can-scroll-left', strip.scrollLeft > 2);
+    document.body.classList.toggle('can-scroll-right', strip.scrollLeft < max - 2);
+  };
+  scrollLeftButton.onclick = () => strip.scrollBy({
+    left: -strip.clientWidth * 0.6, behavior: reduce.matches ? 'auto' : 'smooth'
+  });
+  scrollRightButton.onclick = () => strip.scrollBy({
+    left: strip.clientWidth * 0.6, behavior: reduce.matches ? 'auto' : 'smooth'
+  });
+  strip.addEventListener('scroll', updateScrollNav, {passive:true});
+  window.addEventListener('resize', updateScrollNav);
   let drag, pending, selected, position;
-  window.renderTabs = (tabs, cool) => {
-    document.documentElement.classList.toggle('cool', cool);
-    if (drag) { pending = [tabs, cool]; return; }
-    const focused = document.activeElement;
-    const focusID = focused.closest('.tab')?.dataset.id;
-    const rows = tabs.map(tab => {
-      const row = document.createElement('div');
-      row.className = 'tab'
-        + (tab.active ? ' active' : '')
-        + (tab.pinned ? ' pinned' : '')
-        + (tab.muted ? ' muted' : '');
-      row.dataset.id = tab.id;
-      const open = document.createElement('button');
-      open.className = 'open';
-      open.setAttribute('role','tab');
-      open.setAttribute('aria-selected', tab.active);
-      open.title = tab.title
-        + (tab.pinned ? ' · Angepinnt' : '')
-        + (tab.sleeping ? ' · Pausiert' : '')
-        + (tab.muted ? ' · Stummgeschaltet' : '');
-      const icon = document.createElement('span');
-      icon.setAttribute('aria-hidden', 'true');
-      icon.className = 'symbol';
+
+  const SVG = {
+    sleeping: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/></svg>',
+    home: '<svg viewBox="0 0 24 24"><path d="M12 2 22 12 12 22 2 12Z"/><path d="M12 7 17 12 12 17 7 12Z" fill="currentColor" stroke="none"/></svg>',
+    globe: '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>',
+    muted: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="m22 9-6 6m0-6 6 6"/></svg>',
+    sound: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>',
+    close: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>'
+  };
+
+  const classesFor = tab => 'tab'
+    + (tab.active ? ' active' : '')
+    + (tab.loading ? ' loading' : '')
+    + (tab.pinned ? ' pinned' : '')
+    + (tab.muted ? ' muted' : '');
+
+  // Aktualisiert eine bestehende Zeile in place; Handler lesen row._tab,
+  // damit Pin- oder Tonwechsel sofort gelten.
+  function fillRow(row, tab) {
+    row._tab = tab;
+    const entering = row.classList.contains('enter');
+    row.className = classesFor(tab);
+    if (entering) row.classList.add('enter');
+    const open = row.querySelector('.open');
+    open.setAttribute('aria-selected', tab.active);
+    open.title = tab.title
+      + (tab.pinned ? ' · Angepinnt' : '')
+      + (tab.sleeping ? ' · Pausiert' : '')
+      + (tab.muted ? ' · Stummgeschaltet' : '');
+    if (tab.sleeping) open.setAttribute('aria-description', 'Pausiert');
+    else open.removeAttribute('aria-description');
+    const icon = row.querySelector('.symbol');
+    const state = tab.sleeping ? 'sleeping'
+      : tab.loading ? 'spinner'
+      : tab.icon ? 'icon:' + tab.icon
+      : tab.home ? 'home' : 'globe';
+    if (row._icon !== state) {
+      row._icon = state;
+      icon.replaceChildren();
       if (tab.sleeping) {
-        icon.innerHTML = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10 9v6m4-6v6"/></svg>';
-        open.setAttribute('aria-description', 'Pausiert');
+        icon.className = 'symbol';
+        icon.innerHTML = SVG.sleeping;
       } else if (tab.loading) {
-        icon.classList.add('spinner');
+        icon.className = 'symbol spinner';
       } else if (tab.icon) {
+        icon.className = 'symbol';
         const img = document.createElement('img');
         img.src = tab.icon;
         img.alt = '';
         icon.append(img);
       } else if (tab.home) {
-        icon.classList.add('home');
-        icon.innerHTML = '<svg viewBox="0 0 24 24"><path d="M12 2 22 12 12 22 2 12Z"/><path d="M12 7 17 12 12 17 7 12Z" fill="currentColor" stroke="none"/></svg>';
+        icon.className = 'symbol home';
+        icon.innerHTML = SVG.home;
       } else {
-        icon.innerHTML = '<svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><ellipse cx="12" cy="12" rx="4" ry="9"/><path d="M3 12h18"/></svg>';
+        icon.className = 'symbol';
+        icon.innerHTML = SVG.globe;
       }
-      const label = document.createElement('span');
-      label.className = 'label';
-      label.textContent = tab.title || 'Oxyd';
-      open.append(icon, label);
-      open.onclick = event => { if (!event.detail) send('switch/' + tab.id); };
-      const mute = document.createElement('button');
-      mute.className = 'mute';
-      mute.title = tab.muted ? 'Ton aktivieren' : 'Tab stummschalten';
-      mute.setAttribute('aria-label', tab.muted ? 'Ton für ' + tab.title + ' aktivieren' : tab.title + ' stummschalten');
-      mute.innerHTML = tab.muted
-        ? '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="m22 9-6 6m0-6 6 6"/></svg>'
-        : '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 5 6 9H2v6h4l5 4z"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/></svg>';
-      mute.onclick = e => { e.stopPropagation(); send('mute/' + tab.id); };
-      const close = document.createElement('button');
-      close.className = 'close';
-      close.title = 'Tab schließen (Strg+W)';
-      close.setAttribute('aria-label', tab.title + ' schließen');
-      close.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>';
-      close.onclick = () => send('close/' + tab.id);
-      row.onauxclick = event => { if (event.button === 1 && !tab.pinned) send('close/' + tab.id); };
-      row.oncontextmenu = event => {
-        event.preventDefault();
-        send(`context/${tab.id}/${Math.round(event.clientX)}`);
-      };
-      row.append(open, mute, close);
+    }
+    const label = row.querySelector('.label');
+    const text = tab.title || 'Oxyd';
+    if (label.textContent !== text) label.textContent = text;
+    const mute = row.querySelector('.mute');
+    mute.innerHTML = tab.muted ? SVG.muted : SVG.sound;
+    mute.title = tab.muted ? 'Ton aktivieren' : 'Tab stummschalten';
+    mute.setAttribute('aria-label', tab.muted
+      ? 'Ton für ' + tab.title + ' aktivieren'
+      : tab.title + ' stummschalten');
+    row.querySelector('.close').setAttribute('aria-label', tab.title + ' schließen');
+    row.style.setProperty('--p', tab.loading
+      ? Math.max(0, Math.min(100, tab.progress || 0)) / 100 : '');
+  }
+
+  function buildRow(tab) {
+    const row = document.createElement('div');
+    row.dataset.id = tab.id;
+    const open = document.createElement('button');
+    open.className = 'open';
+    open.setAttribute('role', 'tab');
+    const icon = document.createElement('span');
+    icon.className = 'symbol';
+    icon.setAttribute('aria-hidden', 'true');
+    const label = document.createElement('span');
+    label.className = 'label';
+    open.append(icon, label);
+    open.onclick = event => { if (!event.detail) send('switch/' + row.dataset.id); };
+    const mute = document.createElement('button');
+    mute.className = 'mute';
+    mute.onclick = e => { e.stopPropagation(); send('mute/' + row.dataset.id); };
+    const close = document.createElement('button');
+    close.className = 'close';
+    close.title = 'Tab schließen (Strg+W)';
+    close.innerHTML = SVG.close;
+    close.onclick = () => send('close/' + row.dataset.id);
+    row.onauxclick = event => {
+      if (event.button === 1 && !row._tab.pinned) send('close/' + row.dataset.id);
+    };
+    row.oncontextmenu = event => {
+      event.preventDefault();
+      send(`context/${row.dataset.id}/${Math.round(event.clientX)}`);
+    };
+    const bar = document.createElement('span');
+    bar.className = 'bar';
+    bar.setAttribute('aria-hidden', 'true');
+    row.append(open, mute, close, bar);
+    fillRow(row, tab);
+    return row;
+  }
+
+  window.renderTabs = (tabs, cool) => {
+    document.documentElement.classList.toggle('cool', cool);
+    if (drag) { pending = [tabs, cool]; return; }
+    const prevRows = [...strip.querySelectorAll('.tab')];
+    const prev = new Map(prevRows.map(row => [row.dataset.id, row]));
+    const ids = new Set(tabs.map(tab => String(tab.id)));
+    const rows = tabs.map(tab => {
+      const row = prev.get(String(tab.id)) || buildRow(tab);
+      fillRow(row, tab);
       return row;
     });
-    const totalWidth = tabs.reduce((sum, tab) => sum + (tab.pinned ? 40 : __WIDTH__) + 3, -3);
-    strip.style.setProperty('--width', Math.max(0, totalWidth) + 'px');
-    strip.replaceChildren(...rows);
-    const active = strip.querySelector('.active');
+    // Nur wirklich neue Zeilen einblenden; der Stagger gilt fuer einen Rutsch
+    // (Sitzungswiederherstellung), einzelne Tabs starten sofort.
+    if (!reduce.matches) {
+      const entering = rows.filter(row => !prev.has(row.dataset.id));
+      entering.forEach((row, i) => {
+        row.classList.add('enter');
+        if (entering.length > 1) row.style.animationDelay = Math.min(i * 20, 100) + 'ms';
+      });
+    }
+    // Entfernte Tabs sofort aus dem DOM nehmen: keine Ghost-Animation, die
+    // Tabs erst schmaler macht. Die verbleibenden Taks behalten ihre Groesse
+    // und der aktive nimmt den freien Platz in einem Schritt ein.
+    prevRows.forEach(row => {
+      if (!ids.has(row.dataset.id)) row.remove();
+    });
+    rows.forEach((row, i) => {
+      const at = strip.children[i] ?? null;
+      if (at !== row) strip.insertBefore(row, at);
+    });
+    const active = rows.find(row => row.classList.contains('active'));
     const index = rows.indexOf(active);
     if (selected !== active?.dataset.id || index !== position) active?.scrollIntoView({inline:'nearest'});
     selected = active?.dataset.id;
     position = index;
-    if (focusID) rows.find(r => r.dataset.id === focusID)?.querySelector('.' + focused.className)?.focus();
+    updateScrollNav();
+  };
+  window.renderProgress = (id, pct) => {
+    const row = strip.querySelector('.tab[data-id="' + Number(id) + '"]:not(.closing)');
+    if (row) row.style.setProperty('--p', Math.max(0, Math.min(100, pct)) / 100);
   };
   strip.onwheel = e => { if (e.deltaY) strip.scrollLeft += e.deltaY; };
   strip.onpointerdown = e => {

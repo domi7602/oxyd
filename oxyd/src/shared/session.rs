@@ -32,6 +32,7 @@ pub fn init_profile(cmd: &CommandLine) {
         }
         let automated = super::headless_requested(cmd)
             || env::var_os("OXYD_AGENT_PORT").is_some()
+            || env::var_os("OXYD_AGENT_SOCKET").is_some()
             || [
                 "agent-port",
                 "remote-debugging-port",
@@ -93,18 +94,16 @@ impl Drop for Session {
 fn tor_runtime() -> PathBuf {
     env::var_os("OXYD_TOR_RUNTIME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| {
-            super::data_dir().unwrap_or_default().join("runtime")
-        })
+        .unwrap_or_else(|| super::data_dir().unwrap_or_default().join("runtime"))
 }
 
 fn tor_command(dir: &Path) -> Command {
     if dir.join("tor").is_file() {
-        let mut cmd = Command::new(dir.join("tor"));
+        let mut cmd = super::command(dir.join("tor"));
         cmd.env("LD_LIBRARY_PATH", dir);
         cmd
     } else {
-        let mut cmd = Command::new("tor");
+        let mut cmd = super::command("tor");
         cmd.env_remove("LD_LIBRARY_PATH");
         cmd
     }
@@ -120,23 +119,32 @@ fn write_status(path: &Path, text: &str) {
 fn start_tor(session: &mut Session) -> io::Result<u16> {
     let dir = &session.0;
     let config = dir.join("torrc");
+    let control_port_file = dir.join("control_port");
+    let cookie_file = dir.join("control_auth_cookie");
+    let status = dir.join("status");
+    let cli = env::var_os("OXYD_TOR_STATUS").map(PathBuf::from);
     let runtime = tor_runtime();
-    let transport = runtime.join("snowflake-client");
-    let snowflake =
-        transport.is_file() && env::var("OXYD_TOR_TRANSPORT").as_deref() != Ok("direct");
-    let mut settings =
-        String::from("SocksPort auto\nLog notice stdout\nSafeLogging 1\nClientOnly 1\n");
-    if snowflake {
-        let path = transport
-            .to_str()
-            .filter(|s| !s.contains(char::is_whitespace))
-            .ok_or_else(|| io::Error::other("Ungültiger Snowflake-Pfad"))?;
-        settings.push_str(&format!(
-            "UseBridges 1\nClientTransportPlugin snowflake exec {path}\n"
-        ));
-        settings.push_str(include_str!("../../resources/snowflake.conf"));
-    }
+    let write_both = |text: &str| {
+        write_status(&status, text);
+        if let Some(path) = &cli {
+            write_status(path, text);
+        }
+    };
+    super::tor::ensure_runtime(&runtime, &write_both)?;
+    let transport =
+        super::tor::resolve_transport(&runtime, env::var("OXYD_TOR_TRANSPORT").ok().as_deref())?;
+    let transport_label = transport.label;
+    let status_prefix = transport.status_prefix;
+    let mut settings = format!(
+        "SocksPort auto\nControlPort auto\nControlPortWriteToFile {}\nCookieAuthentication 1\nCookieAuthFile {}\nLog notice stdout\nSafeLogging 1\nClientOnly 1\n",
+        control_port_file.display(),
+        cookie_file.display(),
+    );
+    settings.push_str(&transport.torrc_snippet);
     fs::write(&config, settings)?;
+    if let Some(path) = &cli {
+        let _ = fs::write(path.with_extension("session"), dir.display().to_string());
+    }
     let mut child = tor_command(&runtime)
         .arg("-f")
         .arg(config)
@@ -147,15 +155,20 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| io::Error::other(format!("Tor-Start: {e}")))?;
+    #[cfg(unix)]
+    super::tor::spawn_control_server(
+        dir.clone(),
+        control_port_file,
+        cookie_file,
+        transport_label.to_owned(),
+    );
     let output = child.stdout.take().unwrap();
-    let status = dir.join("status");
-    let cli = env::var_os("OXYD_TOR_STATUS").map(PathBuf::from);
     session.1 = Some(child);
     let (tx, rx) = std::sync::mpsc::channel();
     session.2 = Some(std::thread::spawn(move || {
         let update = |text: &str| {
-            let label = if snowflake {
-                text.replacen("Tor ·", "Tor · Snowflake ·", 1)
+            let label = if let Some(prefix) = status_prefix {
+                text.replacen("Tor ·", prefix, 1)
             } else {
                 text.to_owned()
             };
@@ -166,33 +179,98 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
             }
         };
         update("Tor · Verbindungsaufbau");
+        let log_path = status.with_file_name("tor.log");
+        let mut recent_logs = std::collections::VecDeque::<String>::with_capacity(80);
+        let mut last_flush = std::time::Instant::now();
+        let mut dirty = false;
+        let flush_logs = |logs: &std::collections::VecDeque<String>| {
+            let joined = logs.iter().cloned().collect::<Vec<_>>().join("\n");
+            write_status(&log_path, &joined);
+        };
         for line in BufReader::new(output).lines().map_while(Result::ok) {
+            if recent_logs.len() == 80 {
+                recent_logs.pop_front();
+            }
+            recent_logs.push_back(line.clone());
+            dirty = true;
+            let important = line.contains("Opened Socks listener connection (ready)")
+                || line.contains("Bootstrapped ");
+            if important || last_flush.elapsed() >= Duration::from_millis(250) {
+                flush_logs(&recent_logs);
+                last_flush = std::time::Instant::now();
+                dirty = false;
+            }
             if let Some((_, addr)) =
                 line.split_once("Opened Socks listener connection (ready) on 127.0.0.1:")
+                && let Ok(port) = addr.trim().parse::<u16>()
             {
-                if let Ok(port) = addr.trim().parse::<u16>() {
-                    let _ = tx.send(port);
-                }
+                let _ = tx.send(port);
             }
-            if let Some((_, progress)) = line.split_once("Bootstrapped ") {
-                if let Some(percent) = progress
+            if let Some((_, progress)) = line.split_once("Bootstrapped ")
+                && let Some(percent) = progress
                     .split('%')
                     .next()
                     .and_then(|s| s.parse::<u8>().ok())
-                {
-                    if percent == 100 {
-                        update("Tor · bereit (100%)");
-                    } else {
-                        update(&format!("Tor · Aufbau {percent}%"));
-                    }
+            {
+                if percent == 100 {
+                    update("Tor · bereit (100%)");
+                } else {
+                    update(&format!("Tor · Aufbau {percent}%"));
                 }
             }
+        }
+        if dirty {
+            flush_logs(&recent_logs);
         }
         let _ = fs::write(status.with_extension("closed"), []);
         update("Tor · getrennt – gesperrt");
     }));
     rx.recv_timeout(Duration::from_secs(8))
         .map_err(|_| io::Error::other("Kein Tor-SOCKS-Port verfügbar"))
+}
+
+#[cfg(unix)]
+pub fn tor_newnym() -> io::Result<()> {
+    let dir = root().ok_or_else(|| io::Error::other("Keine Tor-Sitzung aktiv"))?;
+    let resp = super::tor::send_control(&dir, "newnym")?;
+    if resp == "ok" {
+        Ok(())
+    } else {
+        Err(io::Error::other(resp))
+    }
+}
+
+#[cfg(unix)]
+pub fn tor_info() -> io::Result<String> {
+    let dir = root().ok_or_else(|| io::Error::other("Keine Tor-Sitzung aktiv"))?;
+    super::tor::send_control(&dir, "info")
+}
+
+pub fn tor_log() -> String {
+    root()
+        .and_then(|dir| fs::read_to_string(dir.join("tor.log")).ok())
+        .unwrap_or_default()
+}
+
+fn resolve_executable_path(exe: PathBuf) -> PathBuf {
+    #[cfg(target_os = "linux")]
+    if let Some(raw) = exe.to_str()
+        && let Some(stripped) = raw.strip_suffix(" (deleted)")
+    {
+        let candidate = PathBuf::from(stripped);
+        if candidate.is_file() {
+            return candidate;
+        }
+        let launcher = PathBuf::from("/usr/bin/oxyd");
+        if launcher.is_file() {
+            return launcher;
+        }
+    }
+    exe
+}
+
+fn current_executable() -> io::Result<PathBuf> {
+    env::current_exe().map(resolve_executable_path)
 }
 
 pub fn supervise() -> io::Result<Option<i32>> {
@@ -208,7 +286,10 @@ pub fn supervise() -> io::Result<Option<i32>> {
         return Ok(None);
     }
     let mut session = temporary()?;
-    let mut cmd = Command::new(env::current_exe()?);
+    let mut cmd = super::command(current_executable()?);
+    if env::var_os("OXYD_THEME").is_none() {
+        cmd.env("OXYD_THEME", super::theme::mode().class());
+    }
     cmd.env_remove("OXYD_PROFILE")
         .env_remove("OXYD_TOR_PORT")
         .env_remove("OXYD_TOR_STATUS")
@@ -322,9 +403,15 @@ pub fn configure(cl: &CommandLine) {
         flag(name);
     }
     if !super::headless_requested(cl) {
+        // GlicActorUi (Chromiums KI-Actor-Overlay) installiert in CEF-
+        // Chrome-Style-Fenstern einen Contents-Controller, der beim Anhaengen
+        // der WebContents in einen Null-TabInterface-Deref laeuft. Chrome-
+        // Style-Fenster legt CEF als TYPE_POPUP an; Oxyd nutzt die Actor-UI
+        // nicht. Ohne dieses Flag stuerzen Verlauf/Downloads (Strg+H/Strg+J)
+        // im libcef ab.
         value(
             "disable-features",
-            "OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,InterestFeedContentSuggestions,Translate",
+            "OptimizationHints,OptimizationGuideModelDownloading,MediaRouter,InterestFeedContentSuggestions,Translate,GlicActorUi",
         );
     }
     if private() {
@@ -333,10 +420,13 @@ pub fn configure(cl: &CommandLine) {
         }
     }
     if tor() {
-        let port = env::var("OXYD_TOR_PORT")
-            .unwrap()
-            .parse::<u16>()
-            .expect("Tor port");
+        let Some(port) = env::var("OXYD_TOR_PORT")
+            .ok()
+            .and_then(|value| value.parse::<u16>().ok())
+        else {
+            eprintln!("Oxyd: OXYD_TOR_PORT fehlt oder ist ungueltig");
+            std::process::exit(1);
+        };
         value("proxy-server", &format!("socks5://127.0.0.1:{port}"));
         value("proxy-bypass-list", "<-loopback>");
         value("host-resolver-rules", "MAP * ~NOTFOUND, EXCLUDE 127.0.0.1");
@@ -373,7 +463,8 @@ pub fn status() -> String {
 pub fn open(use_tor: bool, url: Option<&str>) {
     let target = url.map(str::to_owned);
     std::thread::spawn(move || {
-        if target.is_some()
+        if use_tor
+            && target.as_deref().is_some_and(onion)
             && !crate::shared::dialog::confirm(
                 "Oxyd",
                 "Diese Adresse benötigt Tor. In einem privaten Tor-Fenster öffnen?",
@@ -383,20 +474,44 @@ pub fn open(use_tor: bool, url: Option<&str>) {
         {
             return;
         }
-        let Ok(exe) = env::current_exe() else { return };
-        let mut cmd = Command::new(exe);
+        let exe = match current_executable() {
+            Ok(exe) => exe,
+            Err(error) => {
+                crate::shared::dialog::alert_error(
+                    "Oxyd",
+                    &format!("Private Sitzung konnte nicht gestartet werden: {error}"),
+                );
+                return;
+            }
+        };
+        let mut cmd = super::command(exe);
         cmd.arg(if use_tor { "--tor" } else { "--private" })
             .env_remove("OXYD_AGENT_PORT")
+            .env_remove("OXYD_AGENT_SOCKET")
             .env_remove("OXYD_SESSION_DIR")
-            .env_remove("OXYD_TOR_PORT");
+            .env_remove("OXYD_TOR_PORT")
+            .env_remove("OXYD_TOR_STATUS");
         if let Some(url) = target {
             cmd.arg(format!("--url={url}"));
         }
-        if !cmd.status().is_ok_and(|s| s.success()) {
-            crate::shared::dialog::alert_error(
-                "Oxyd",
-                "Private Sitzung konnte nicht gestartet werden. Tor-Installation prüfen.",
-            );
+        match cmd.status() {
+            Ok(status) if status.success() => {}
+            Ok(status) => {
+                let message = if use_tor {
+                    format!(
+                        "Tor-Sitzung konnte nicht gestartet werden (Status {status}). Tor-Installation prüfen."
+                    )
+                } else {
+                    format!("Private Sitzung konnte nicht gestartet werden (Status {status}).")
+                };
+                crate::shared::dialog::alert_error("Oxyd", &message);
+            }
+            Err(error) => {
+                crate::shared::dialog::alert_error(
+                    "Oxyd",
+                    &format!("Private Sitzung konnte nicht gestartet werden: {error}"),
+                );
+            }
         }
     });
 }
@@ -447,13 +562,34 @@ fn allow_onion_http(url: &str) {
     );
 }
 
-fn blocked(url: &str) -> bool {
-    if private() && (url.starts_with("chrome:") || url.starts_with("chrome-extension:")) {
+fn has_scheme(url: &str, expected: &str) -> bool {
+    url.split_once(':')
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case(expected))
+}
+
+/// Scheme-Prüfung inklusive der verschlüsselten Varianten: Die Trenn-Sperre
+/// nach dem Tod des Tor-Prozesses muss auch https- und wss-Anfragen
+/// erfassen. Der dynamische SOCKS-Port wird sonst frei und kann von einem
+/// anderen lokalen Prozess übernommen werden -- der scheinbare Tor-Verkehr
+/// liefe dann durch den Angreifer.
+fn has_scheme_family(url: &str, base: &str) -> bool {
+    let Some((scheme, _)) = url.split_once(':') else {
+        return false;
+    };
+    match scheme.to_ascii_lowercase().as_str() {
+        "https" if base == "http" => true,
+        "wss" if base == "ws" => true,
+        other => other.eq_ignore_ascii_case(base),
+    }
+}
+
+pub(crate) fn blocked(url: &str) -> bool {
+    if private() && (has_scheme(url, "chrome") || has_scheme(url, "chrome-extension")) {
         return true;
     }
     if tor() {
-        return url.starts_with("file:")
-            || ((url.starts_with("http") || url.starts_with("ws"))
+        return has_scheme(url, "file")
+            || ((has_scheme_family(url, "http") || has_scheme_family(url, "ws"))
                 && root().is_none_or(|dir| !dir.is_dir() || dir.join("status.closed").exists()));
     }
     onion(url)
@@ -472,20 +608,59 @@ wrap_request_handler! {
                 }
                 return 1;
             }
+            if let Some(browser) = browser.as_deref()
+                && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
+            {
+                super::chrome::editor::begin_navigation(browser);
+            }
             if tor() && url.starts_with("http://") {allow_onion_http(&url);}
             if !blocked(&url) {
-                // Subresources can reach the IO thread before OnLoadStart.
-                if let Some(browser) = browser && frame.is_some_and(|f| f.is_main() != 0) {
-                    super::adblock::reset_page(browser.identifier());
-                    super::adblock::prepare_document(Some(browser), &url);
+                if super::chrome::editor::should_intercept(&url) {
+                    if frame.as_deref().is_some_and(|frame| frame.is_main() == 0) {
+                        return 0;
+                    }
+                    if let Some(browser) = browser {
+                        if !super::chrome::editor::confirm_navigation(browser, &url) {
+                            return 1;
+                        }
+                        super::chrome::editor::intercept(browser, &url);
+                    }
+                    return 1;
                 }
+                if let Some(browser) = browser.as_deref()
+                    && frame.as_deref().is_some_and(|frame| frame.is_main() != 0)
+                    && !super::chrome::editor::confirm_navigation(browser, &url)
+                {
+                    return 1;
+                }
+                // Subresources can reach the IO thread before OnLoadStart.
+                if let Some(browser) = browser.as_deref()
+                    && frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
+                {
+                    super::adblock::reset_page(browser.identifier());
+                    let mut browser = browser.clone();
+                    super::adblock::prepare_document(Some(&mut browser), &url);
+                }
+                super::chrome::editor::on_before_browse(browser, frame);
                 return 0;
             }
             if !tor() && onion(&url) && gesture != 0 && frame.is_some_and(|f| f.is_main() != 0)
                 && !super::headless_active() {
                 open(true,Some(&url));
             }
+            if let Some(browser) = browser.as_deref() {
+                super::chrome::editor::navigation_cancelled(browser.identifier());
+            }
             1
+        }
+        fn on_render_process_terminated(
+            &self,
+            browser: Option<&mut Browser>,
+            _status: TerminationStatus,
+            _error_code: i32,
+            _error_string: Option<&CefString>,
+        ) {
+            super::chrome::editor::on_render_process_terminated(browser);
         }
         fn on_open_urlfrom_tab(
             &self,
@@ -773,7 +948,32 @@ wrap_response_filter! {
 
 #[cfg(test)]
 mod tests {
-    use super::extensions_disabled;
+    use super::{extensions_disabled, has_scheme, has_scheme_family};
+
+    #[test]
+    fn url_schemes_are_case_insensitive() {
+        assert!(has_scheme("FILE:///tmp/Notiz.md", "file"));
+        assert!(has_scheme("Chrome://history", "chrome"));
+        assert!(has_scheme("HTTP://example.com", "http"));
+        assert!(!has_scheme("https://example.com", "file"));
+    }
+
+    #[test]
+    fn tor_lockdown_covers_secure_scheme_families() {
+        // Nach dem Tod des Tor-Prozesses müssen auch verschlüsselte Schemata
+        // gesperrt sein (Rebinding des freien SOCKS-Ports).
+        assert!(has_scheme_family("http://example.onion/", "http"));
+        assert!(has_scheme_family("https://example.onion/", "http"));
+        assert!(has_scheme_family("HTTPS://example.com/", "http"));
+        assert!(has_scheme_family("ws://example.onion/", "ws"));
+        assert!(has_scheme_family("wss://example.onion/", "ws"));
+        assert!(has_scheme_family("WSS://example.com/", "ws"));
+        assert!(!has_scheme_family("file:///etc/passwd", "http"));
+        assert!(!has_scheme_family("ftp://example.com/", "http"));
+        // Exakte Schemata bleiben exakt.
+        assert!(has_scheme_family("file:///tmp/x", "file"));
+        assert!(!has_scheme_family("filet://x", "file"));
+    }
 
     #[test]
     fn headless_and_private_sessions_disable_extensions() {

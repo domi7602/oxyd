@@ -70,6 +70,7 @@ def main():
         stack.callback(site.shutdown)
         url = f'http://127.0.0.1:{site.server_port}/'
         env = dict(os.environ, HOME=str(tmp), XDG_RUNTIME_DIR=str(tmp))
+        env.pop('OXYD_AGENT_SOCKET', None)
 
         def cli(port, *args, fail=False):
             proc = subprocess.run([CLI, '--port', port, *args], env=env, cwd=ROOT,

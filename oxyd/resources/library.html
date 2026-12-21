@@ -2,7 +2,7 @@
 <html lang="de">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
 <title>Oxyd</title>
 <style>
   :root { color-scheme:dark; --bg:#151921; --surface:#222731; --fg:#f0f3f8; --muted:#b1bdcf;
@@ -87,6 +87,29 @@
     border-radius:16px; border:1px dashed var(--line); margin:0 }
   .empty svg { display:block; width:44px; height:44px; margin:0 auto 14px; color:var(--accent); stroke-width:1.25 }
   #sources .empty { margin-top:14px }
+  .progress { width:100%; height:10px; border-radius:99px; background:var(--bg); border:1px solid var(--line); overflow:hidden }
+  .progress > div { height:100%; background:var(--accent); width:0%; transition:width .25s }
+  pre.log { margin:0; padding:14px 18px; max-height:320px; overflow:auto; font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+    color:var(--fg); white-space:pre-wrap; overflow-wrap:anywhere }
+  .tor-actions { display:flex; gap:10px; flex-wrap:wrap; margin:18px 0 6px }
+  .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:13px }
+  .bg-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(160px,1fr)); gap:12px; padding:16px 20px }
+  .bg-tile { position:relative; height:96px; border-radius:12px; border:2px solid var(--line); padding:10px;
+    display:flex; align-items:flex-end; justify-content:flex-start; color:#fff; font-weight:600; font-size:13px;
+    text-shadow:0 1px 3px #000a; cursor:pointer; overflow:hidden; background:var(--surface) }
+  .bg-tile:hover { border-color:var(--accent) }
+  .bg-tile[aria-pressed=true] { border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent) }
+  .bg-tile[aria-pressed=true]::after { content:"✓"; position:absolute; top:8px; right:8px; width:22px; height:22px;
+    border-radius:50%; background:var(--accent); color:var(--on-accent); display:grid; place-items:center;
+    font-size:13px; font-weight:700; text-shadow:none }
+  .swatch-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(92px,1fr)); gap:10px; padding:16px 20px }
+  .swatch { position:relative; height:64px; border-radius:10px; border:2px solid var(--line); cursor:pointer; padding:0 }
+  .swatch:hover { border-color:var(--accent) }
+  .swatch[aria-pressed=true] { border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent) }
+  .swatch[aria-pressed=true]::after { content:"✓"; position:absolute; bottom:6px; right:6px; width:20px; height:20px;
+    border-radius:50%; background:white; color:#111; display:grid; place-items:center; font-size:12px; font-weight:700 }
+  .picker-row { display:flex; align-items:center; gap:12px; padding:12px 20px }
+  .picker-row input[type=color] { width:44px; height:32px; border:1px solid var(--line); border-radius:8px; padding:2px; background:var(--surface); cursor:pointer }
   @media (max-width:800px) {
     body { display:block; padding:20px }
     nav { position:static; flex-direction:row; flex-wrap:wrap; margin-bottom:24px }
@@ -121,6 +144,8 @@
   </svg>Oxyd</button>
   <button data-page="workspaces"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="15" rx="3"/><path d="M7 3h10M3 11h18M10 11v10"/></svg>Arbeitsbereiche</button>
   <button data-page="research"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v15q5-2 10 1 5-3 10-1V5q-5-2-10 1v15"/></svg>Recherche</button>
+  <button data-page="mods"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>Mods</button>
+  <button data-page="tor-internals"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18M3.5 9h17M3.5 15h17"/></svg>Tor-Internals</button>
   <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m5 0h8M3 18h10m5 0h3"/><circle cx="10.5" cy="6" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></svg>Einstellungen</button>
 </nav>
 <main>
@@ -131,9 +156,18 @@
     <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2h-4v-8H9v8H5a2 2 0 0 1-2-2Z"/></svg>Startseite und Suche</h2>
     <section>
       <label><span>Suchmaschine<small>Für die Startseite und die Adressleiste</small></span>
-        <select id="google"><option value="false">DuckDuckGo</option><option value="true">Google</option></select>
+        <select id="search" aria-label="Suchmaschine"></select>
       </label>
       <label><span>Leere Startseite</span><input id="blank" type="checkbox" role="switch"></label>
+      <label><span>Tageszeit-Panorama<small>Landschaft der Startseite folgt der Uhrzeit oder einer festen Szene</small></span>
+        <select id="tod">
+          <option value="auto">Automatisch (Uhrzeit)</option>
+          <option value="dawn">Morgengrauen</option>
+          <option value="day">Tag</option>
+          <option value="dusk">Abendrot</option>
+          <option value="night">Nacht</option>
+        </select>
+      </label>
       <label data-profile><span>Schnellzugriffe und zuletzt geschlossene Tabs ausblenden</span><input id="hide_links" type="checkbox" role="switch"></label>
       <label><span>Blaue Akzente</span><input id="cool" type="checkbox" role="switch"></label>
     </section>
@@ -155,6 +189,70 @@
   <div id="research" hidden>
     <button id="export" class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>Als Markdown exportieren</button>
     <div id="sources"></div>
+  </div>
+  <div id="mods" hidden>
+    <h2>Startseiten-Hintergrund</h2>
+    <section>
+      <div class="bg-grid" id="bg-modes">
+        <button type="button" class="bg-tile" data-bg-mode="default" style="background:linear-gradient(180deg,#101a2d 0%,#314768 62%,#ae7c85 100%)">Oxyd-Landschaft</button>
+        <button type="button" class="bg-tile" data-bg-mode="image" style="background:linear-gradient(135deg,#1d2433 0%,#3a4860 100%)">Hintergrundbilder</button>
+        <button type="button" class="bg-tile" data-bg-mode="solid" style="background:#000000">Einheitliche Farben</button>
+        <button type="button" class="bg-tile" data-bg-mode="gradient" style="background:linear-gradient(135deg,#2b2d9e 0%,#8f2ca8 55%,#d63384 100%)">Farbverläufe</button>
+      </div>
+      <div id="image-panel" hidden>
+        <div class="bg-grid" id="image-grid"></div>
+      </div>
+      <div id="solid-panel" hidden>
+        <div class="swatch-grid" id="solid-grid"></div>
+        <div class="picker-row">
+          <span>Eigene Farbe</span>
+          <input type="color" id="solid-picker" value="#000000" aria-label="Eigene Hintergrundfarbe">
+          <span id="solid-hex" class="mono">#000000</span>
+        </div>
+      </div>
+      <div id="gradient-panel" hidden>
+        <div class="bg-grid" id="gradient-grid"></div>
+      </div>
+    </section>
+    <div class="tor-actions">
+      <button id="mods-import-bd" class="primary">BetterDiscord-Theme (.theme.css) importieren</button>
+      <button id="mods-scaffold">Beispiel-Mod erstellen</button>
+      <button id="mods-refresh">Ordner neu einlesen</button>
+    </div>
+    <h2>Mod-Bausteine (manifest.json)</h2>
+    <section>
+      <label><span>Theme anwenden<small>Akzent- und Sekundärfarben aus manifest.json</small></span><input id="mod-enable-theme" type="checkbox" role="switch"></label>
+      <label><span>Wallpaper anwenden<small>Nur aktiv, wenn oben „Oxyd-Landschaft“ gewählt ist</small></span><input id="mod-enable-wallpaper" type="checkbox" role="switch"></label>
+      <label><span>Web-Modding (page_styles)<small>Eigenes CSS für passende Websites (im Tor-Modus immer aus)</small></span><input id="mod-enable-styles" type="checkbox" role="switch"></label>
+    </section>
+    <h2>Installierte Mods</h2>
+    <p id="mods-dir" class="mono"></p>
+    <div id="mods-list"></div>
+  </div>
+  <div id="tor-internals" hidden>
+    <div class="tor-actions">
+      <button id="tor-newnym" class="primary">Neue Identität (NEWNYM)</button>
+      <button id="tor-refresh">Aktualisieren</button>
+      <button id="tor-open" hidden>Tor-Fenster öffnen</button>
+    </div>
+    <h2>Status</h2>
+    <section>
+      <div class="row"><span>Verbindung</span><strong id="tor-status">—</strong></div>
+      <div class="row"><span>Tor-Version</span><span id="tor-version" class="mono">—</span></div>
+      <div class="row"><span>Transport</span><span id="tor-transport" class="mono">—</span></div>
+      <div class="row"><span>Bootstrap</span><span id="tor-percent" class="mono">0 %</span>
+        <div class="progress" aria-label="Tor-Bootstrap"><div id="tor-bar"></div></div>
+      </div>
+      <div class="row"><span>Aktive Circuits (BUILT)</span><strong id="tor-built">0</strong></div>
+    </section>
+    <h2>Circuits</h2>
+    <section>
+      <pre id="tor-circuits" class="log">Keine aktiven Circuits.</pre>
+    </section>
+    <h2>Logs</h2>
+    <section>
+      <pre id="tor-logs" class="log">Keine Tor-Logs vorhanden.</pre>
+    </section>
   </div>
 </main>
 <script>
@@ -264,6 +362,144 @@
     a.click();
     setTimeout(() => URL.revokeObjectURL(a.href), 30000);
   };
+  function renderTor() {
+    const tor = state.tor || {};
+    const info = tor.info || {};
+    const active = !!tor.active;
+    el('description').textContent = active
+      ? 'Live-Diagnose dieser privaten Tor-Sitzung (analog brave://tor-internals).'
+      : 'Dieses Fenster läuft ohne Tor. Öffne ein privates Tor-Fenster für Live-Status, Circuits und Logs.';
+    el('tor-newnym').hidden = !active;
+    el('tor-open').hidden = active;
+    el('tor-status').textContent = active ? (tor.status || 'Tor · Aufbau') : 'Inaktiv';
+    el('tor-version').textContent = info.version || '—';
+    el('tor-transport').textContent = info.transport || '—';
+    const m = String(tor.status || '').match(/(\d+)\s*%/);
+    const pct = typeof info.bootstrap_percent === 'number' ? info.bootstrap_percent : (m ? Number(m[1]) : 0);
+    el('tor-percent').textContent = `${pct} %`;
+    el('tor-bar').style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    el('tor-built').textContent = String(info.built_circuits || 0);
+    el('tor-circuits').textContent = (info.circuits && info.circuits.length)
+      ? info.circuits.join('\n')
+      : (active ? 'Noch keine Circuits aufgebaut.' : 'Keine aktive Tor-Sitzung.');
+    el('tor-logs').textContent = tor.logs || (active ? 'Warte auf Tor-Logs…' : 'Keine Tor-Logs vorhanden.');
+  }
+  function renderMods() {
+    const mods = state.mods || {};
+    const s = mods.state || {};
+    const bgMode = s.background_mode || 'default';
+    const bgColor = s.background_color || '#000000';
+    const bgGrad = s.background_gradient || '';
+    const bgImageMod = s.background_image_mod || '';
+    const wpPresets = mods.wallpaper_presets || [];
+    el('description').textContent = 'Startseiten-Hintergrund direkt wählen oder Opera-GX-kompatible manifest.json-Mods verwalten.';
+    for (const tile of document.querySelectorAll('#bg-modes .bg-tile')) {
+      const m = tile.dataset.bgMode;
+      tile.setAttribute('aria-pressed', String(m === bgMode));
+      if (m === 'solid') tile.style.background = bgColor;
+      if (m === 'gradient' && bgGrad) tile.style.background = bgGrad;
+      if (m === 'image' && wpPresets.length) {
+        const current = wpPresets.find(w => w.id === bgImageMod) || wpPresets[0];
+        tile.style.background = `${current.color || '#101a2d'} url(${current.image}) center/cover no-repeat`;
+      }
+      tile.onclick = () => {
+        if (m === 'default') send('bg', {mode:'default'});
+        else if (m === 'image' && wpPresets.length) send('bg', {mode:'image', value:bgImageMod || wpPresets[0].id});
+        else if (m === 'solid') send('bg', {mode:'solid', value:bgColor});
+        else if (m === 'gradient') send('bg', {mode:'gradient', value:bgGrad || ((mods.gradient_presets || [])[0]?.css || '')});
+      };
+    }
+    el('image-panel').hidden = bgMode !== 'image';
+    const imageGrid = el('image-grid');
+    imageGrid.replaceChildren();
+    for (const w of wpPresets) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'bg-tile';
+      b.textContent = w.name;
+      b.setAttribute('aria-pressed', String(w.id === bgImageMod));
+      b.style.background = `${w.color || '#101a2d'} url(${w.image}) center/cover no-repeat`;
+      b.onclick = () => send('bg', {mode:'image', value:w.id});
+      imageGrid.append(b);
+    }
+    if (!wpPresets.length) {
+      imageGrid.append(text('p', 'Keine Hintergrundbilder in ~/.local/share/oxyd/mods gefunden.'));
+    }
+    el('solid-panel').hidden = bgMode !== 'solid';
+    el('gradient-panel').hidden = bgMode !== 'gradient';
+    const solidGrid = el('solid-grid');
+    solidGrid.replaceChildren();
+    for (const p of mods.solid_presets || []) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'swatch';
+      b.title = `${p.name} (${p.color})`;
+      b.setAttribute('aria-label', p.name);
+      b.setAttribute('aria-pressed', String(p.color.toLowerCase() === bgColor.toLowerCase()));
+      b.style.background = p.color;
+      b.onclick = () => send('bg', {mode:'solid', value:p.color});
+      solidGrid.append(b);
+    }
+    const picker = el('solid-picker');
+    picker.value = /^#[0-9a-f]{6}$/i.test(bgColor) ? bgColor : '#000000';
+    el('solid-hex').textContent = picker.value.toLowerCase();
+    picker.onchange = () => send('bg', {mode:'solid', value:picker.value});
+
+    const gradGrid = el('gradient-grid');
+    gradGrid.replaceChildren();
+    for (const g of mods.gradient_presets || []) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'bg-tile';
+      b.textContent = g.name;
+      b.setAttribute('aria-pressed', String(g.css === bgGrad));
+      b.style.background = g.css;
+      b.onclick = () => send('bg', {mode:'gradient', value:g.css});
+      gradGrid.append(b);
+    }
+
+    el('mods-dir').textContent = mods.dir ? `Ordner: ${mods.dir}` : '';
+    const tTheme = el('mod-enable-theme');
+    const tWp = el('mod-enable-wallpaper');
+    const tCss = el('mod-enable-styles');
+    tTheme.checked = s.enable_theme !== false;
+    tWp.checked = s.enable_wallpaper !== false;
+    tCss.checked = s.enable_page_styles !== false;
+    tTheme.onchange = () => send('toggle', {key:'enable_theme', value:tTheme.checked});
+    tWp.onchange = () => send('toggle', {key:'enable_wallpaper', value:tWp.checked});
+    tCss.onchange = () => send('toggle', {key:'enable_page_styles', value:tCss.checked});
+    const list = el('mods-list');
+    list.replaceChildren();
+    for (const item of mods.items || []) {
+      const card = document.createElement('article');
+      const badges = [
+        item.has_theme ? 'Theme' : '',
+        item.has_wallpaper ? 'Wallpaper' : '',
+        item.has_page_styles ? 'Web-CSS' : '',
+      ].filter(Boolean).join(' · ') || 'Keine unterstützten Bausteine';
+      const meta = [item.version ? `v${item.version}` : '', item.developer, badges].filter(Boolean).join(' · ');
+      card.append(
+        text('h2', item.name + (item.active ? ' (Aktiv)' : '')),
+        text('small', meta),
+      );
+      if (item.description) card.append(text('p', item.description));
+      card.append(actions(
+        item.active
+          ? button('Deaktivieren', () => send('deactivate'))
+          : button('Aktivieren', () => send('activate', {id: item.id}))
+      ));
+      list.append(card);
+    }
+    if (!list.childElementCount) {
+      list.append(emptyState('Noch keine Mods gefunden. Erstelle einen Beispiel-Mod oder lege einen Ordner mit manifest.json ab.'));
+    }
+  }
+  el('mods-import-bd').onclick = () => send('import_bd');
+  el('mods-scaffold').onclick = () => send('scaffold');
+  el('mods-refresh').onclick = () => send('refresh');
+  el('tor-newnym').onclick = () => send('newnym');
+  el('tor-refresh').onclick = () => send('refresh');
+  el('tor-open').onclick = () => send('open_tor');
   el('clear').onclick = () => confirmAction(el('clear'), 'Löschen', () => send('clear'));
   el('history').onclick = () => send('history');
   document.querySelector('form').onsubmit = e => {
@@ -273,6 +509,13 @@
   window.renderOxyd = data => {
     state = data;
     document.documentElement.className = state.theme + (state.cool ? ' cool' : '');
+    if (state.mod_theme) {
+      document.documentElement.style.setProperty('--accent', state.mod_theme.accent);
+      document.documentElement.style.setProperty('--on-accent', state.mod_theme.on_accent);
+    } else {
+      document.documentElement.style.removeProperty('--accent');
+      document.documentElement.style.removeProperty('--on-accent');
+    }
     for (const item of document.querySelectorAll('[data-profile]')) item.hidden = !state.persistent;
     for (const b of document.querySelectorAll('nav button')) {
       const page = b.dataset.page;
@@ -280,21 +523,34 @@
         b.setAttribute('aria-current','page');
         document.querySelector('h1').textContent = document.title = b.textContent;
       } else b.removeAttribute('aria-current');
-      b.hidden = !state.persistent && !['home','settings'].includes(page);
+      b.hidden = !state.persistent && !['home','settings','tor-internals'].includes(page);
       b.onclick = () => { if (page !== state.page) send('go',{page}); };
     }
     for (const section of document.querySelectorAll('main > div')) section.hidden = section.id !== state.page;
     el('notice').textContent = state.notice || '';
     if (state.page === 'workspaces') renderSpaces();
     else if (state.page === 'research') renderSources();
+    else if (state.page === 'mods') renderMods();
+    else if (state.page === 'tor-internals') renderTor();
     else {
       el('description').textContent = state.persistent ? 'Einstellungen für dieses Profil' : 'Einstellungen für diese Sitzung';
       for (const input of document.querySelectorAll('input[type=checkbox]')) {
         input.checked = state[input.id];
         input.onchange = () => send('set', {key:input.id, value:input.checked});
       }
-      el('google').value = String(state.google);
-      el('google').onchange = () => send('set', {key:'google',value:el('google').value});
+      const search = el('search');
+      if (!search.options.length) {
+        for (const engine of state.search_engines || []) {
+          const option = document.createElement('option');
+          option.value = engine.id;
+          option.textContent = engine.label;
+          search.append(option);
+        }
+      }
+      search.value = state.search || 'duckduckgo';
+      search.onchange = () => send('set', {key:'search',value:search.value});
+      el('tod').value = state.tod || 'auto';
+      el('tod').onchange = () => send('set', {key:'tod',value:el('tod').value});
     }
   };
 </script>

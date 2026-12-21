@@ -44,6 +44,38 @@ def main():
         url = f'http://127.0.0.1:{site.server_port}/'
         env = dict(os.environ, HOME=str(tmp), XDG_RUNTIME_DIR=str(tmp),
                    OXYD_TOR_RUNTIME=str(tmp))
+        env.pop('OXYD_AGENT_SOCKET', None)
+
+        def cmdline(pid):
+            try:
+                return Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
+            except OSError:
+                return ''
+
+        def environ(pid):
+            try:
+                return Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
+            except OSError:
+                return []
+
+        def process_tree(pid):
+            parents = {}
+            for entry in Path('/proc').iterdir():
+                if not entry.name.isdigit():
+                    continue
+                try:
+                    stat = (entry / 'stat').read_text()
+                    parents[int(entry.name)] = int(stat.rsplit(')', 1)[1].split()[1])
+                except (OSError, ValueError, IndexError):
+                    continue
+            seen, todo = [pid], [pid]
+            while todo:
+                parent = todo.pop()
+                for child, ppid in parents.items():
+                    if ppid == parent and child not in seen:
+                        seen.append(child)
+                        todo.append(child)
+            return seen
         # Stand-in for the Tor process. No connection to the public Tor network.
         stub = tmp / 'tor'
         stub.write_text((Path(__file__).with_name('socks_fixture.py')).read_text())
@@ -86,6 +118,37 @@ def main():
             assert cli(tor, 'read') == 'proxied'
         assert 'example.onion' in (tmp / 'seen').read_text()
         assert 'oxyd-test.invalid' in (tmp / 'seen').read_text()
+        # Auch WebSocket-Verbindungen laufen ueber den SOCKS-Proxy.
+        cli(tor, 'eval', '''(async () => {
+            const ws = new WebSocket('ws://example.onion:4321/socket');
+            await new Promise(resolve => {
+                ws.onopen = ws.onerror = ws.onclose = resolve;
+                setTimeout(resolve, 900);
+            });
+            return 'done';
+        })()''')
+        assert 'example.onion 4321' in (tmp / 'seen').read_text()
+        # Tor-Prozessbaum: Zeitzone UTC fuer Browser und alle CEF-Kinder,
+        # Netzwerkdienst nur mit Proxy-DNS und ohne QUIC, nirgends --no-sandbox.
+        supervisor = int((tmp / '.cache/oxyd/instances' / tor / 'daemon/browser.pid').read_text())
+        tree = process_tree(supervisor)
+        browsers = [
+            pid for pid in tree
+            if pid != supervisor and '--type=' not in cmdline(pid)
+            and 'oxyd.exe' in cmdline(pid)
+        ]
+        assert len(browsers) == 1, (browsers, [(p, cmdline(p)[:80]) for p in tree])
+        tor_browser = browsers[0]
+        for pid in [tor_browser] + process_tree(tor_browser):
+            assert b'TZ=UTC' in environ(pid), (pid, cmdline(pid)[:80])
+            assert '--no-sandbox' not in cmdline(pid), (pid, cmdline(pid)[:80])
+        network = [
+            cmdline(pid) for pid in process_tree(tor_browser)
+            if '--utility-sub-type=network.mojom.NetworkService' in cmdline(pid)
+        ]
+        assert network, 'Netzwerkdienst nicht gefunden'
+        assert '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1' in network[0]
+        assert '--disable-quic' in network[0]
         assert cli(tor, 'eval', 'Intl.DateTimeFormat().resolvedOptions().timeZone') == 'UTC'
         assert cli(tor, 'eval', '!!document.createElement("canvas").getContext("webgl")') == 'false'
         assert cli(tor, 'eval', '''(() => {

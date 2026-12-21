@@ -175,12 +175,17 @@ wrap_context_menu_handler! {
                 }
                 INSPECT_ELEMENT => {
                     if let Some(host) = browser.host() {
+                        let window_info = WindowInfo {
+                            window_name: CefString::from("DevTools"),
+                            runtime_style: RuntimeStyle::ALLOY,
+                            ..Default::default()
+                        };
                         let settings = BrowserSettings::default();
                         let point = Point {
                             x: params.xcoord(),
                             y: params.ycoord(),
                         };
-                        host.show_dev_tools(None, None, Some(&settings), Some(&point));
+                        host.show_dev_tools(Some(&window_info), None, Some(&settings), Some(&point));
                     }
                     1
                 }

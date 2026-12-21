@@ -65,7 +65,7 @@ pub fn set_no_dock_no_focus(window: cef_window_handle_t) {
             atoms[0],
             XA_ATOM,
             32,
-            PropModeReplace as i32,
+            PropModeReplace,
             state.as_ptr() as *const u8,
             state.len() as i32,
         );
@@ -78,7 +78,7 @@ pub fn set_no_dock_no_focus(window: cef_window_handle_t) {
             atoms[3],
             XA_ATOM,
             32,
-            PropModeReplace as i32,
+            PropModeReplace,
             window_type.as_ptr() as *const u8,
             window_type.len() as i32,
         );
@@ -91,7 +91,7 @@ pub fn set_no_dock_no_focus(window: cef_window_handle_t) {
             atoms[5],
             XA_CARDINAL,
             32,
-            PropModeReplace as i32,
+            PropModeReplace,
             &zero as *const _ as *const u8,
             1,
         );

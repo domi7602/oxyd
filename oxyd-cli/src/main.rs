@@ -1,13 +1,14 @@
 //! oxyd-cli -- CDP-Kommandozeile fuer den oxyd-Browser.
 //!
-//! Der Browser hoert standardmaessig auf 127.0.0.1:9222 (via OXYD_AGENT_PORT
-//! beim Start). Dieses Tool kapselt die DevTools-Protokoll-Websocket-
-//! Verbindung in einfache Shell-Befehle: Tabs oeffnen, navigieren, lesen,
-//! klicken, tippen, Screenshots. Damit kann ein Agent den Browser ohne
-//! zusaetzliche Browser-Use-Werkzeuge bedienen.
+//! Der Browser stellt den DevTools-Endpunkt auf Unix als privaten 0600-Socket
+//! bereit (auf anderen Systemen weiterhin als Loopback-Port). Dieses Tool kapselt
+//! die DevTools-Protokoll-Websocket-Verbindung in einfache Shell-Befehle: Tabs
+//! oeffnen, navigieren, lesen, klicken, tippen, Screenshots. Damit kann ein Agent
+//! den Browser ohne zusaetzliche Browser-Use-Werkzeuge bedienen.
 
 use std::collections::HashSet;
 use std::io::{Read, Write};
+#[cfg(not(unix))]
 use std::net::{TcpStream, ToSocketAddrs};
 #[cfg(unix)]
 use std::os::unix::net::UnixStream;
@@ -18,6 +19,7 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use tungstenite::Message;
+#[cfg(not(unix))]
 use tungstenite::stream::MaybeTlsStream;
 
 mod evidence;
@@ -31,6 +33,37 @@ const DEFAULT_DISPLAY: &str = ":99";
 const DEFAULT_SCREEN: &str = "1280x800x24";
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_POLL: Duration = Duration::from_millis(500);
+
+#[cfg(unix)]
+type CdpSocket = UnixStream;
+#[cfg(not(unix))]
+type CdpSocket = MaybeTlsStream<TcpStream>;
+
+#[cfg(unix)]
+fn cdp_socket_path(port: u16) -> PathBuf {
+    if let Some(path) = std::env::var_os("OXYD_AGENT_SOCKET").filter(|value| !value.is_empty()) {
+        return PathBuf::from(path);
+    }
+    let base = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+        .unwrap_or_else(|| {
+            std::env::var_os("HOME")
+                .map(|home| PathBuf::from(home).join(".cache"))
+                .unwrap_or_else(std::env::temp_dir)
+        });
+    base.join("oxyd").join(format!("cdp-{port}.sock"))
+}
+
+#[cfg(unix)]
+fn cdp_endpoint(port: u16) -> String {
+    format!("unix:{}", cdp_socket_path(port).display())
+}
+
+#[cfg(not(unix))]
+fn cdp_endpoint(port: u16) -> String {
+    format!("127.0.0.1:{port}")
+}
 
 fn main() {
     if let Err(err) = run() {
@@ -119,6 +152,43 @@ fn run() -> Result<(), String> {
                     .map_err(|_| "Keine Tor-Sitzung auf diesem Port")?
             );
             Ok(())
+        }
+        "tor" if args == ["newnym"] || args == ["info"] => {
+            if !cdp_ready(port)
+                || !read_pid(&daemon_dir().join("browser.pid")).is_some_and(process_alive)
+            {
+                return Err(format!("Kein laufender Daemon auf Port {port}"));
+            }
+            #[cfg(unix)]
+            {
+                use std::io::{Read, Write};
+                use std::os::unix::net::UnixStream;
+                let session_dir =
+                    std::fs::read_to_string(daemon_dir().join("tor-status.session"))
+                        .map_err(|_| "Keine Tor-Control-Sitzung auf diesem Port")?;
+                let sock = PathBuf::from(session_dir.trim()).join("tor-control.sock");
+                let mut stream = UnixStream::connect(&sock)
+                    .map_err(|e| format!("Tor-Control-Socket nicht erreichbar: {e}"))?;
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+                stream
+                    .write_all(format!("{}\n", args[0]).as_bytes())
+                    .map_err(|e| format!("Tor-Control-Fehler: {e}"))?;
+                let mut resp = String::new();
+                stream
+                    .read_to_string(&mut resp)
+                    .map_err(|e| format!("Tor-Control-Antwort fehlt: {e}"))?;
+                let resp = resp.trim_end();
+                if args[0] == "newnym" && resp != "ok" {
+                    return Err(resp.to_owned());
+                }
+                println!("{resp}");
+                Ok(())
+            }
+            #[cfg(not(unix))]
+            {
+                Err("Tor-Control wird aktuell nur unter Unix unterstützt".into())
+            }
         }
         "down" => {
             no_positional(&args, "down")?;
@@ -215,39 +285,70 @@ fn no_positional(args: &[String], command: &str) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP (localhost, fuer /json/*)
+// HTTP (privater Unix-Socket auf Unix, Loopback-Fallback auf anderen Systemen)
 // ---------------------------------------------------------------------------
 
+#[cfg(unix)]
 fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
-    let addr = format!("127.0.0.1:{port}")
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())?
-        .next()
-        .ok_or("keine Adresse")?;
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).map_err(|e| {
-        format!(
-            "CDP auf 127.0.0.1:{port} nicht erreichbar ({e}) -- laeuft der Browser? oxyd-cli up"
-        )
-    })?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let read_deadline = Instant::now() + Duration::from_secs(15);
+    let socket = cdp_socket_path(port);
+    http_unix(&socket, method, path)
+}
 
-    let request =
-        format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+#[cfg(unix)]
+fn http_unix(socket: &Path, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
+    let mut stream = UnixStream::connect(socket)
+        .map_err(|error| format!("CDP-Socket {} nicht erreichbar ({error})", socket.display()))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let request = format!("{method} {path} HTTP/1.1\r\nHost: oxyd\r\nConnection: close\r\n\r\n");
     stream
         .write_all(request.as_bytes())
         .map_err(|e| format!("HTTP-Schreiben fehlgeschlagen: {e}"))?;
+    read_http_response(&mut stream)
+}
 
-    // Der DevTools-HTTP-Server schickt Content-Length und laesst die
-    // Verbindung offen (ignoriert "Connection: close") -- also nicht bis EOF
-    // lesen, sondern den Kopf scannen und den Body exakt abholen.
+#[cfg(not(unix))]
+fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
+    let mut failures = Vec::new();
+    for host in ["127.0.0.1", "[::1]"] {
+        match http_at(port, host, method, path) {
+            Ok(response) => return Ok(response),
+            Err(error) => failures.push(format!("{host}: {error}")),
+        }
+    }
+    Err(format!(
+        "CDP auf 127.0.0.1:{port}/[::1]:{port} nicht erreichbar ({}) -- laeuft der Browser? oxyd-cli up",
+        failures.join("; ")
+    ))
+}
+
+#[cfg(not(unix))]
+fn http_at(port: u16, host: &str, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
+    let addr = format!("{host}:{port}")
+        .to_socket_addrs()
+        .map_err(|error| error.to_string())?
+        .next()
+        .ok_or("keine Adresse")?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+        .map_err(|error| format!("nicht erreichbar ({error})"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let request =
+        format!("{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|e| format!("HTTP-Schreiben fehlgeschlagen: {e}"))?;
+    read_http_response(&mut stream)
+}
+
+fn read_http_response<S: Read>(stream: &mut S) -> Result<(u16, Vec<u8>), String> {
+    let read_deadline = Instant::now() + Duration::from_secs(15);
     let mut buf = Vec::new();
     let mut chunk = [0u8; 4096];
     let header_end = loop {
         if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
             break pos;
         }
-        match read_retry(&mut stream, &mut chunk, read_deadline) {
+        match read_retry(stream, &mut chunk, read_deadline) {
             Ok(0) => return Err("HTTP-Verbindung ohne vollstaendigen Kopf geschlossen".into()),
             Ok(n) => buf.extend_from_slice(&chunk[..n]),
             Err(error) => return Err(error),
@@ -272,7 +373,7 @@ fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
         body.truncate(len);
         while body.len() < len {
             let mut rest = vec![0u8; len - body.len()];
-            match read_retry(&mut stream, &mut rest, read_deadline) {
+            match read_retry(stream, &mut rest, read_deadline) {
                 Ok(0) => return Err("HTTP-Verbindung waehrend des Bodys geschlossen".into()),
                 Ok(n) => rest.truncate(n),
                 Err(error) => return Err(error),
@@ -281,7 +382,7 @@ fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
         }
     } else {
         loop {
-            match read_retry(&mut stream, &mut chunk, read_deadline) {
+            match read_retry(stream, &mut chunk, read_deadline) {
                 Ok(0) => break,
                 Ok(n) => body.extend_from_slice(&chunk[..n]),
                 Err(error) => return Err(error),
@@ -295,7 +396,7 @@ fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
     Ok((status, body))
 }
 
-fn read_retry(stream: &mut TcpStream, buf: &mut [u8], deadline: Instant) -> Result<usize, String> {
+fn read_retry<S: Read>(stream: &mut S, buf: &mut [u8], deadline: Instant) -> Result<usize, String> {
     loop {
         match stream.read(buf) {
             Ok(read) => return Ok(read),
@@ -498,7 +599,7 @@ fn clear_state() {
 fn is_internal_overlay(page: &Value) -> bool {
     matches!(
         page.get("title").and_then(|v| v.as_str()),
-        Some("Oxyd Lesezeichen" | "Oxyd Lesezeichen-Stern" | "Oxyd Tab-Leiste")
+        Some("Oxyd Lesezeichen" | "Oxyd Lesezeichen-Stern" | "Oxyd Tab-Leiste" | "Oxyd Tabs-Menü")
     ) && page
         .get("url")
         .and_then(|v| v.as_str())
@@ -574,9 +675,31 @@ fn pick_target(port: u16, explicit: Option<&str>) -> Result<Value, String> {
 // ---------------------------------------------------------------------------
 
 struct Cdp {
-    ws: tungstenite::WebSocket<MaybeTlsStream<TcpStream>>,
+    ws: tungstenite::WebSocket<CdpSocket>,
     next_id: u64,
     events: Vec<Value>,
+}
+
+#[cfg(unix)]
+fn connect_ws(port: u16, url: &str) -> Result<tungstenite::WebSocket<UnixStream>, String> {
+    let path = url.strip_prefix("ws://oxyd").unwrap_or(url);
+    let stream = UnixStream::connect(cdp_socket_path(port))
+        .map_err(|error| format!("CDP-Socket nicht erreichbar ({error})"))?;
+    let _ = stream.set_read_timeout(Some(READ_POLL));
+    let (websocket, _) = tungstenite::client(format!("ws://oxyd{path}"), stream)
+        .map_err(|error| format!("WebSocket-Verbindung fehlgeschlagen: {error}"))?;
+    Ok(websocket)
+}
+
+#[cfg(not(unix))]
+fn connect_ws(
+    port: u16,
+    url: &str,
+) -> Result<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, String> {
+    let _ = port;
+    let (websocket, _) = tungstenite::connect(url)
+        .map_err(|error| format!("WebSocket-Verbindung fehlgeschlagen: {error}"))?;
+    Ok(websocket)
 }
 
 impl Cdp {
@@ -585,11 +708,9 @@ impl Cdp {
             .get("webSocketDebuggerUrl")
             .and_then(|v| v.as_str())
             .ok_or("Target hat keine webSocketDebuggerUrl")?;
-        let (mut ws, _resp) = tungstenite::connect(url)
-            .map_err(|e| format!("WebSocket-Verbindung fehlgeschlagen: {e}"))?;
-        if let MaybeTlsStream::Plain(stream) = ws.get_mut() {
-            let _ = stream.set_read_timeout(Some(READ_POLL));
-        }
+        let port = INSTANCE_PORT.get().copied().unwrap_or(DEFAULT_PORT);
+        let mut ws = connect_ws(port, url)?;
+        let _ = ws.get_mut().set_read_timeout(Some(READ_POLL));
         Ok(Self {
             ws,
             next_id: 1,
@@ -762,6 +883,9 @@ fn wait_for_start_page(port: u16, start_url: &str, timeout: Duration) {
 fn display_url(url: &str) -> String {
     if let Some(data) = url.strip_prefix("data:text/html;base64,") {
         let (body, fragment) = data.split_once('#').unwrap_or((data, ""));
+        if fragment.starts_with("editor-") {
+            return "Oxyd Editor".to_owned();
+        }
         let (page, html) = match fragment {
             "settings" | "workspaces" | "research" => {
                 (fragment, include_str!("../../oxyd/resources/library.html"))
@@ -797,7 +921,7 @@ fn cmd_status(port: u16) -> Result<(), String> {
     match http(port, "GET", "/json/version") {
         Ok((200, body)) => {
             let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
-            println!("CDP  : 127.0.0.1:{port} (laeuft)");
+            println!("CDP  : {} (laeuft)", cdp_endpoint(port));
             if let Ok(mode) = std::fs::read_to_string(daemon_dir().join("mode.txt")) {
                 println!("Modus: {}", mode.trim());
             }
@@ -824,7 +948,7 @@ fn cmd_status(port: u16) -> Result<(), String> {
         }
         Ok((status, _)) => return Err(format!("/json/version -> HTTP {status}")),
         Err(_) => {
-            println!("CDP  : 127.0.0.1:{port} (nicht erreichbar)");
+            println!("CDP  : {} (nicht erreichbar)", cdp_endpoint(port));
             println!("Tipp : oxyd-cli up");
         }
     }
@@ -982,11 +1106,98 @@ fn navigation_load_matches(event: &Value, loader_id: &str) -> bool {
 /// Navigiert den verbundenen Tab und wartet auf das load-Ereignis desselben
 /// Dokuments. Same-Document-Navigationen haben keine loaderId und sind sofort
 /// abgeschlossen. Liefert (finale URL, Titel) -- nach Redirects.
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%'
+            && index + 2 < bytes.len()
+            && let (Some(high), Some(low)) =
+                (hex_digit(bytes[index + 1]), hex_digit(bytes[index + 2]))
+        {
+            decoded.push((high << 4) | low);
+            index += 3;
+            continue;
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn hex_digit(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn editable_file_path(url: &str) -> Option<String> {
+    let (scheme, rest) = url.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let path = rest
+        .strip_prefix("//")
+        .unwrap_or(rest)
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(rest);
+    Some(percent_decode(path))
+}
+
+fn is_editable_file_url(url: &str) -> bool {
+    let Some(path) = editable_file_path(url) else {
+        return false;
+    };
+    let path = path.to_ascii_lowercase();
+    ["md", "markdown", "txt"]
+        .iter()
+        .any(|extension| path.ends_with(&format!(".{extension}")))
+}
+
+fn editable_file_name(url: &str) -> Option<String> {
+    let path = editable_file_path(url)?;
+    Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+}
+
 fn navigate_and_wait(cdp: &mut Cdp, url: &str) -> Result<(String, String), String> {
     cdp.request("Page.enable", json!({}))?;
     cdp.request("Page.setLifecycleEventsEnabled", json!({"enabled": true}))?;
+    let previous_url = cdp
+        .eval("location.href")
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned));
     let result = cdp.request("Page.navigate", json!({ "url": url }))?;
     if let Some(err) = result.get("errorText").and_then(|v| v.as_str()) {
+        if err == "net::ERR_ABORTED" && is_editable_file_url(url) {
+            let expected_name = editable_file_name(url);
+            for _ in 0..100 {
+                std::thread::sleep(Duration::from_millis(100));
+                if let Ok(raw) = cdp.eval(
+                    "JSON.stringify({ready: document.documentElement?.dataset.editorReady === 'true', href: location.href, path: document.documentElement?.dataset.editorPath || ''})",
+                ) && let Some(probe) = raw
+                    .as_str()
+                    .and_then(|value| serde_json::from_str::<Value>(value).ok())
+                {
+                    let ready = probe.get("ready").and_then(Value::as_bool) == Some(true);
+                    let href = probe.get("href").and_then(Value::as_str).unwrap_or("");
+                    let path = probe.get("path").and_then(Value::as_str).unwrap_or("");
+                    let changed = previous_url.as_deref() != Some(href);
+                    let name_matches = expected_name
+                        .as_ref()
+                        .is_none_or(|name| path.ends_with(name));
+                    if ready && changed && name_matches && href.starts_with("data:") {
+                        return Ok((url.to_owned(), "Editor".to_owned()));
+                    }
+                }
+            }
+        }
         return Err(format!("Navigation fehlgeschlagen: {err}"));
     }
 
@@ -1579,7 +1790,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         {
             return Err("Port belegt. Vor Profilwechsel: oxyd-cli down".into());
         }
-        println!("laeuft bereits: CDP auf 127.0.0.1:{port}");
+        println!("laeuft bereits: CDP auf {}", cdp_endpoint(port));
         return Ok(());
     }
 
@@ -1634,6 +1845,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     let mut env_remove = vec!["OXYD_SESSION_DIR", "OXYD_TOR_PORT"];
     let tor_status = daemon_dir().join("tor-status");
     let _ = std::fs::remove_file(&tor_status);
+    let _ = std::fs::remove_file(tor_status.with_extension("session"));
     if tor {
         envs.push(("OXYD_TOR_STATUS", tor_status.display().to_string()));
     } else {
@@ -1813,11 +2025,14 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
 
     match &mode {
         UpMode::Headless { .. } => {
-            println!("up: headless (OSR, kein X), CDP auf 127.0.0.1:{port}");
+            println!("up: headless (OSR, kein X), CDP auf {}", cdp_endpoint(port));
             println!("    viewport:  {window_desc}");
         }
         UpMode::Windowed { display, .. } => {
-            println!("up: Fenster auf {display} (Xvfb, unsichtbar), CDP auf 127.0.0.1:{port}");
+            println!(
+                "up: Fenster auf {display} (Xvfb, unsichtbar), CDP auf {}",
+                cdp_endpoint(port)
+            );
             println!("    fenster:   {window_desc}");
         }
     }
@@ -1919,8 +2134,8 @@ fn close_browser_via_cdp(port: u16) -> Result<(), String> {
         .get("webSocketDebuggerUrl")
         .and_then(|v| v.as_str())
         .ok_or("keine webSocketDebuggerUrl")?;
-    let (mut ws, _) = tungstenite::connect(url)
-        .map_err(|e| format!("WebSocket-Verbindung fehlgeschlagen: {e}"))?;
+    let mut ws =
+        connect_ws(port, url).map_err(|e| format!("WebSocket-Verbindung fehlgeschlagen: {e}"))?;
     let _ = ws.send(Message::Text(
         r#"{"id":1,"method":"Browser.close"}"#.to_string(),
     ));
@@ -1940,7 +2155,7 @@ fn close_browser_via_cdp(port: u16) -> Result<(), String> {
 
 fn print_help() {
     println!(
-        r##"oxyd-cli -- Agenten-Steuerung fuer den oxyd-Browser (CDP, 127.0.0.1:9222)
+        r##"oxyd-cli -- Agenten-Steuerung fuer den oxyd-Browser (CDP, privat)
 
 Daemon
   oxyd-cli up [--profile <name>] [--url <url>] [--size 1280x800]     # headless (OSR, kein X)
@@ -1974,7 +2189,8 @@ Eingabe
   wait/click/fill: alternativ --role <rolle> [--name <exakt>], --timeout-ms N
 
 Global
-  --port <port>   CDP-Port (Default 9222 oder OXYD_AGENT_PORT)
+  --port <port>   logische CDP-Instanz (Default 9222 oder OXYD_AGENT_PORT)
+                  Unix: privater Socket unter $XDG_RUNTIME_DIR/oxyd/cdp-<port>.sock
   --page <id>     Tab (eindeutiges ID-Prefix/Titel-Teilstring); Default: letzter Tab
   --json-errors   Fehler als JSON mit code und message auf stderr
 
@@ -1991,9 +2207,9 @@ Beispiele
 #[cfg(test)]
 mod tests {
     use super::{
-        bundle_candidates, error_code, identity_matches, is_internal_overlay,
-        navigation_load_matches, parse_headless_viewport, process_identity, same_display,
-        select_explicit_target, take_opt,
+        bundle_candidates, editable_file_name, error_code, identity_matches, is_editable_file_url,
+        is_internal_overlay, navigation_load_matches, parse_headless_viewport, percent_decode,
+        process_identity, same_display, select_explicit_target, take_opt,
     };
     use serde_json::{Value, json};
     use std::path::Path;
@@ -2092,7 +2308,11 @@ mod tests {
         });
         assert!(is_internal_overlay(&overlay));
         assert!(!is_internal_overlay(&ordinary_data_page));
-        for title in ["Oxyd Lesezeichen-Stern", "Oxyd Tab-Leiste"] {
+        for title in [
+            "Oxyd Lesezeichen-Stern",
+            "Oxyd Tab-Leiste",
+            "Oxyd Tabs-Menü",
+        ] {
             let mut other = overlay.clone();
             other["title"] = json!(title);
             assert!(is_internal_overlay(&other));
@@ -2125,6 +2345,27 @@ mod tests {
         assert!(!navigation_load_matches(&old, "new"));
         assert!(navigation_load_matches(&current, "new"));
         assert!(!navigation_load_matches(&early, "new"));
+    }
+
+    #[test]
+    fn editable_file_redirects_are_recognized() {
+        assert!(is_editable_file_url("file:///tmp/Notiz.MD"));
+        assert!(is_editable_file_url(
+            "FILE:///tmp/Notiz.markdown?raw=1#teil"
+        ));
+        assert!(is_editable_file_url("file:///tmp/Notiz.txt"));
+        assert!(is_editable_file_url("file:///tmp/Notiz%2Emd"));
+        assert_eq!(percent_decode("Notiz%20%C3%A4"), "Notiz ä");
+        assert_eq!(
+            editable_file_name("file:///tmp/Notiz%20%C3%A4.md"),
+            Some("Notiz ä.md".to_owned())
+        );
+        assert!(!is_editable_file_url("https://example.com/Notiz.md"));
+        assert!(!is_editable_file_url("file:///tmp/video.mp4"));
+        assert_eq!(
+            super::display_url("data:text/html;base64,PGh0bWw+#editor-0123456789abcdef"),
+            "Oxyd Editor"
+        );
     }
 
     #[test]

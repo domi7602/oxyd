@@ -91,12 +91,13 @@ Der Desktop-Test `bash tests/desktop.sh` prüft diese Zusammenarbeit.
 **Status: umgesetzt.**
 
 - Getrennte Datenverzeichnisse für Desktop und Agenten, optionale flüchtige
-  Agentenprofile und CLI-Zustand pro CDP-Port sind vorhanden.
+  Agentenprofile und CLI-Zustand pro CDP-Instanz sind vorhanden.
 - Der eingebaute Werbeblocker filtert Netzwerk- und kosmetische Regeln im
   Browserprozess. Private Sitzungen filtern ebenfalls, Tor-Sitzungen nicht.
 - Das Shield zeigt Blockierungen je Seite, die häufigsten blockierten Hosts
   und die Sitzungssumme. Ausnahmen lassen sich pro Website umschalten.
-- CDP bleibt beim normalen Desktop-Start aus und horcht nur auf Loopback.
+- CDP bleibt beim normalen Desktop-Start aus; auf Unix horcht es nur auf einem
+  privaten `0600`-Unix-Socket, nicht auf Loopback.
 
 **Abnahme:** `tests/sessions.py`, `tests/adblock.sh` und
 `cargo test -p oxyd --test engine` prüfen Profiltrennung, Proxy-Schutz,

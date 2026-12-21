@@ -19,6 +19,7 @@ def check(tmp):
         port = str(sock.getsockname()[1])
     runtime = os.environ.get('OXYD_TOR_RUNTIME', Path.home() / '.local/share/oxyd/runtime')
     env = dict(os.environ, HOME=tmp, XDG_RUNTIME_DIR=tmp, OXYD_TOR_RUNTIME=str(runtime))
+    env.pop('OXYD_AGENT_SOCKET', None)
 
     def cli(*args):
         p = subprocess.run([CLI, '--port', port, *args], cwd=ROOT, env=env,

@@ -416,6 +416,7 @@ fn download_lock(path: &Path) -> std::io::Result<DownloadLock> {
         use std::os::fd::AsRawFd;
         let file = std::fs::OpenOptions::new()
             .create(true)
+            .truncate(false)
             .read(true)
             .write(true)
             .open(path)?;
@@ -466,7 +467,7 @@ fn fetch_missing(dir: &Path) {
 
 fn download(url: &str, file: &Path) -> std::io::Result<()> {
     let temp = download_temp(file);
-    let status = std::process::Command::new("curl")
+    let status = super::command("curl")
         .args([
             "--fail",
             "--silent",

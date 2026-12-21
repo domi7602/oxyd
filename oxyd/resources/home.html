@@ -14,6 +14,11 @@
     --sun:#ffe0bf; --cloud:#ffcfb4; --far:#756986; --ridge:#4a526e;
     --rock:#293c5b; --snow:#978ba1; --slope:#253452; --mist:#5e6383;
     --water:#8a7288; --forest:#162941; --shore:#0b182c;
+    --sun-x:81%; --sun-y:34%; --sun-scale:1;
+    --glow-x:78%; --glow-y:52%;
+    --core:var(--glow); --aura:transparent; --band:var(--dusk);
+    --halo:0 0 45px var(--glow);
+    --stars-opacity:.65;
   }
   :root.light {
     color-scheme:light;
@@ -24,6 +29,70 @@
     --sun:#fffce6; --cloud:#fff; --far:#e9b69f; --ridge:#baa5a9;
     --rock:#758aa9; --snow:#fff2db; --slope:#576f91; --mist:#c4c0c6;
     --water:#ffdfbc; --forest:#38577b; --shore:#203e5c;
+  }
+  /* Tageszeit-Panorama: waehlt die Landschaft nach Uhrzeit (5-8/8-17/17-21/21-5).
+     Die Akzentregeln (.cool/.tor) darunter ueberschreiben weiter Glut und Duenne. */
+  :root.tod-dawn {
+    --sun-y:44%; --sun-scale:1.04; --glow-y:58%;
+    --core:color-mix(in srgb,var(--glow) 72%,transparent);
+    --aura:color-mix(in srgb,var(--bright) 20%,transparent);
+    --band:color-mix(in srgb,var(--dusk) 68%,transparent);
+    --halo:0 0 52px color-mix(in srgb,var(--bright) 55%,transparent);
+    --stars-opacity:.28;
+    --sky:#161a34; --haze:#3b3b66; --sun:#ffd7c4; --cloud:#d9b7cf;
+    --far:#6a5d86; --ridge:#4b4770; --rock:#2c3558; --snow:#b49ec2;
+    --slope:#283253; --mist:#68608a; --water:#77688f; --forest:#1a2344; --shore:#0c1530;
+  }
+  :root.light.tod-dawn {
+    --sky:#efd9e7; --haze:#fff2e7; --sun:#fff2dc; --cloud:#fff;
+    --far:#e0b7c5; --ridge:#bf9fba; --rock:#8d8cae; --snow:#fff3ef;
+    --slope:#70729a; --mist:#d4c7d7; --water:#f1d6dc; --forest:#4b5b84; --shore:#3b466c;
+  }
+  :root.tod-day {
+    --sun-y:18%; --sun-scale:.88; --glow-y:28%;
+    --core:color-mix(in srgb,var(--glow) 55%,transparent);
+    --aura:transparent;
+    --band:color-mix(in srgb,var(--dusk) 26%,transparent);
+    --halo:0 0 50px color-mix(in srgb,var(--bright) 55%,transparent);
+    --stars-opacity:0;
+    --sky:#13233c; --haze:#38557b; --sun:#fff4d2; --cloud:#cfdfef;
+    --far:#5c7696; --ridge:#405f83; --rock:#29476a; --snow:#bcd2e8;
+    --slope:#223e5e; --mist:#5c7c9e; --water:#4a7098; --forest:#15314e; --shore:#0b223b;
+  }
+  :root.light.tod-day {
+    --sky:#cfe6fb; --haze:#f6fbff; --sun:#fffbe8; --cloud:#fff;
+    --far:#b9d2ea; --ridge:#90afd0; --rock:#7395ba; --snow:#fff;
+    --slope:#5a80ad; --mist:#c7d9ea; --water:#a6cbea; --forest:#356090; --shore:#214a75;
+  }
+  :root.tod-dusk {
+    --sun-y:40%; --sun-scale:1.16; --glow-y:54%;
+    --core:var(--glow);
+    --aura:color-mix(in srgb,var(--bright) 42%,transparent);
+    --band:var(--dusk);
+    --halo:0 0 72px color-mix(in srgb,var(--bright) 78%,transparent);
+    --stars-opacity:.34;
+  }
+  :root.light.tod-dusk {
+    --sky:#f6dfd2; --haze:#fff0dc; --sun:#fff0c8; --cloud:#fff2e6;
+    --far:#e6a58f; --ridge:#c28e86; --rock:#7f8aa5; --snow:#fff0d8;
+    --slope:#5f7090; --mist:#cdbcb9; --water:#ffd4a0; --forest:#3e5676; --shore:#28415f;
+  }
+  :root.tod-night {
+    --sun-y:22%; --sun-scale:.72; --glow-y:48%;
+    --core:color-mix(in srgb,var(--glow) 45%,transparent);
+    --aura:transparent;
+    --band:color-mix(in srgb,var(--dusk) 28%,transparent);
+    --halo:0 0 30px #c9d7ff66;
+    --stars-opacity:1;
+    --sky:#070b18; --haze:#131c31; --sun:#dfe8ff; --cloud:#8798c2;
+    --far:#3a4668; --ridge:#2a3557; --rock:#1b2944; --snow:#9db2d9;
+    --slope:#17233e; --mist:#44547b; --water:#2c4169; --forest:#0c1930; --shore:#050d1a;
+  }
+  :root.light.tod-night {
+    --sky:#cddcf1; --haze:#eef4fc; --sun:#fbfdff; --cloud:#fff;
+    --far:#b4c6de; --ridge:#8fa8c6; --rock:#7189aa; --snow:#f4f8ff;
+    --slope:#58749b; --mist:#c4d2e3; --water:#a9c2de; --forest:#355577; --shore:#223f61;
+    --halo:0 0 34px #7f9bd066;
   }
   :root.cool { --accent:#92caff; --bright:#caf0ff; --on-accent:#102942; --dusk:#627fae; --glow:#b0d7ff70 }
   :root.light.cool { --accent:#1769ad; --bright:#6dcaff; --on-accent:white; --haze:#f3fbff;
@@ -39,16 +108,24 @@
     color:var(--text); font:14px/1.45 system-ui; background:linear-gradient(var(--sky),var(--haze) 78%);
   }
   .blank body { padding:0; background:var(--sky) }
+  #gear { position:fixed; top:16px; right:16px; z-index:2; width:36px; height:36px; padding:0;
+    display:grid; place-items:center; border-radius:10px; border:1px solid var(--line);
+    background:var(--tint); color:var(--muted); cursor:pointer; backdrop-filter:blur(8px) }
+  #gear:hover { color:var(--accent); border-color:var(--accent) }
+  #gear svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
   #horizon, #stars { position:absolute; inset:auto 0 0; width:100%; pointer-events:none; overflow:hidden }
-  #stars { top:0; height:66%; fill:white; opacity:.65; mask-image:linear-gradient(black,transparent) }
+  #stars { top:0; height:66%; fill:white; opacity:var(--stars-opacity,.65); mask-image:linear-gradient(black,transparent) }
   #horizon {
     height:min(52vh, max(180px, 34vw), 550px);
-    background:radial-gradient(ellipse 44% 68% at 78% 52%,var(--glow),transparent 76%),
-               linear-gradient(transparent,var(--dusk) 80%);
+    background:
+      radial-gradient(ellipse 62% 92% at var(--glow-x) var(--glow-y),var(--aura),transparent 78%),
+      radial-gradient(ellipse 44% 68% at var(--glow-x) var(--glow-y),var(--core),transparent 76%),
+      linear-gradient(transparent,var(--band) 80%);
   }
-  #horizon::before { content:""; position:absolute; left:81%; top:34%; transform:translate(-50%,-50%);
+  #horizon::before { content:""; position:absolute; left:var(--sun-x); top:var(--sun-y);
+    transform:translate(-50%,-50%) scale(var(--sun-scale,1));
     width:clamp(38px,min(7vw,12vh),108px); aspect-ratio:1; border-radius:50%;
-    background:var(--sun); box-shadow:0 0 45px var(--glow) }
+    background:var(--sun); box-shadow:var(--halo,0 0 45px var(--glow)) }
   #horizon svg { position:absolute; inset:0; width:100%; height:100% }
   main { position:relative; width:min(660px,100%); text-align:center }
   main svg { width:20px; height:20px; flex:none; fill:none; stroke:currentColor;
@@ -199,6 +276,7 @@
     </g>
   </svg>
 </div>
+<button id="gear" hidden aria-label="Anpassen" title="Hintergrund &amp; Mods anpassen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></button>
 <main>
 <h1>
   <svg viewBox="10 10 108 108" aria-hidden="true">
@@ -234,21 +312,73 @@
 <script>
   const input = document.getElementById('q');
   const flags = new URLSearchParams(location.hash.slice(1));
-  let google;
+  const todPhases = ['dawn', 'day', 'dusk', 'night'];
+  const todForHour = hour => hour >= 5 && hour < 8 ? 'dawn'
+    : hour >= 8 && hour < 17 ? 'day'
+    : hour >= 17 && hour < 21 ? 'dusk' : 'night';
+  let todPreference = 'auto';
+  function applyTimeOfDay(preference) {
+    todPreference = todPhases.includes(preference) ? preference : 'auto';
+    const phase = todPreference === 'auto' ? todForHour(new Date().getHours()) : todPreference;
+    for (const name of todPhases)
+      document.documentElement.classList.toggle('tod-' + name, name === phase);
+    document.documentElement.dataset.tod = phase;
+    return phase;
+  }
+  let searchBase = flags.get('search_base') || (flags.has('google')
+    ? 'https://www.google.com/search?q='
+    : 'https://duckduckgo.com/?q=');
   function applyPreferences(prefs) {
     const light = prefs.theme === 'light';
-    google = prefs.google;
+    if (prefs.search_base) searchBase = prefs.search_base;
     document.documentElement.classList.toggle('light', light);
     document.documentElement.classList.toggle('dark', !light);
     document.documentElement.classList.toggle('tor', flags.has('tor'));
     document.documentElement.classList.toggle('cool', prefs.cool);
     document.documentElement.classList.toggle('blank', prefs.blank);
+    applyTimeOfDay(prefs.tod);
     const mode = document.getElementById('mode');
     mode.hidden = !flags.has('private');
     mode.querySelector('span').textContent = flags.has('tor') ? 'Privates Fenster mit Tor' : 'Privates Fenster';
+    const root = document.documentElement;
+    if (prefs.mod_theme) {
+      root.style.setProperty('--accent', prefs.mod_theme.accent);
+      root.style.setProperty('--bright', prefs.mod_theme.bright);
+      root.style.setProperty('--on-accent', prefs.mod_theme.on_accent);
+    } else {
+      root.style.removeProperty('--accent');
+      root.style.removeProperty('--bright');
+      root.style.removeProperty('--on-accent');
+    }
+    const wp = prefs.mod_wallpaper;
+    const horizon = document.getElementById('horizon');
+    const stars = document.getElementById('stars');
+    if (wp && !prefs.blank) {
+      if (horizon) horizon.hidden = true;
+      if (stars) stars.setAttribute('hidden', '');
+      if (wp.image) {
+        document.body.style.background = `${wp.color || 'var(--sky)'} url(${wp.image}) center/cover no-repeat fixed`;
+      } else if (wp.gradient) {
+        document.body.style.background = wp.gradient;
+      } else if (wp.color) {
+        document.body.style.background = wp.color;
+      }
+      if (wp.text_color) root.style.setProperty('--text', wp.text_color);
+      else root.style.removeProperty('--text');
+    } else {
+      if (horizon) horizon.hidden = false;
+      if (stars) stars.removeAttribute('hidden');
+      document.body.style.background = '';
+      root.style.removeProperty('--text');
+    }
   }
   window.renderOxyd = state => {
     applyPreferences(state);
+    const gear = document.getElementById('gear');
+    if (gear) {
+      gear.hidden = !state.persistent;
+      gear.onclick = () => { location.href = `oxyd-ui:${state.key}/go?page=mods`; };
+    }
     const nav = document.querySelector('nav');
     nav.hidden = false;
     for (const button of nav.children) {
@@ -301,7 +431,12 @@
   };
   // Headless tabs have no desktop controller; the initial flags work there too.
   applyPreferences({theme:flags.has('light') ? 'light' : 'dark', cool:flags.has('cool'),
-    blank:flags.has('blank'), google:flags.has('google')});
+    blank:flags.has('blank'), search_base:flags.get('search_base'), tod:flags.get('tod') || 'auto'});
+  // Die Szene wechselt auch dann, wenn die Startseite ueber eine Zeitschwelle offen bleibt.
+  setInterval(() => applyTimeOfDay(todPreference), 30000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) applyTimeOfDay(todPreference);
+  });
   document.querySelector('form').onsubmit = event => {
     event.preventDefault();
     const value = input.value.trim();
@@ -314,7 +449,7 @@
     else if (/\.onion/i.test(value)) location.href = 'http://' + value;
     else if (/^(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(value)) location.href = 'http://' + value;
     else if (/^[^\s/]+\.[^\s]+$/.test(value)) location.href = 'https://' + value;
-    else location.href = (google ? 'https://www.google.com/search?q=' : 'https://duckduckgo.com/?q=') + encodeURIComponent(value);
+    else location.href = searchBase + encodeURIComponent(value);
   };
   document.onkeydown = event => {
     if (event.key === '/' && document.activeElement !== input) {

@@ -9,7 +9,8 @@ use std::collections::VecDeque;
 thread_local! {
     static STRIP: String = {
         let html = theme::chrome_html(include_str!("../../../resources/tabs.html"))
-            .replace("__WIDTH__", &theme::TAB_MAX_WIDTH.to_string());
+            .replace("__WIDTH__", &theme::TAB_MAX_WIDTH.to_string())
+            .replace("__ACTIVE_WIDTH__", &theme::TAB_ACTIVE_MAX_WIDTH.to_string());
         crate::shared::html_data_url(&html)
     };
     // Cache only decoded, re-encoded icons of visited sites, never fetch a
@@ -33,7 +34,7 @@ fn valid_icon_data(data: &str) -> bool {
 }
 
 fn load_icons_from(path: &std::path::Path) -> VecDeque<(url::Origin, String)> {
-    let Ok(bytes) = std::fs::read(path) else {
+    let Some(bytes) = crate::shared::read_bounded(path, 8 * 1024 * 1024) else {
         return VecDeque::new();
     };
     let Ok(entries) = serde_json::from_slice::<Vec<(String, String)>>(&bytes) else {
@@ -59,29 +60,14 @@ fn load_icons_from(path: &std::path::Path) -> VecDeque<(url::Origin, String)> {
 }
 
 fn save_icons_to(path: &std::path::Path, icons: &VecDeque<(url::Origin, String)>) {
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        return;
-    }
     let payload: Vec<(String, &str)> = icons
         .iter()
         .take(MAX_CACHED_ICONS)
         .filter(|(_, data)| valid_icon_data(data))
         .map(|(origin, data)| (origin.ascii_serialization(), data.as_str()))
         .collect();
-    let temp = path.with_extension("favicons.tmp");
-    let mut options = std::fs::OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let Ok(mut file) = options.open(&temp) else {
-        return;
-    };
-    if serde_json::to_writer(&mut file, &payload).is_ok() && file.sync_all().is_ok() {
-        let _ = std::fs::rename(temp, path);
-    } else {
-        let _ = std::fs::remove_file(temp);
+    if let Ok(bytes) = serde_json::to_vec(&payload) {
+        let _ = crate::shared::atomic_write(path, &bytes);
     }
 }
 
@@ -133,6 +119,7 @@ pub(super) fn create(window_id: i32) -> Option<BrowserView> {
 }
 
 pub(super) fn refresh_tabs() {
+    super::tabs_menu::refresh();
     let Some((frame, tabs)) = UI.with_borrow(|ui| {
         let ui = ui?;
         let frame = ui.tabstrip.browser()?.main_frame()?;
@@ -150,6 +137,7 @@ pub(super) fn refresh_tabs() {
                 "title": title.chars().take(256).collect::<String>(),
                 "active": i == ui.current,
                 "loading": tab.loading,
+                "progress": tab.progress,
                 "sleeping": tab.sleeping,
                 "pinned": tab.pinned,
                 "muted": muted,
@@ -163,6 +151,20 @@ pub(super) fn refresh_tabs() {
     };
     let cool = super::PREFS.with_borrow(|p| p.cool);
     let script = format!("window.renderTabs?.({}, {cool})", json!(tabs));
+    frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
+}
+
+/// Live-Fortschritt eines Tabs in die Leiste schieben. Gilt fuer jeden
+/// laufenden Tab, nicht nur den aktiven, und laeuft unabhaengig von
+/// `refresh_tabs`, damit Fortschrittsticks kein Rebuild der Leiste ausloesen.
+pub(super) fn refresh_progress(id: i32, progress: u8) {
+    let Some(frame) = UI.with_borrow(|ui| {
+        let ui = ui?;
+        ui.tabstrip.browser()?.main_frame()
+    }) else {
+        return;
+    };
+    let script = format!("window.renderProgress?.({id}, {progress})");
     frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
 }
 
@@ -206,7 +208,9 @@ fn reorder(from: usize, to: usize) {
 }
 
 pub(super) fn move_current(right: bool) {
-    if let Some((index, len)) = UI.with_borrow(|ui| ui.map(|ui| (ui.current, ui.tabs.len()))) {
+    if let Some((index, len)) = UI.with_borrow(|ui| ui.map(|ui| (ui.current, ui.tabs.len())))
+        && len > 0
+    {
         let target = if right {
             (index + 1).min(len - 1)
         } else {
@@ -245,10 +249,8 @@ fn action(raw: &str) {
                 };
                 (tab.pinned, tab.view.browser())
             });
-            if !pinned
-                && let Some(host) = browser.and_then(|b| b.host())
-            {
-                host.close_browser(0);
+            if !pinned && let Some(browser) = browser {
+                super::close_user_tab(&browser);
             }
         }
         Some("move") => {
@@ -298,14 +300,8 @@ fn handle_context_command(window_id: i32, browser_id: i32, cmd: i32) {
         TAB_MENU_CLOSE_RIGHT => super::close_tabs_right(index),
         TAB_MENU_WORKSPACE => prompt_save_workspace(window_id),
         TAB_MENU_CLOSE => {
-            if let Some(host) = UI.with_borrow(|ui| {
-                ui?.tabs
-                    .get(index)?
-                    .view
-                    .browser()
-                    .and_then(|b| b.host())
-            }) {
-                host.close_browser(0);
+            if let Some(browser) = UI.with_borrow(|ui| ui?.tabs.get(index)?.view.browser()) {
+                super::close_user_tab(&browser);
             }
         }
         _ => {}
@@ -537,12 +533,18 @@ pub(super) fn cached_icon(url: &str) -> Option<String> {
 
 pub(crate) fn reset_icon(id: i32) {
     if let Some((index, current, _)) = tab_position(id) {
-        UI.with_borrow_mut(|ui| {
-            let tab = &mut ui.unwrap().tabs[index];
+        let updated = UI.with_borrow_mut(|mut ui| {
+            let Some(tab) = ui.as_mut().and_then(|ui| ui.tabs.get_mut(index)) else {
+                return false;
+            };
             tab.icon_request += 1;
             tab.favicon = None;
             tab.favicon_png = None;
+            true
         });
+        if !updated {
+            return;
+        }
         refresh_tabs();
         if index == current {
             super::sync_window_icon();
@@ -624,11 +626,13 @@ pub(crate) fn load_icon(browser: &Browser, urls: &mut CefStringList) {
     let Some(icon) = pick_favicon_url(std::mem::take(urls), &origin) else {
         return;
     };
-    let request = UI.with_borrow_mut(|ui| {
-        let tab = &mut ui.unwrap().tabs[index];
+    let Some(request) = UI.with_borrow_mut(|mut ui| {
+        let tab = ui.as_mut()?.tabs.get_mut(index)?;
         tab.icon_request += 1;
-        tab.icon_request
-    });
+        Some(tab.icon_request)
+    }) else {
+        return;
+    };
     if let Some(host) = browser.host() {
         host.download_image(
             Some(&CefString::from(icon.as_str())),
@@ -652,8 +656,10 @@ wrap_download_image_callback! {
             let data = format!("data:image/png;base64,{}", CefString::from(&base64_encode(Some(&bytes))));
             for_browser(self.id, || {
                 let Some((index, current, _)) = tab_position(self.id) else { return };
-                let updated = UI.with_borrow_mut(|ui| {
-                    let tab = &mut ui.unwrap().tabs[index];
+                let updated = UI.with_borrow_mut(|mut ui| {
+                    let Some(tab) = ui.as_mut().and_then(|ui| ui.tabs.get_mut(index)) else {
+                        return false;
+                    };
                     if tab.icon_request != self.request { return false; }
                     tab.favicon = Some(data.clone());
                     tab.favicon_png = Some(bytes.clone());

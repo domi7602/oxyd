@@ -99,8 +99,14 @@ Ziel: konsistente Basis, ohne derzeitige Funktion zu ändern.
 (`chrome/tabs.rs`, `resources/tabs.html`) zeigt Titel, Favicons, Lade- und
 Pausensymbol, Schließen-Button und „+“. Ziehen und Strg+Umschalt+BildAuf/BildAb
 ändern die Reihenfolge, ohne den aktiven Browser auszutauschen. Bei vielen
-Tabs scrollt die Leiste horizontal. Offen: Vorschauen im Tabs-Menü und
-Favicon in der nativen Titelleiste.
+Tabs scrollt die Leiste horizontal. Der Tabs-Button öffnet ausserdem einen
+Umschalter (`chrome/tabs_menu.rs`, `resources/tabs-menu.html`) mit Favicons,
+Host-/URL-Vorschau, Zustands-Badges, Suche, Tastatursteuerung und Tab-Aktionen.
+Neue Tabs gleiten kurz ein, geschlossene kollapieren weich, ladende Tabs zeigen
+einen Fortschrittsbalken am unteren Rand und der aktive Tab trägt eine
+Akzentlinie mit Glow und Flossenkanten (Dezember 2026; `prefers-reduced-motion`
+schaltet die Animationen ab).
+Offen: Favicon in der nativen Titelleiste.
 
 Ziel: das größte strukturelle und visuelle Upgrade – deckt Roadmap-Abschnitt 3
 (zusammen mit Session-Wiederherstellung).
@@ -157,8 +163,11 @@ im Textfeld (cef-rs-Grenze).
 
 **Stand:** Die Startseite kombiniert Suche, lokale Schnellzugriffe und
 „Zuletzt geschlossen“. Das eingebettete Bergpanorama passt sich an Thema und
-Akzentfarbe an und entfällt bei leerer Startseite. Einzelne Websites lassen
-sich für die Sitzung ausblenden.
+Akzentfarbe an und entfällt bei leerer Startseite. Das Tageszeit-Panorama
+(Dezember 2026) wählt Morgengrauen, Tag, Abendrot oder Nacht nach der lokalen
+Uhrzeit, wandert Sonne und Mond entlang des Horizonts, zeigt nachts Sterne und
+verstärkt die Abendglut; unter Einstellungen lässt sich eine feste Szene wählen.
+Einzelne Websites lassen sich für die Sitzung ausblenden.
 Private Fenster zeigen den Modus statt persönlicher Links. Die internen Seiten
 für Einstellungen, Arbeitsbereiche und Recherche haben eine gemeinsame
 Navigation und passen sich hellen, dunklen und schmalen Fenstern an.
@@ -170,6 +179,27 @@ Navigation und passen sich hellen, dunklen und schmalen Fenstern an.
   Animationen dezent (200–300 ms), `prefers-reduced-motion` respektieren.
 - **Abnahme:** Die Startseite fühlt sich wie Teil desselben Systems an,
   funktioniert auf schmalen Fenstern und im Hell/Dunkel-Wechsel.
+
+### P4 · Integrierter Dateibearbeitung (M)
+
+**Stand:** Umgesetzt (Dezember 2026). Lokale `.md`-, `.markdown`- und `.txt`-
+Dateien werden in einer internen Editor-Seite geöffnet. Die Oberfläche nutzt
+dieselben Design-Tokens wie Startseite und Einstellungen, bietet eine
+Markdown-/Textvorschau und zeigt Dateiname, Pfad, Zeilen, Zeichen sowie den
+Speicherstatus. Speichern läuft über den CEF-Message-Router; Token- und
+Frameprüfung verhindern Schreibzugriff durch Webseiten. Lese- und Kodierungsfehler
+sind sichtbar und sperren das Überschreiben der Originaldatei.
+
+- **Dateitypen:** UTF-8-basierte Markdown- und Textdateien bis 16 MiB; CRLF bleibt erhalten.
+- **Speichern:** Strg+S, Strg+Umschalt+S und systemeigener „Speichern unter“-Dialog.
+  Der Schreibvorgang ist atomar; externe Dateiänderungen werden als Konflikt gemeldet.
+- **Vorschau:** Strg+E schaltet zwischen Editor und Vorschau um; Escape kehrt zurück.
+- **Änderungsschutz:** Schließen, Reload und Navigieren werden bei ungespeicherten
+  Inhalten bestätigt; ein laufender Speichervorgang sperrt die Eingabe. Verlassene
+  Editoren bleiben über die Browser-History erreichbar.
+- **Abnahme:** Markdown und Text lassen sich öffnen, bearbeiten, speichern und in
+  der Vorschau prüfen. Große Inhalte bleiben vollständig; fehlerhafte Dateien werden
+  nicht zerstört.
 
 ### Später · Fenster-Chrome (XL, riskant)
 
@@ -185,9 +215,10 @@ Navigation und passen sich hellen, dunklen und schmalen Fenstern an.
 | P1 | Tab-Leiste | L | P0 |
 | P2 | Adressfeld, Badges, Ladebalken | M | P0, teils P1 |
 | P3 | Startseite, Identität | M | P0 |
+| P4 | Integrierter Dateibearbeitung | M | P0, P3 |
 | – | Fenster-Chrome | XL | CEF-Anpassung |
 
-Empfohlen: **P0 → P1 → P2/P3**. P0 und P2/P3 sind weitgehend unabhängig;
+Empfohlen: **P0 → P1 → P2/P3 → P4**. P0 und P2/P3 sind weitgehend unabhängig;
 P1 ist das sichtbarste Ergebnis und baut auf P0 auf.
 
 ## Offene Entscheidungen

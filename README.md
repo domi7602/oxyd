@@ -4,6 +4,9 @@
 
 Ein eigener Browser für Linux (und Windows x64 Beta): Rust, CEF und Chromium 158.
 
+- **Tab-Leiste und Tab-Umschalter** mit Favicons, Zuständen, Suche und Tastatursteuerung
+- **Suchmaschine wählbar:** DuckDuckGo, Google, Brave Search, Startpage, Bing, Ecosia, Qwant, Yandex und Mojeek
+- **Integrierter Editor** für lokale Markdown- und Textdateien mit Vorschau
 - **Werbeblocker eingebaut** – Brave's `adblock-rust` im Browserprozess, keine Erweiterung
 - **Arbeitsbereiche und Recherche** – Tab-Gruppen lokal speichern und Zitate mit Quellenangabe als Markdown exportieren
 - **Private Fenster** mit eigenem Prozess und temporärem Profil
@@ -27,7 +30,8 @@ oxyd
 
 `oxyd https://example.com` öffnet eine Adresse direkt. Mehrere positionale
 HTTP(S)-URIs werden als Tabs geöffnet; Dateipfade und `file://`-Adressen
-funktionieren ebenfalls. Das gilt auch für Links aus dem Desktop.
+funktionieren ebenfalls. Das gilt auch für Links aus dem Desktop. Lokale
+`.md`-, `.markdown`- und `.txt`-Dateien werden im integrierten Editor geöffnet.
 
 Das Paket installiert nach `/usr/lib/oxyd`, setzt das setuid-Bit für den
 Sandbox-Helfer und legt einen Menüeintrag an. Deinstallieren mit
@@ -86,7 +90,7 @@ Beim Abschalten entfernt Oxyd beim normalen Beenden die Sitzungscookies.
 Dauerhafte Cookies bleiben bis zur Löschung oder ihrem Ablauf erhalten.
 Abgelaufene oder serverseitig widerrufene Logins kann Oxyd nicht erneuern.
 
-Agentenstarts (CLI, Headless oder Debug-Port) ohne explizites Profil
+Agentenstarts (CLI, Headless oder Agent-Socket) ohne explizites Profil
 verwenden einen eigenen temporären Webspeicher. Pro CLI-Daemon ist ein Profil
 aktiv; zum Wechsel erst `down`.
 Profilnamen: 1–64 ASCII-Buchstaben, Ziffern, Bindestrich oder Unterstrich.
@@ -257,6 +261,29 @@ Hostnamen, Loopback, UDP/STUN und Proxy-Ausfall, nicht das öffentliche Tor-Netz
 | Downloads | Strg+J |
 | Drucken | Strg+P |
 
+### Markdown und Text bearbeiten
+
+Lokale `.md`-, `.markdown`- und `.txt`-Dateien öffnen sich im integrierten
+Editor, egal ob als Startargument, über die Adressleiste oder aus dem
+Dateimanager. Der Inhalt wird als UTF-8 gelesen und geschrieben; Dateien bis
+16 MiB werden unterstützt. Ungültige Kodierungen und größere Dateien zeigt Oxyd
+mit einer Fehlermeldung an, ohne sie zu überschreiben. CRLF-Zeilenumbrüche
+bleiben beim Speichern erhalten.
+
+| Aktion | Tastenkürzel |
+| --- | --- |
+| Speichern | Strg+S |
+| Speichern unter | Strg+Umschalt+S |
+| Markdown-/Textvorschau umschalten | Strg+E |
+| Vorschau schließen | Escape |
+
+„Speichern unter“ öffnet den systemeigenen Dateidialog (unter Linux Zenity).
+Vor dem Schließen eines Tabs oder einer Navigation fragt Oxyd nach, wenn der
+Editor ungespeicherte Änderungen enthält. Der Speicherkanal überträgt den
+vollständigen Inhalt über CEF und ist nicht durch URL-Längen begrenzt.
+Speichern erfolgt atomar; wurde die Datei außerhalb von Oxyd verändert, bricht
+Oxyd ab und weist auf Neuladen oder „Speichern unter“ hin.
+
 Das Tab-Menü enthält die Pausenfunktion. Beim Wechsel in einen pausierten Tab
 setzt Chromium die Seite fort, ohne sie neu zu laden. Das stoppt Seitentimer,
 garantiert aber keine Speicherfreigabe. Die letzten 25 geschlossenen URLs
@@ -301,7 +328,7 @@ das bisherige Fenster bleibt geöffnet. Eine andere Exit-IP ist nicht garantiert
 Beide Sammlungen liegen lokal in `~/.config/oxyd/<profil>.library.json`
 (0600). Sie stehen in normalen Desktop-Profilen zur Verfügung. Private
 Fenster und Tor-Sitzungen greifen darauf nicht zu. Die Recherche auf dem
-Desktop benötigt keinen freigeschalteten Debug-Port.
+Desktop benötigt keinen freigeschalteten Agent-Endpunkt.
 
 ## Lokale Laufzeit-Updates (Ubuntu amd64)
 
@@ -384,6 +411,8 @@ Ein normaler Start (`./target/bundle/oxyd.exe`) öffnet das eigene Fenster:
   Ziehen sortiert Tabs um, Mittelklick schließt. Favicons werden für besuchte
   Seiten im Arbeitsspeicher zwischengespeichert. Die Lesezeichenleiste und die
   Startseite lösen dafür keine eigenen Website-Aufrufe aus.
+- Tabs-Button öffnet einen Tab-Umschalter mit Favicons, Host-/URL-Vorschau,
+  Zuständen, Suche, Tastatursteuerung und Tab-Aktionen.
 - Schloss-Symbol vor der Adressleiste (grün für HTTPS, rot für HTTP) und ein
   dauerhaft sichtbares Werbeblocker-Shield mit Zähler in der Toolbar.
 - Neu laden wird während des Ladens zum Stopp-Button.
@@ -400,9 +429,12 @@ Ein normaler Start (`./target/bundle/oxyd.exe`) öffnet das eigene Fenster:
 - **`oxyd://home`** zeigt in normalen Desktop-Profilen bis zu sechs Schnellzugriffe
   aus Lesezeichen und Verlauf sowie bis zu fünf zuletzt geschlossene Web-Tabs
   des Fensters. Das × an einer Kachel blendet die Website für diese Sitzung aus.
+  Die Berglandschaft folgt der Tageszeit (Morgengrauen, Tag, Abendrot, Nacht)
+  mit wandernder Sonne, nachts Sternen und stärkerer Abendglut.
 - **… → Einstellungen** (`oxyd://settings`) bietet Suchmaschine, Akzentfarbe,
-  leere Startseite, Ausblenden der Schnellzugriffe und geschlossenen Tabs sowie
-  Sitzungscookies und Verlauf. Der Verlauf der Adressleiste lässt sich getrennt
+  Tageszeit-Panorama (Automatik nach Uhrzeit oder feste Szene), leere Startseite,
+  Ausblenden der Schnellzugriffe und geschlossenen Tabs sowie Sitzungscookies und
+  Verlauf. Der Verlauf der Adressleiste lässt sich getrennt
   vom Chromium-Verlauf löschen.
 - Links mit `target=_blank` und Webseiten-Pop-ups öffnen sich als Tabs mit Adressleiste.
 
@@ -427,7 +459,10 @@ Auf dem echten Desktop öffnet die CLI bewusst nichts.
 
 Der Browser hat eine eingebaute CDP-Steuerleitung. **Default: aus.**
 Aktiviert wird sie über `OXYD_AGENT_PORT=<port>` oder `--agent-port=<port>`
-(nur im Browser-Prozess, nicht in Renderern).
+(nur im Browser-Prozess, nicht in Renderern). Auf Unix wird daraus ein privater
+Unix-Socket unter `$XDG_RUNTIME_DIR/oxyd/cdp-<port>.sock` (Modus `0600`);
+CEF öffnet selbst keinen TCP-DevTools-Port. Ohne `XDG_RUNTIME_DIR` liegt der
+Socket unter `$HOME/.cache/oxyd/`.
 
 **Headless ist der Default:** CEF läuft im windowless/OSR-Modus, komplett ohne
 X-Server und ohne Fenster. Er kann nicht ins Panel docken und keinen Fokus
@@ -437,7 +472,7 @@ stehlen — auch nicht kurz. Screenshots kommen per CDP direkt aus dem Renderer.
 export PATH="$HOME/.cargo/bin:$PATH"
 cargo build -p oxyd-cli --release
 
-target/release/oxyd-cli up                       # headless, Startseite, CDP :9222
+target/release/oxyd-cli up                       # headless, Startseite, Instanz 9222
 target/release/oxyd-cli up --url https://example.com
 target/release/oxyd-cli status
 target/release/oxyd-cli new https://example.com
@@ -464,7 +499,11 @@ target/release/oxyd-cli down
 - Der aktuelle Tab wird in `~/.cache/oxyd/cli-state.json` gemerkt; mit
   `--page <id|titel>` wählt man gezielt einen anderen. ID-Präfix oder
   Titel-Teilstring müssen eindeutig sein; eine vollständige ID gewinnt immer.
-- Logs + PIDs: `~/.cache/oxyd/daemon/`.
+- Logs + PIDs: `~/.cache/oxyd/daemon/`. Der CDP-Socket wird beim Start
+  automatisch angelegt; `oxyd-cli status` zeigt den tatsächlichen Pfad.
+- Externe CDP-Werkzeuge müssen auf Unix den Socket direkt verwenden, z. B.
+  `curl --unix-socket "$XDG_RUNTIME_DIR/oxyd/cdp-9222.sock" http://oxyd/json/list`.
+  Ein TCP-Endpunkt steht dort nicht zur Verfügung.
 
 Manuell headless starten (ohne CLI):
 
