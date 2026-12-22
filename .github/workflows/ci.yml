@@ -74,7 +74,7 @@ jobs:
       - name: Python-Syntax und Offline-Integrationstests
         shell: pwsh
         run: |
-          python -c "import glob, py_compile; [py_compile.compile(p, doraise=True) for pat in ('tests/*.py', 'scripts/*.py') for p in glob.glob(p)]"
+          python -c "import glob, py_compile; [py_compile.compile(f, doraise=True) for pat in ('tests/*.py', 'scripts/*.py') for f in glob.glob(pat)]"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/research.py --runs 5
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
