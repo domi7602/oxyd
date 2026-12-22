@@ -140,6 +140,10 @@ jobs:
             $dir = Join-Path $vsPath $sub
             if (Test-Path $dir) { $env:Path = "$dir;$env:Path" }
           }
+          # Testbinary liegt in OUT_DIR und braucht libcef.dll im PATH (auch bei warmem rust-cache).
+          $cefDll = Get-ChildItem -Path $env:CEF_PATH -Recurse -Filter "libcef.dll" | Select-Object -First 1
+          if (-not $cefDll) { throw "libcef.dll unter CEF_PATH nicht gefunden" }
+          $env:Path = "$($cefDll.DirectoryName);$PWD\target\debug;$env:Path"
           cargo test -p oxyd --no-default-features --bin oxyd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p oxyd-cli
