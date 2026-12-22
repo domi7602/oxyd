@@ -434,7 +434,7 @@ wrap_browser_process_handler! {
                         None,
                     );
                 }
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if let Some(client) = self.default_client() {
                     super::control::start(client);
                 }
@@ -559,12 +559,16 @@ mod tests {
 
     #[test]
     fn startup_urls_preserve_explicit_url_and_collect_desktop_arguments() {
+        #[cfg(windows)]
+        let (path, expected) = (r"C:\Temp\Oxyd Test.html", "file:///C:/Temp/Oxyd%20Test.html");
+        #[cfg(not(windows))]
+        let (path, expected) = ("/tmp/Oxyd Test.html", "file:///tmp/Oxyd%20Test.html");
         let urls = collect_startup_urls(
             "https://first.example/".to_owned(),
             [
                 "--private".to_owned(),
                 "https://second.example/".to_owned(),
-                "/tmp/Oxyd Test.html".to_owned(),
+                path.to_owned(),
                 "https://first.example/".to_owned(),
                 "example.com".to_owned(),
                 "javascript:alert(1)".to_owned(),
@@ -575,7 +579,7 @@ mod tests {
             [
                 "https://first.example/",
                 "https://second.example/",
-                "file:///tmp/Oxyd%20Test.html",
+                expected,
             ]
         );
     }

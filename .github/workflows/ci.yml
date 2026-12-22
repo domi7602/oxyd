@@ -60,6 +60,11 @@ jobs:
           mkdir -p target/bundle
           cp -a "$cef/." target/bundle/
           cp target/release/oxyd target/bundle/oxyd.exe
+          # Ubuntu 24.04 blockiert unprivilegierte User-Namespaces per AppArmor.
+          # Ohne Freigabe faellt CEF auf die SUID-Sandbox zurueck (PR_SET_DUMPABLE=0),
+          # deren /proc/<pid>-Dateien fuer Tests nicht mehr lesbar waeren.
+          # chrome-sandbox bleibt absichtlich unprivilegiert (0755, nicht root).
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Belegbare Recherche
         run: python3 tests/research.py --runs 20

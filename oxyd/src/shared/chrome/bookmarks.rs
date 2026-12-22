@@ -34,7 +34,7 @@ pub(super) struct Bar {
 fn path() -> io::Result<std::path::PathBuf> {
     Preferences::path()
         .map(|p| p.with_extension("bookmarks.json"))
-        .ok_or_else(|| io::Error::other("HOME fehlt"))
+        .ok_or_else(|| io::Error::other("Konfigurationsverzeichnis fehlt"))
 }
 
 fn load() -> io::Result<Entries> {
@@ -51,7 +51,7 @@ fn load() -> io::Result<Entries> {
 fn folders_path() -> io::Result<std::path::PathBuf> {
     Preferences::path()
         .map(|p| p.with_extension("bookmark-folders.json"))
-        .ok_or_else(|| io::Error::other("HOME fehlt"))
+        .ok_or_else(|| io::Error::other("Konfigurationsverzeichnis fehlt"))
 }
 
 pub(super) fn load_folders() -> HashMap<String, String> {
@@ -67,7 +67,7 @@ pub(super) fn load_folders() -> HashMap<String, String> {
 fn folders_lock_path() -> io::Result<std::path::PathBuf> {
     Preferences::path()
         .map(|p| p.with_extension("bookmark-folders.lock"))
-        .ok_or_else(|| io::Error::other("HOME fehlt"))
+        .ok_or_else(|| io::Error::other("Konfigurationsverzeichnis fehlt"))
 }
 
 fn mutate_folders(edit: impl FnOnce(&mut HashMap<String, String>) -> bool) -> io::Result<bool> {

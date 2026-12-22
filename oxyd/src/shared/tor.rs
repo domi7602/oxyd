@@ -7,7 +7,9 @@ use std::env;
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(unix, all(target_os = "linux", target_arch = "x86_64")))]
+use std::path::PathBuf;
 use std::time::Duration;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -47,7 +49,11 @@ pub fn resolve_transport(runtime: &Path, requested: Option<&str>) -> io::Result<
         .map(|s| s.trim().to_ascii_lowercase())
         .unwrap_or_default();
 
-    let legacy_snowflake = runtime.join("snowflake-client");
+    let legacy_snowflake = runtime.join(if cfg!(windows) {
+        "snowflake-client.exe"
+    } else {
+        "snowflake-client"
+    });
     let pt_dir = runtime.join("pluggable_transports");
     let lyrebird = pt_dir.join(if cfg!(windows) {
         "lyrebird.exe"

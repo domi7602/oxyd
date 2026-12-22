@@ -925,6 +925,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "tungstenite",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

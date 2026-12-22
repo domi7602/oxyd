@@ -402,34 +402,19 @@ pub fn start() {
     });
 }
 
-#[cfg(target_os = "linux")]
 struct DownloadLock {
     _file: std::fs::File,
 }
 
-#[cfg(not(target_os = "linux"))]
-struct DownloadLock;
-
 fn download_lock(path: &Path) -> std::io::Result<DownloadLock> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(path)?;
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        Ok(DownloadLock { _file: file })
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = path;
-        Ok(DownloadLock)
-    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)?;
+    file.lock()?;
+    Ok(DownloadLock { _file: file })
 }
 
 fn valid_filter_list(file: &Path) -> bool {
@@ -467,7 +452,14 @@ fn fetch_missing(dir: &Path) {
 
 fn download(url: &str, file: &Path) -> std::io::Result<()> {
     let temp = download_temp(file);
-    let status = super::command("curl")
+    let mut cmd = super::command(if cfg!(windows) { "curl.exe" } else { "curl" });
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let status = cmd
         .args([
             "--fail",
             "--silent",
@@ -1314,6 +1306,8 @@ pub fn inject_cosmetic(browser: Option<&mut cef::Browser>, frame: Option<&mut ce
 mod tests {
     use super::*;
 
+    static ALLOWLIST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn page_counts_are_separate_and_last_for_one_document() {
         reset_page(101);
@@ -1356,6 +1350,7 @@ mod tests {
 
     #[test]
     fn private_toggles_never_call_the_persistent_writer() {
+        let _guard = ALLOWLIST_LOCK.lock().unwrap();
         state().lock().unwrap().allowed.clear();
         let mut persisted = Vec::new();
         assert!(toggle_site_with("www.example.com", false, |hosts| {
@@ -1623,6 +1618,7 @@ mod tests {
 
     #[test]
     fn youtube_response_sanitization_targets_only_api_and_watch_pages() {
+        let _guard = ALLOWLIST_LOCK.lock().unwrap();
         state().lock().unwrap().allowed.clear();
         assert!(should_sanitize_youtube_response(
             "https://www.youtube.com/youtubei/v1/player?prettyPrint=false",

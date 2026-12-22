@@ -270,7 +270,7 @@ pub(super) fn refresh() {
             state["mods"] = mods::ui_state(mode);
         } else if page == "tor-internals" {
             let active = session::tor();
-            let info = if active {
+            let info: Option<Value> = if active {
                 #[cfg(unix)]
                 {
                     session::tor_info()

@@ -29,6 +29,7 @@ mod web;
 static INSTANCE_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
 static JSON_ERRORS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 const DEFAULT_PORT: u16 = 9222;
+#[cfg(not(target_os = "windows"))]
 const DEFAULT_DISPLAY: &str = ":99";
 const DEFAULT_SCREEN: &str = "1280x800x24";
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
@@ -493,6 +494,12 @@ fn normalize_url(input: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn cache_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    let base = std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|d| PathBuf::from(d).join("Oxyd").join("cache"))
+        .unwrap_or_else(|| std::env::temp_dir().join("oxyd-cache"));
+    #[cfg(not(target_os = "windows"))]
     let base = std::env::var("HOME")
         .map(|h| PathBuf::from(h).join(".cache/oxyd"))
         .unwrap_or_else(|_| PathBuf::from("/tmp/oxyd-cache"));
@@ -702,6 +709,18 @@ fn connect_ws(
     Ok(websocket)
 }
 
+#[cfg(unix)]
+fn set_read_timeout(stream: &mut CdpSocket, timeout: Option<Duration>) {
+    let _ = stream.set_read_timeout(timeout);
+}
+
+#[cfg(not(unix))]
+fn set_read_timeout(stream: &mut CdpSocket, timeout: Option<Duration>) {
+    if let MaybeTlsStream::Plain(tcp) = stream {
+        let _ = tcp.set_read_timeout(timeout);
+    }
+}
+
 impl Cdp {
     fn connect(target: &Value) -> Result<Self, String> {
         let url = target
@@ -710,7 +729,7 @@ impl Cdp {
             .ok_or("Target hat keine webSocketDebuggerUrl")?;
         let port = INSTANCE_PORT.get().copied().unwrap_or(DEFAULT_PORT);
         let mut ws = connect_ws(port, url)?;
-        let _ = ws.get_mut().set_read_timeout(Some(READ_POLL));
+        set_read_timeout(ws.get_mut(), Some(READ_POLL));
         Ok(Self {
             ws,
             next_id: 1,
@@ -1482,6 +1501,7 @@ fn bundle_candidates() -> Vec<PathBuf> {
         }
     }
     // Debian package: /usr/bin/oxyd-cli and /usr/lib/oxyd/oxyd.exe.
+    #[cfg(unix)]
     candidates.push(PathBuf::from("/usr/lib/oxyd"));
     candidates
 }
@@ -1498,6 +1518,7 @@ fn find_bundle() -> Option<PathBuf> {
         .find(|p| p.join("oxyd.exe").is_file())
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 fn display_number(display: &str) -> Option<u32> {
     display
         .strip_prefix("unix:")
@@ -1508,6 +1529,7 @@ fn display_number(display: &str) -> Option<u32> {
         .and_then(|n| n.parse().ok())
 }
 
+#[cfg(any(not(target_os = "windows"), test))]
 fn same_display(a: &str, b: &str) -> bool {
     match (display_number(a), display_number(b)) {
         (Some(a), Some(b)) => a == b,
@@ -1515,6 +1537,7 @@ fn same_display(a: &str, b: &str) -> bool {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn display_ready(display: &str) -> bool {
     #[cfg(unix)]
     {
@@ -1554,7 +1577,34 @@ fn process_start_time(pid: u32) -> Option<u64> {
         .ok()
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "windows")]
+fn process_start_time(pid: u32) -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let mut creation = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let mut exit = creation;
+        let mut kernel = creation;
+        let mut user = creation;
+        let ok = GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user);
+        CloseHandle(handle);
+        if ok == 0 {
+            return None;
+        }
+        Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "windows")))]
 fn process_start_time(_pid: u32) -> Option<u64> {
     None
 }
@@ -1562,7 +1612,9 @@ fn process_start_time(_pid: u32) -> Option<u64> {
 fn process_identity(pid: u32) -> Option<Value> {
     #[cfg(target_os = "linux")]
     let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    let boot_id = "windows-filetime".to_owned();
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     let boot_id = String::new();
     Some(json!({
         "version": 1,
@@ -1610,14 +1662,34 @@ fn process_alive(pid: u32) -> bool {
             .rsplit_once(") ")
             .is_some_and(|(_, fields)| fields.starts_with("Z "));
     }
-    Command::new("kill")
-        .arg("-0")
-        .arg(pid.to_string())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut code = 0u32;
+            let ok = GetExitCodeProcess(handle, &mut code);
+            CloseHandle(handle);
+            ok != 0 && code == STILL_ACTIVE as u32
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
 }
 
 fn terminate(pid: u32) {
@@ -1628,6 +1700,53 @@ fn terminate_confirmed(pid: u32, pid_file: &Path) {
     terminate_with_identity(pid, Some(pid_file));
 }
 
+#[cfg(target_os = "windows")]
+fn terminate_with_identity(pid: u32, pid_file: Option<&Path>) {
+    use std::os::windows::process::CommandExt;
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_TERMINATE, TerminateProcess,
+    };
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let confirmed = || pid_file.is_none_or(|pid_file| process_matches_file(pid_file, pid));
+    if !process_alive(pid) || !confirmed() {
+        return;
+    }
+    let _ = Command::new("taskkill.exe")
+        .args(["/T", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if !process_alive(pid) || !confirmed() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    if !process_alive(pid) || !confirmed() {
+        return;
+    }
+    let _ = Command::new("taskkill.exe")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    if process_alive(pid) && confirmed() {
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !handle.is_null() {
+                let _ = TerminateProcess(handle, 1);
+                CloseHandle(handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
 fn terminate_with_identity(pid: u32, pid_file: Option<&Path>) {
     let confirmed = || pid_file.is_none_or(|pid_file| process_matches_file(pid_file, pid));
     if !process_alive(pid) || !confirmed() {
@@ -1668,39 +1787,258 @@ fn spawn_detached(
     env_remove: &[&str],
     log_path: &Path,
 ) -> Result<u32, String> {
+    #[cfg(target_os = "windows")]
+    {
+        spawn_detached_windows(program, args, cwd, envs, env_remove, log_path)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let log = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_path)
+            .map_err(|e| format!("Log oeffnen {log_path:?}: {e}"))?;
+        let log_err = log.try_clone().map_err(|e| e.to_string())?;
+
+        // setsid loest den Prozess von unserer Session, damit er den CLI-Exit
+        // ueberlebt. Fehlt setsid, starten wir direkt (klappt hier auch meist).
+        let mut cmd = if Command::new("setsid").arg("--help").output().is_ok() {
+            let mut c = Command::new("setsid");
+            c.arg(program);
+            c
+        } else {
+            Command::new(program)
+        };
+        cmd.args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log))
+            .stderr(Stdio::from(log_err));
+        if let Some(cwd) = cwd {
+            cmd.current_dir(cwd);
+        }
+        for (key, value) in envs {
+            cmd.env(key, value);
+        }
+        for key in env_remove {
+            cmd.env_remove(key);
+        }
+        let child = cmd
+            .spawn()
+            .map_err(|e| format!("{program} starten fehlgeschlagen: {e}"))?;
+        Ok(child.id())
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn push_quoted_windows_arg(out: &mut String, arg: &str) {
+    if !arg.is_empty()
+        && !arg.ends_with('\\')
+        && !arg.chars().any(|c| c == '"' || c.is_whitespace())
+    {
+        out.push_str(arg);
+        return;
+    }
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        if ch == '\\' {
+            backslashes += 1;
+            continue;
+        }
+        if ch == '"' {
+            for _ in 0..(backslashes * 2 + 1) {
+                out.push('\\');
+            }
+            out.push('"');
+        } else {
+            for _ in 0..backslashes {
+                out.push('\\');
+            }
+            out.push(ch);
+        }
+        backslashes = 0;
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn merge_windows_env(
+    base: Vec<(String, String)>,
+    envs: &[(&str, String)],
+    env_remove: &[&str],
+) -> Vec<u16> {
+    let valid_key = |key: &str| !key.is_empty() && !key.starts_with('=') && !key.contains('=');
+    let mut merged: Vec<(String, String)> = base
+        .into_iter()
+        .filter(|(key, value)| {
+            valid_key(key)
+                && !key.contains('\0')
+                && !value.contains('\0')
+                && !env_remove.iter().any(|r| key.eq_ignore_ascii_case(r))
+        })
+        .collect();
+    for (key, value) in envs {
+        if !valid_key(key) || key.contains('\0') || value.contains('\0') {
+            continue;
+        }
+        merged.retain(|(existing, _)| !existing.eq_ignore_ascii_case(key));
+        merged.push(((*key).to_owned(), value.clone()));
+    }
+    merged.sort_by(|a, b| a.0.to_uppercase().cmp(&b.0.to_uppercase()).then(a.0.cmp(&b.0)));
+    let mut block = Vec::new();
+    for (key, value) in merged {
+        block.extend(format!("{key}={value}").encode_utf16());
+        block.push(0);
+    }
+    block.push(0);
+    block
+}
+
+#[cfg(target_os = "windows")]
+fn spawn_detached_windows(
+    program: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    envs: &[(&str, String)],
+    env_remove: &[&str],
+    log_path: &Path,
+) -> Result<u32, String> {
+    use std::iter::once;
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Threading::{
+        CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+        CreateProcessW, DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT,
+        InitializeProcThreadAttributeList, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+        PROCESS_INFORMATION, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute,
+    };
+
     let log = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(log_path)
         .map_err(|e| format!("Log oeffnen {log_path:?}: {e}"))?;
     let log_err = log.try_clone().map_err(|e| e.to_string())?;
+    let nul = std::fs::OpenOptions::new()
+        .read(true)
+        .open("NUL")
+        .map_err(|e| format!("NUL oeffnen: {e}"))?;
 
-    // setsid loest den Prozess von unserer Session, damit er den CLI-Exit
-    // ueberlebt. Fehlt setsid, starten wir direkt (klappt hier auch meist).
-    let mut cmd = if Command::new("setsid").arg("--help").output().is_ok() {
-        let mut c = Command::new("setsid");
-        c.arg(program);
-        c
-    } else {
-        Command::new(program)
-    };
-    cmd.args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::from(log))
-        .stderr(Stdio::from(log_err));
-    if let Some(cwd) = cwd {
-        cmd.current_dir(cwd);
+    let handles: [HANDLE; 3] = [
+        nul.as_raw_handle() as HANDLE,
+        log.as_raw_handle() as HANDLE,
+        log_err.as_raw_handle() as HANDLE,
+    ];
+    for handle in handles {
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, HANDLE_FLAG_INHERIT) } == 0 {
+            return Err(format!(
+                "Stdio-Handle nicht vererbbar: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
     }
-    for (key, value) in envs {
-        cmd.env(key, value);
+
+    let mut command_line = String::new();
+    push_quoted_windows_arg(&mut command_line, program);
+    for arg in args {
+        command_line.push(' ');
+        push_quoted_windows_arg(&mut command_line, arg);
     }
-    for key in env_remove {
-        cmd.env_remove(key);
+    let mut command_line_wide: Vec<u16> = command_line.encode_utf16().chain(once(0)).collect();
+    let app_wide: Vec<u16> = program.encode_utf16().chain(once(0)).collect();
+    let cwd_wide: Option<Vec<u16>> = cwd.map(|dir| {
+        dir.as_os_str()
+            .encode_wide()
+            .chain(once(0))
+            .collect::<Vec<u16>>()
+    });
+    let env_block = merge_windows_env(
+        std::env::vars_os()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
+            .collect(),
+        envs,
+        env_remove,
+    );
+
+    unsafe {
+        let mut attr_size = 0usize;
+        let _ = InitializeProcThreadAttributeList(
+            std::ptr::null_mut(),
+            1,
+            0,
+            &mut attr_size,
+        );
+        if attr_size == 0 {
+            return Err(format!(
+                "Attributlisten-Groesse fehlt: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        let words = attr_size.div_ceil(std::mem::size_of::<usize>());
+        let mut attr_buf = vec![0usize; words];
+        let list_ptr = attr_buf.as_mut_ptr() as *mut core::ffi::c_void;
+        if InitializeProcThreadAttributeList(list_ptr, 1, 0, &mut attr_size) == 0 {
+            return Err(format!(
+                "Attributliste nicht initialisierbar: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if UpdateProcThreadAttribute(
+            list_ptr,
+            0,
+            PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+            handles.as_ptr() as *const core::ffi::c_void,
+            std::mem::size_of_val(&handles),
+            std::ptr::null_mut(),
+            std::ptr::null(),
+        ) == 0
+        {
+            let error = std::io::Error::last_os_error();
+            DeleteProcThreadAttributeList(list_ptr);
+            return Err(format!("Handle-Liste nicht setzbar: {error}"));
+        }
+
+        let mut si: STARTUPINFOEXW = std::mem::zeroed();
+        si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
+        si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = handles[0];
+        si.StartupInfo.hStdOutput = handles[1];
+        si.StartupInfo.hStdError = handles[2];
+        si.lpAttributeList = list_ptr;
+
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessW(
+            app_wide.as_ptr(),
+            command_line_wide.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            1,
+            CREATE_NEW_PROCESS_GROUP
+                | CREATE_NO_WINDOW
+                | EXTENDED_STARTUPINFO_PRESENT
+                | CREATE_UNICODE_ENVIRONMENT,
+            env_block.as_ptr() as *const core::ffi::c_void,
+            cwd_wide
+                .as_ref()
+                .map_or(std::ptr::null(), |v| v.as_ptr()),
+            &si as *const STARTUPINFOEXW as *const _,
+            &mut pi,
+        );
+        let error = std::io::Error::last_os_error();
+        DeleteProcThreadAttributeList(list_ptr);
+        if ok == 0 {
+            return Err(format!("{program} starten fehlgeschlagen: {error}"));
+        }
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+        Ok(pi.dwProcessId)
     }
-    let child = cmd
-        .spawn()
-        .map_err(|e| format!("{program} starten fehlgeschlagen: {e}"))?;
-    Ok(child.id())
 }
 
 #[path = "../../viewport.rs"]
@@ -1717,6 +2055,42 @@ fn screen_size(size: &str) -> Result<(String, String), String> {
     let (w, h) = viewport::parse(dimensions)
         .ok_or("--size: Breite x Höhe, je 1–8192, maximal 16777216 Pixel")?;
     Ok((format!("{w}x{h}"), format!("{w}x{h}x{depth}")))
+}
+
+#[test]
+fn windows_argument_quoting_handles_spaces_quotes_and_backslashes() {
+    let mut line = String::new();
+    for arg in [
+        r"C:\bundle\oxyd.exe",
+        "--url=about:blank",
+        r"C:\Temp\a b",
+        "say \"hi\"",
+        r"C:\end\",
+        "",
+    ] {
+        if !line.is_empty() {
+            line.push(' ');
+        }
+        push_quoted_windows_arg(&mut line, arg);
+    }
+    assert_eq!(
+        line,
+        r#"C:\bundle\oxyd.exe --url=about:blank "C:\Temp\a b" "say \"hi\"" "C:\end\\" """#
+    );
+}
+
+#[test]
+fn windows_env_block_overrides_case_insensitively_and_removes() {
+    let base = vec![
+        ("Path".to_owned(), "old".to_owned()),
+        ("KEEP".to_owned(), "yes".to_owned()),
+        ("DropMe".to_owned(), "gone".to_owned()),
+        ("=C:".to_owned(), r"C:\weird".to_owned()),
+    ];
+    let overrides = [("path", "new".to_owned())];
+    let block = merge_windows_env(base, &overrides, &["dropme"]);
+    let text: String = String::from_utf16(&block).unwrap().replace('\0', "\n");
+    assert_eq!(text, "KEEP=yes\npath=new\n\n");
 }
 
 #[test]
@@ -1738,6 +2112,7 @@ enum UpMode {
     /// Echt headless: CEF windowless/OSR, kein X-Server, kein Fenster.
     Headless { viewport: String },
     /// Sichtbares Fenster (Desktop oder Xvfb).
+    #[cfg(not(target_os = "windows"))]
     Windowed {
         display: String,
         desc: String,
@@ -1768,6 +2143,9 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     // Ohne --url zeigt oxyd seine eigene Startseite (oxyd://home).
     let url = take_opt(&mut args, "--url")?.map(|u| normalize_url(&u));
     let size = take_opt(&mut args, "--size")?.unwrap_or_else(|| DEFAULT_SCREEN.into());
+    #[cfg(target_os = "windows")]
+    let (viewport, _desc) = screen_size(&size)?;
+    #[cfg(not(target_os = "windows"))]
     let (viewport, desc) = screen_size(&size)?;
     let display_opt = take_opt(&mut args, "--display")?;
     let _ = take_flag(&mut args, "--headless");
@@ -1814,34 +2192,43 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     // nur im Xvfb-Modus -- der ist unsichtbar und hat keinen WM. Auf dem
     // Desktop-Display oeffnet die CLI bewusst nichts.
     let mode = if force_xvfb || display_opt.is_some() {
-        let display = display_opt.unwrap_or_else(|| DEFAULT_DISPLAY.into());
-        let current = std::env::var("DISPLAY").ok().filter(|d| !d.is_empty());
-        if current
-            .as_deref()
-            .is_some_and(|current| same_display(current, &display))
+        #[cfg(target_os = "windows")]
+        return Err(
+            "Xvfb/--display ist nur unter Linux verfügbar; bitte ohne --xvfb (headless) starten"
+                .into(),
+        );
+        #[cfg(not(target_os = "windows"))]
         {
-            return Err(format!(
-                "{display} ist der aktuelle Desktop-Display -- die CLI oeffnet dort keine Fenster. \
-                 Nutze headless (Default) oder einen anderen Xvfb-Display."
-            ));
-        }
-        UpMode::Windowed {
-            display,
-            desc,
-            xvfb: true,
+            let display = display_opt.unwrap_or_else(|| DEFAULT_DISPLAY.into());
+            let current = std::env::var("DISPLAY").ok().filter(|d| !d.is_empty());
+            if current
+                .as_deref()
+                .is_some_and(|current| same_display(current, &display))
+            {
+                return Err(format!(
+                    "{display} ist der aktuelle Desktop-Display -- die CLI oeffnet dort keine Fenster. \
+                     Nutze headless (Default) oder einen anderen Xvfb-Display."
+                ));
+            }
+            UpMode::Windowed {
+                display,
+                desc,
+                xvfb: true,
+            }
         }
     } else {
         UpMode::Headless { viewport }
     };
 
-    let ld_path = match std::env::var("LD_LIBRARY_PATH") {
-        Ok(existing) if !existing.is_empty() => format!("{}:{}", bundle.display(), existing),
-        _ => bundle.display().to_string(),
-    };
-    let mut envs: Vec<(&str, String)> = vec![
-        ("LD_LIBRARY_PATH", ld_path),
-        ("OXYD_AGENT_PORT", port.to_string()),
-    ];
+    let mut envs: Vec<(&str, String)> = vec![("OXYD_AGENT_PORT", port.to_string())];
+    #[cfg(not(target_os = "windows"))]
+    {
+        let ld_path = match std::env::var("LD_LIBRARY_PATH") {
+            Ok(existing) if !existing.is_empty() => format!("{}:{}", bundle.display(), existing),
+            _ => bundle.display().to_string(),
+        };
+        envs.push(("LD_LIBRARY_PATH", ld_path));
+    }
     let mut env_remove = vec!["OXYD_SESSION_DIR", "OXYD_TOR_PORT"];
     let tor_status = daemon_dir().join("tor-status");
     let _ = std::fs::remove_file(&tor_status);
@@ -1856,6 +2243,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     } else {
         env_remove.push("OXYD_PROFILE");
     }
+    #[cfg_attr(target_os = "windows", allow(unused_mut))]
     let mut xvfb_pid: Option<u32> = None;
 
     let (mode_label, window_desc) = match &mode {
@@ -1867,10 +2255,14 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
                 daemon_dir().join("control.sock").display().to_string(),
             ));
             // Garantiert kein Weg zur Desktop-Session.
-            env_remove.push("DISPLAY");
-            env_remove.push("WAYLAND_DISPLAY");
+            #[cfg(not(target_os = "windows"))]
+            {
+                env_remove.push("DISPLAY");
+                env_remove.push("WAYLAND_DISPLAY");
+            }
             (format!("headless {viewport}"), viewport.clone())
         }
+        #[cfg(not(target_os = "windows"))]
         UpMode::Windowed {
             display,
             desc,
@@ -1937,6 +2329,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     if let Some(url) = &url {
         browser_args.push(format!("--url={url}"));
     }
+    #[cfg(target_os = "linux")]
     if matches!(mode, UpMode::Windowed { .. }) {
         // Auf Xvfb existiert kein Wayland -- X11 erzwingen.
         browser_args.push("--ozone-platform=x11".into());
@@ -2028,6 +2421,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
             println!("up: headless (OSR, kein X), CDP auf {}", cdp_endpoint(port));
             println!("    viewport:  {window_desc}");
         }
+        #[cfg(not(target_os = "windows"))]
         UpMode::Windowed { display, .. } => {
             println!(
                 "up: Fenster auf {display} (Xvfb, unsichtbar), CDP auf {}",
@@ -2191,6 +2585,7 @@ Eingabe
 Global
   --port <port>   logische CDP-Instanz (Default 9222 oder OXYD_AGENT_PORT)
                   Unix: privater Socket unter $XDG_RUNTIME_DIR/oxyd/cdp-<port>.sock
+                  Windows: Loopback TCP 127.0.0.1:<port>
   --page <id>     Tab (eindeutiges ID-Prefix/Titel-Teilstring); Default: letzter Tab
   --json-errors   Fehler als JSON mit code und message auf stderr
 
@@ -2243,12 +2638,23 @@ mod tests {
         assert_eq!(parse_headless_viewport(""), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn bundle_candidates_include_the_debian_installation() {
         assert!(
             bundle_candidates()
                 .iter()
                 .any(|path| path == Path::new("/usr/lib/oxyd"))
+        );
+    }
+
+    #[cfg(not(unix))]
+    #[test]
+    fn bundle_candidates_include_local_target_bundle() {
+        assert!(
+            bundle_candidates()
+                .iter()
+                .any(|path| path.ends_with(Path::new("target/bundle")))
         );
     }
 

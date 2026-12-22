@@ -98,15 +98,27 @@ fn tor_runtime() -> PathBuf {
 }
 
 fn tor_command(dir: &Path) -> Command {
-    if dir.join("tor").is_file() {
-        let mut cmd = super::command(dir.join("tor"));
-        cmd.env("LD_LIBRARY_PATH", dir);
-        cmd
+    let bin = if cfg!(windows) { "tor.exe" } else { "tor" };
+    let bundled = dir.join(bin);
+    let has_bundled = bundled.is_file();
+    let mut cmd = if has_bundled {
+        super::command(bundled)
     } else {
-        let mut cmd = super::command("tor");
+        super::command(bin)
+    };
+    #[cfg(not(target_os = "windows"))]
+    if has_bundled {
+        cmd.env("LD_LIBRARY_PATH", dir);
+    } else {
         cmd.env_remove("LD_LIBRARY_PATH");
-        cmd
     }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
 }
 
 fn write_status(path: &Path, text: &str) {
@@ -133,6 +145,7 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
     super::tor::ensure_runtime(&runtime, &write_both)?;
     let transport =
         super::tor::resolve_transport(&runtime, env::var("OXYD_TOR_TRANSPORT").ok().as_deref())?;
+    #[cfg(unix)]
     let transport_label = transport.label;
     let status_prefix = transport.status_prefix;
     let mut settings = format!(
@@ -293,8 +306,9 @@ pub fn supervise() -> io::Result<Option<i32>> {
     cmd.env_remove("OXYD_PROFILE")
         .env_remove("OXYD_TOR_PORT")
         .env_remove("OXYD_TOR_STATUS")
-        .env("OXYD_SESSION_DIR", &session.0)
-        .env("XDG_CACHE_HOME", session.0.join("cache"))
+        .env("OXYD_SESSION_DIR", &session.0);
+    #[cfg(not(target_os = "windows"))]
+    cmd.env("XDG_CACHE_HOME", session.0.join("cache"))
         .env("XDG_CONFIG_HOME", session.0.join("config"));
     for arg in args {
         if arg == "--private" || arg == "--tor" {
@@ -357,6 +371,7 @@ pub(super) fn temporary() -> io::Result<Session> {
             .unwrap_or_default()
             .as_nanos()
     ));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);

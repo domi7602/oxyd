@@ -51,6 +51,7 @@ fn close_inherited_fds() {
 /// Adblock-Downloader den DevTools-Listen-Socket von CEF und haelt den Port
 /// nach einem Browser-Crash weiter besetzt.
 pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
     let mut cmd = std::process::Command::new(program);
     #[cfg(target_os = "linux")]
     {
@@ -166,12 +167,14 @@ pub fn positional_url(value: &str) -> Option<String> {
     if value.starts_with('-') || value.chars().any(char::is_control) {
         return None;
     }
-    if let Ok(url) = url::Url::parse(value) {
+    let path = std::path::PathBuf::from(value);
+    // On Windows, `url::Url::parse` treats a drive letter (`C:\...`) as a URL scheme.
+    if !path.is_absolute()
+        && let Ok(url) = url::Url::parse(value)
+    {
         return matches!(url.scheme(), "http" | "https" | "file" | "about")
             .then(|| url.to_string());
     }
-
-    let path = std::path::PathBuf::from(value);
     if !path.is_absolute() && !path.exists() {
         return None;
     }
@@ -411,10 +414,11 @@ mod tests {
             positional_url("about:blank"),
             Some("about:blank".to_owned())
         );
-        assert_eq!(
-            positional_url("/tmp/Oxyd Test.html"),
-            Some("file:///tmp/Oxyd%20Test.html".to_owned())
-        );
+        #[cfg(windows)]
+        let (path, expected) = (r"C:\Temp\Oxyd Test.html", "file:///C:/Temp/Oxyd%20Test.html");
+        #[cfg(not(windows))]
+        let (path, expected) = ("/tmp/Oxyd Test.html", "file:///tmp/Oxyd%20Test.html");
+        assert_eq!(positional_url(path), Some(expected.to_owned()));
     }
 
     #[test]

@@ -939,9 +939,13 @@ pub fn configure(cl: &mut CommandLine) {
         .or_else(|| {
             let value =
                 CefString::from(&cl.switch_value(Some(&CefString::from("agent-port")))).to_string();
-            value.parse::<u16>().ok().then_some(value)
+            value.parse::<u16>().is_ok().then_some(value)
         });
     if let Some(port) = port {
+        if port.parse::<u16>().unwrap_or(0) == 0 {
+            eprintln!("Oxyd: Agent-Port 0 ist nicht unterstützt; bitte einen festen Port wählen.");
+            return;
+        }
         cl.append_switch_with_value(
             Some(&CefString::from("remote-debugging-port")),
             Some(&CefString::from(port.as_str())),

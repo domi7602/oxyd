@@ -955,11 +955,15 @@ mod tests {
 
     #[test]
     fn editable_extensions_are_case_insensitive_and_file_only() {
-        assert!(editable_path("file:///tmp/Notiz.MD").is_some());
-        assert!(editable_path("file:///tmp/Notiz.markdown").is_some());
-        assert!(editable_path("file:///tmp/Notiz.txt").is_some());
+        #[cfg(windows)]
+        let base = "file:///C:/Temp";
+        #[cfg(not(windows))]
+        let base = "file:///tmp";
+        assert!(editable_path(&format!("{base}/Notiz.MD")).is_some());
+        assert!(editable_path(&format!("{base}/Notiz.markdown")).is_some());
+        assert!(editable_path(&format!("{base}/Notiz.txt")).is_some());
         assert!(editable_path("https://example.com/Notiz.md").is_none());
-        assert!(editable_path("file:///tmp/video.mp4").is_none());
+        assert!(editable_path(&format!("{base}/video.mp4")).is_none());
     }
 
     #[test]

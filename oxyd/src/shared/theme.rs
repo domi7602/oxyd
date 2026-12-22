@@ -6,12 +6,14 @@
 //!
 //! Erkennung in dieser Reihenfolge:
 //! 1. `OXYD_THEME=light|dark` (explizit, auch zum Testen)
-//! 2. `gsettings get org.gnome.desktop.interface color-scheme`
-//! 3. `~/.config/gtk-{3.0,4.0}/settings.ini`
-//! 4. Dunkel als Default
+//! 2. Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`
+//! 3. Linux/Unix: `gsettings get org.gnome.desktop.interface color-scheme`
+//! 4. Linux/Unix: `~/.config/gtk-{3.0,4.0}/settings.ini`
+//! 5. Dunkel als Default
 
 use cef::{ColorId, ImplWindow, Insets, MenuColorType, Size, Window};
 use std::env;
+#[cfg(not(target_os = "windows"))]
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
@@ -177,6 +179,8 @@ pub fn apply_field_colors(window: &Window, cool: bool) {
         (ColorId::COLOR_FOCUSABLE_BORDER_FOCUSED, accent),
         (ColorId::COLOR_SYS_STATE_FOCUS_RING, accent),
     ] {
+        // CEF enum raw type is `u32` on Linux and `i32` on Windows.
+        #[allow(clippy::unnecessary_cast)]
         window.set_theme_color(id.get_raw() as i32, color);
     }
 }
@@ -227,11 +231,14 @@ fn detect_mode() -> Mode {
     if let Some(mode) = windows_registry_mode() {
         return mode;
     }
-    if let Some(mode) = gsettings_color_scheme() {
-        return mode;
-    }
-    if let Some(mode) = gtk_settings_mode() {
-        return mode;
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Some(mode) = gsettings_color_scheme() {
+            return mode;
+        }
+        if let Some(mode) = gtk_settings_mode() {
+            return mode;
+        }
     }
     Mode::Dark
 }
@@ -273,6 +280,7 @@ fn windows_registry_mode() -> Option<Mode> {
     mode_from_windows_reg_output(&text)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn gsettings_value(key: &str) -> Option<String> {
     let output = super::command("gsettings")
         .args(["get", "org.gnome.desktop.interface", key])
@@ -286,6 +294,7 @@ fn gsettings_value(key: &str) -> Option<String> {
     (!value.is_empty()).then_some(value)
 }
 
+#[cfg(not(target_os = "windows"))]
 fn gsettings_color_scheme() -> Option<Mode> {
     let scheme = gsettings_value("color-scheme")?;
     if scheme.contains("dark") {
@@ -296,6 +305,7 @@ fn gsettings_color_scheme() -> Option<Mode> {
     }
 }
 
+#[cfg(not(target_os = "windows"))]
 fn gtk_settings_mode() -> Option<Mode> {
     let home = PathBuf::from(env::var_os("HOME")?);
     for version in ["gtk-3.0", "gtk-4.0"] {
@@ -309,6 +319,7 @@ fn gtk_settings_mode() -> Option<Mode> {
 }
 
 /// Wertet die `[Settings]`-Zeilen einer GTK-settings.ini aus.
+#[cfg(any(not(target_os = "windows"), test))]
 pub(crate) fn mode_from_gtk_settings(text: &str) -> Option<Mode> {
     let mut prefer_dark = None;
     let mut theme_name: Option<String> = None;
