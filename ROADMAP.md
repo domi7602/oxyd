@@ -120,16 +120,21 @@ Filterwirkung und Ausnahmen.
 den Wechsel ohne Neuladen, Arbeitsbereiche und die Übereinstimmung von
 Desktop- und CLI-Belegen. `tests/adblock.sh` schaltet die Ausnahme im Shield.
 
-Offen für spätere Meilensteine: Ladebalken und aufgewertetes Tabs-Menü.
+Ladebalken in den Tabs und das aufgewertete Tabs-Menü sind ebenfalls umgesetzt.
 
 ## 6 · Qualität und Release
 
-**Status: Release-Vorbereitung abgeschlossen.** Die CI führt Recherche-,
-Extraktions-, Sitzungs-, Desktop- und Werbeblocker-Tests aus. Die lokalen
-Praxisprüfungen umfassen zusätzlich native Wayland-Eingaben für Tab-Wechsel,
-Tab-Verschieben und das Recherche-Kontextmenü. `CHANGELOG.md` und die
-Paketversion sind auf 0.2.0 vorbereitet.
+**Status: 0.2.0 veröffentlicht (2026-12-20).** Die Version steht als Tag
+`v0.2.0` und über den Release-Workflow auf GitHub Releases bereit: `.deb`
+für Ubuntu amd64 sowie Windows-Installer und Portable-ZIP. Die CI führt
+Recherche-, Extraktions-, Sitzungs-, Desktop-, Sicherheits-, Editor- und
+Werbeblocker-Tests aus. Die lokalen Praxisprüfungen umfassten zusätzlich
+native Wayland-Eingaben für Tab-Wechsel, Tab-Verschieben und das
+Recherche-Kontextmenü.
 
-Offen bleiben Commit, Tag und die Veröffentlichung über den Release-Workflow.
-Ein lokaler `.deb`-Bau ist auf dieser CachyOS-Umgebung nicht möglich, weil
-`dpkg-deb` fehlt; der Paketbau läuft in der Ubuntu-CI.
+Nächste Ausbaustufe: Windows-Portierung von der Beta zur stabilen Nutzung.
+Lokale Grün-Prüfung auf einem echten Windows-11-PC (Unit-Tests, Release-Build
+über `scripts/build-win.ps1`, `oxyd-cli`-Smoke-Test und Desktop-Fenster) ist
+bereits erfolgt. Offen sind die weitere Desktop-Alltagsprüfung, der Tor-Modus
+mit `tor.exe` live unter Windows, eine grün durchlaufende Linux-CI auf `main`
+sowie Code-Signing für die Windows-Pakete.

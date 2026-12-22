@@ -50,19 +50,44 @@ Windows-Varianten bereit:
 - **`oxyd_<version>_win64_portable.zip`** – einfach entpacken und `oxyd.exe`
   starten.
 
-> **Hinweis (Beta & SmartScreen):** Die Windows-Builds werden automatisch in
-> der CI erstellt, sind aber aktuell noch nicht manuell auf einem echten
-> Windows-PC getestet und nicht code-signiert. Beim ersten Start kann deshalb
-> eine **Windows SmartScreen**-Warnung erscheinen (*„Weitere Informationen“* →
-> *„Trotzdem ausführen“*). Einige Funktionen sind unter Windows noch in Arbeit
-> (z. B. Dialoge ohne `zenity`, `oxyd-cli`-Steuerung über Loopback-IPC,
-> Systemthema über die Windows-Registry und `tor.exe`).
+> **Hinweis (Beta & SmartScreen):** Die Windows-Builds sind nicht code-signiert.
+> Beim ersten Start kann deshalb eine **Windows SmartScreen**-Warnung erscheinen
+> (*„Weitere Informationen“* → *„Trotzdem ausführen“*). Lokal auf einem
+> Windows-11-PC geprüft sind Build, Unit-Tests, der integrierte Smoke-Test
+> (`oxyd-cli` headless über Loopback-CDP) und Start sowie sauberes Beenden des
+> Desktop-Fensters. Dialoge laufen über PowerShell, das Systemthema über die
+> Registry. Der Tor-Modus mit `tor.exe` ist unter Windows noch nicht live
+> getestet und bleibt Beta.
 
 Die Profildaten liegen unter `%APPDATA%\Oxyd` bzw. `%LOCALAPPDATA%\Oxyd`.
 
-## Setup
+### Selbst bauen (Windows PowerShell)
 
-```sh
+Voraussetzung: Visual Studio Build Tools mit MSVC, CMake und Ninja sowie
+Rust (MSVC-Toolchain). Das Skript sucht CMake/Ninja über `vswhere`, lädt
+CEF bei Bedarf vom Spotify-CDN nach `.cef\`, baut ohne Linux-Features,
+prüft die SHA-256-Hashes im Bundle und kann einen Headless-Smoke-Test
+mit `oxyd-cli` ausführen:
+
+```powershell
+.\scripts\build-win.ps1 -SmokeTest
+# Fertiges Bundle liegt danach in target\bundle\ (oxyd.exe, oxyd_helper.exe, oxyd-cli.exe)
+```
+
+Unit-Tests und Clippy unter Windows ohne die Linux-Default-Features:
+
+```powershell
+cargo test -p oxyd --no-default-features --bin oxyd
+cargo test -p oxyd-cli
+cargo clippy -p oxyd --no-default-features --all-targets -- -D warnings
+cargo clippy -p oxyd-cli --all-targets -- -D warnings
+```
+
+Falls CMake/Ninja nicht schon im `PATH` liegen, hilft vorher das
+`build-win.ps1` (es erweitert den `PATH` im eigenen Prozess) oder das
+manuelle Aufnehmen der CMake-/Ninja-Ordner aus den VS Build Tools.
+
+## Setup (Linux)
 # CEF-Binaries (einmalig, ~250 MB): im cef-rs-Klon
 cargo run -p export-cef-dir -- --force ~/.local/share/cef
 
@@ -462,7 +487,9 @@ Aktiviert wird sie über `OXYD_AGENT_PORT=<port>` oder `--agent-port=<port>`
 (nur im Browser-Prozess, nicht in Renderern). Auf Unix wird daraus ein privater
 Unix-Socket unter `$XDG_RUNTIME_DIR/oxyd/cdp-<port>.sock` (Modus `0600`);
 CEF öffnet selbst keinen TCP-DevTools-Port. Ohne `XDG_RUNTIME_DIR` liegt der
-Socket unter `$HOME/.cache/oxyd/`.
+Socket unter `$HOME/.cache/oxyd/`. Auf Windows gibt es keine Unix-Sockets:
+Dort lauscht CDP auf Loopback-TCP `127.0.0.1:<port>` (nur Agent-Port gesetzt,
+Default ist weiterhin aus). `--agent-port=0` wird abgelehnt.
 
 **Headless ist der Default:** CEF läuft im windowless/OSR-Modus, komplett ohne
 X-Server und ohne Fenster. Er kann nicht ins Panel docken und keinen Fokus
@@ -499,8 +526,11 @@ target/release/oxyd-cli down
 - Der aktuelle Tab wird in `~/.cache/oxyd/cli-state.json` gemerkt; mit
   `--page <id|titel>` wählt man gezielt einen anderen. ID-Präfix oder
   Titel-Teilstring müssen eindeutig sein; eine vollständige ID gewinnt immer.
-- Logs + PIDs: `~/.cache/oxyd/daemon/`. Der CDP-Socket wird beim Start
+- Logs + PIDs: `~/.cache/oxyd/daemon/` (Windows:
+  `%LOCALAPPDATA%\Oxyd\cache\daemon\`, bei eigenem `--port` unter
+  `…\cache\instances\<port>\daemon\`). Der CDP-Socket wird beim Start
   automatisch angelegt; `oxyd-cli status` zeigt den tatsächlichen Pfad.
+  Unter Windows gibt es kein Xvfb/`--xvfb`; `up` startet dort headless.
 - Externe CDP-Werkzeuge müssen auf Unix den Socket direkt verwenden, z. B.
   `curl --unix-socket "$XDG_RUNTIME_DIR/oxyd/cdp-9222.sock" http://oxyd/json/list`.
   Ein TCP-Endpunkt steht dort nicht zur Verfügung.
