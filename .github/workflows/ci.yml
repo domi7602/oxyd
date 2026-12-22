@@ -47,13 +47,12 @@ jobs:
 
       - name: Bauen
         run: |
-          cef_lib_dir=$(find .cef -name libcef.so -printf '%h\n' | head -1)
-          echo "cef_lib_dir=$cef_lib_dir"
-          ls -la .cef "$cef_lib_dir" | head -40
-          export LD_LIBRARY_PATH="$cef_lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo build --release -p oxyd -p oxyd-cli
           cargo test -p oxyd-cli
-          cargo test -v -p oxyd --bin oxyd
+          # cargo test startet Tests im Paketverzeichnis -> absoluter Pfad noetig.
+          cef_lib_dir=$(find "$CEF_PATH" -name libcef.so -printf '%h\n' | head -1)
+          export LD_LIBRARY_PATH="$cef_lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo test -p oxyd --bin oxyd
           cargo clippy -p oxyd --all-targets -- -D warnings
           cargo clippy -p oxyd-cli --all-targets -- -D warnings
 
