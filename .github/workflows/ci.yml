@@ -47,11 +47,13 @@ jobs:
 
       - name: Bauen
         run: |
-          cef_lib_dir=$(find .cef -maxdepth 4 -name libcef.so -printf '%h\n' | head -1)
+          cef_lib_dir=$(find .cef -name libcef.so -printf '%h\n' | head -1)
+          echo "cef_lib_dir=$cef_lib_dir"
+          ls -la .cef "$cef_lib_dir" | head -40
           export LD_LIBRARY_PATH="$cef_lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           cargo build --release -p oxyd -p oxyd-cli
           cargo test -p oxyd-cli
-          cargo test -p oxyd --bin oxyd
+          cargo test -v -p oxyd --bin oxyd
           cargo clippy -p oxyd --all-targets -- -D warnings
           cargo clippy -p oxyd-cli --all-targets -- -D warnings
 
