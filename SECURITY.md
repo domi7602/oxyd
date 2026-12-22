@@ -1,88 +1,89 @@
 # Sicherheit in Oxyd
 
-Dieses Dokument beschreibt das Bedrohungsmodell, die wichtigsten
-Vertrauensgrenzen und die eingebauten Schutzmaßnahmen. Es richtet sich an
-Entwickler, Prüfer und Nutzer, die Oxyd auf einem eigenen Rechner betreiben.
+Dieses Dokument beschreibt das Bedrohungsmodell, die Vertrauensgrenzen und die
+Schutzmaßnahmen von Oxyd auf **Windows x64**.
 
 ## Unterstützte Version
 
 Sicherheitsupdates betreffen den aktuellen Entwicklungsstand (`main`) und die
-jeweils letzte veröffentlichte Version. Oxyd ist ein junger Browser; die
-CEF-/Chromium-Laufzeit wird über die Release-Pakete und den lokalen Updater
-aktualisiert.
+letzte veröffentlichte Windows-Version. Die CEF-/Chromium-Laufzeit wird über
+neue Release-Pakete (Installer oder Portable-ZIP) aktualisiert.
 
 ## Bedrohungsmodell
 
-Oxyd schützt **Webseiten davor, auf lokale Daten oder Funktionen zuzugreifen**,
-und trennt normale, private und Tor-Sitzungen voneinander. Es schützt **nicht**
-vor einem Angreifer, der bereits als derselbe Benutzer auf dem Rechner läuft
-oder den Browserprozess selbst kontrolliert.
+Oxyd schützt **Webseiten davor, auf lokale Daten oder interne Funktionen
+zuzugreifen**, und trennt normale, benannte, private und Tor-Sitzungen
+voneinander. Es schützt **nicht** vor einem Angreifer, der bereits als derselbe
+Windows-Benutzer auf dem Rechner Code ausführt.
 
 | Bereich | Vertrauenswürdig? | Grenze |
 |---|---|---|
-| Webseiten (HTTP/HTTPS, auch in Tabs, Pop-ups, iframes) | nein | Renderer-Sandbox, Same-Origin-Policy, CEF-Netzwerkschicht, interner Navigationsfilter |
-| Interne Seiten (`oxyd://…`, Tab-Leiste, Stern, Startseite) | ja | werden nur lokal als `data:`-URLs geladen, kein Remote-Inhalt, CSP `default-src 'none'` |
-| Agent-Steuerung (`OXYD_AGENT_PORT`, `--agent-port`) | aus, explizit einzuschalten | privater Unix-Socket (`0600`) auf Unix; Loopback-CDP nur im Nicht-Unix-Fallback |
-| Lokaler Benutzeraccount / andere Prozesse derselben UID | nein | kein Schutzziel: gleiche Rechte wie Oxyd selbst |
-| Heruntergeladene Filterlisten, Webseiteninhalte | nein | werden geparst, aber nie ausgeführt |
-| Installierte Mods / BetterDiscord-Importe | ja (explizite Installation) | dürfen CSS in passende Webseiten einschleusen, aber kein JavaScript in interne Seiten |
-| Update-Quellen (Spotify-CDN für CEF, Ubuntu-Archive für Tor, Filter-URLs) | eingeschränkt | HTTPS, Größen-/Prüfsummenprüfung, Tests vor Aktivierung |
+| Webseiten (HTTP/HTTPS, Tabs, Pop-ups, iframes) | nein | Same-Origin-Policy, CEF-Netzwerkschicht, interner Navigationsfilter. **Renderer-Sandbox derzeit deaktiviert** (siehe unten). |
+| Interne Seiten (`oxyd://…`, Tab-Leiste, Startseite, Editor) | ja | lokal eingebettete `data:`-Seiten, kein Remote-HTML, CSP `default-src 'none'`, Aktions-Token und Geste |
+| Agent-Steuerung (`OXYD_AGENT_PORT`, `--agent-port`) | aus, explizit einzuschalten | Loopback-TCP `127.0.0.1:<port>`; volle Kontrolle für jeden lokalen Prozess |
+| Lokaler Windows-Benutzeraccount / gleichberechtigte Prozesse | nein (außerhalb des Schutzziels) | gleiche Rechte und ACL-Rechte wie Oxyd selbst |
+| Filterlisten und Mod-Inhalte | geparst, nicht als Browser-JS ausgeführt | Filterregeln werden nur ausgewertet; Mod-CSS wirkt auf passende Webseiten |
 
-## Schutzmaßnahmen
+## Schutzmaßnahmen und bekannte Lücken
 
-### Prozesse und Sandbox
+### Prozesse und Renderer-Sandbox
 
-- Die CEF-Sandbox ist standardmäßig aktiv (`feature = "sandbox"`); Oxyd startet
-  weder sich selbst noch Kindprozesse mit `--no-sandbox`.
-- Das Paket installiert `chrome-sandbox` als setuid-Helfer (Modus 4755). Der
-  lokale Updater ersetzt diesen Helfer nie durch heruntergeladene Dateien,
-  sondern verlinkt weiterhin auf den bestehenden Helfer.
+- **Bekannte Sicherheitsgrenze (wichtig):** Oxyd läuft unter Windows derzeit mit
+  deaktivierter CEF-Sandbox (`Settings.no_sandbox = 1`, CEF-Kinder tragen
+  `--no-sandbox`). Es besteht **nicht** der Schutz der Chromium-Renderer-Sandbox
+  gegen Speicherkorruptions-Exploits in Webinhalten. Das entspricht dem
+  Risiko-Niveau eines Chromium-Builds ohne Sandbox und ist eine der offenen
+  Punkte vor einem stabilen Windows-Release. Same-Origin-Policy und die
+  Netzwerk-/Navigationssperren von Oxyd wirken davon unabhängig weiter.
 - Private Fenster und Tor-Sitzungen laufen in eigenen Prozessen mit eigenem
-  temporären Profil, Cache und eigenen Einstellungen. Das temporäre
-  Sitzungsverzeichnis wird mit Modus 0700 angelegt und beim Beenden entfernt.
-- Oxyd startet externe Helfer (`curl`, `zenity`, `tar`, `tor`, `xdg-open`,
-  `gsettings`, PowerShell, Explorer) ohne geerbte Browser-Deskriptoren. Dadurch
-  bleiben insbesondere DevTools-Sockets nach einem Absturz nicht in
-  Kindprozessen hängen.
+  temporären Profil und eigenem Sitzungsverzeichnis unter `%TEMP%`. Beim
+  regulären Ende wird das Verzeichnis entfernt (mehrere Aufräumversuche).
+  - *Grenze:* Wird der übergeordnete Supervisor-Prozess gewaltsam abgebrochen,
+    kann das Browser-Kind unter Windows verwaist weiterlaufen; das
+    temporäre Profil wird dann beim nächsten System-Neustart bzw. manuell
+    aufgeräumt, nicht sofort.
+- Externe Helfer (`curl.exe` für Filterlisten, `powershell.exe` für Dialoge,
+  `reg.exe` für das Systemtheme, `tor.exe`) starten ohne Konsolenfenster
+  (`CREATE_NO_WINDOW`). `oxyd-cli` startet den Browser mit expliziter
+  Win32-Handle-Liste (`PROC_THREAD_ATTRIBUTE_HANDLE_LIST`): An den
+  Browserprozess werden nur dessen STDIO-Handles vererbt, keine fremden
+  Pipe- oder Listen-Handles.
 
 ### Agent-Steuerung und CDP
 
-- Die Agent-Steuerung ist im normalen Desktop-Start **aus**. Sie wird nur über
-  `OXYD_AGENT_PORT=<port>` oder `--agent-port=<port>` aktiviert.
-- Auf Unix lauscht der CDP-Endpunkt **nicht** auf TCP. CEF wird ohne
-  `--remote-debugging-port` gestartet; ein interner HTTP-/WebSocket-Proxy nutzt
-  die in-process DevTools-API von CEF und horcht nur auf
-  `$XDG_RUNTIME_DIR/oxyd/cdp-<port>.sock` (ohne `XDG_RUNTIME_DIR` unter
-  `$HOME/.cache/oxyd`). Das Verzeichnis ist `0700`, der Socket `0600`.
-- Native CEF-Switches `--remote-debugging-port` und `--remote-debugging-pipe`
-  werden auf Unix entfernt, damit kein ungeschütztes TCP-Backend entsteht.
-- Webinhalt kann den Socket nicht erreichen. Weder `fetch` noch WebSocket-Verbindungen
-  zu einer lokalen Adresse führen zum CDP-Endpunkt.
-- **Wichtig:** `0600` schützt andere Benutzerkonten, aber nicht Prozesse mit
-  derselben UID. Wer den Agent-Socket aktiviert, gibt jedem lokalen Prozess
-  desselben Benutzers Vollkontrolle über das laufende Profil. Auf gemeinsam
-  genutzten Rechnern bleibt der Agent-Modus daher ein bewusst gewährter
-  Vollzugriff.
-- Der Nicht-Unix-Fallback (insbesondere Windows Beta) verwendet weiterhin den
-  Loopback-CDP-Port und ist damit nicht auf dem Niveau des Unix-Sockets.
+- Die Agent-Steuerung ist im normalen Desktop-Start **aus**. Sie wird über
+  `OXYD_AGENT_PORT=<port>` oder `--agent-port=<port>` aktiviert; Port `0` wird
+  abgelehnt. Wer direkt native CEF-Switches wie `--remote-debugging-port`
+  an `oxyd.exe` übergibt, kann CDP ebenfalls aktivieren.
+- CDP lauscht unter Windows auf Loopback-TCP `127.0.0.1:<port>` (CEFs eigener
+  DevTools-Server). Es gibt keinen Unix-Socket und keine Socket-ACL: Jeder
+  Prozess des lokalen Rechners, der den Port erreicht, hat Vollkontrolle über
+  die offenen Tabs und Profile. Den Agent-Modus daher wie einen Debug-Zugang
+  behandeln.
+- **Schutz gegen Webinhalte (durch `tests/security.py` getestet):**
+  - Webseiten können keine WebSocket-Verbindung zum CDP-Endpunkt aufbauen
+    (CEFs DevTools-Server weist fremde `Origin`-Header ab).
+  - `fetch` von einer Webseite auf `/json/version` wird durch CORS blockiert.
+  - `GET` und `POST` auf `/json/new` werden mit HTTP 405 abgelehnt; `PUT`
+    aus einer Webseite scheitert am CORS-Preflight (kein CSRF-Tab-Start).
+  - Aus Webinhalten ausgelöste Navigationen zu `oxyd-ui:`-Aktions-URLs werden
+    verworfen.
 
 ### Interne Seiten und Nachrichtenkanäle
 
-- Interne Seiten werden als eingebettete `data:`-URLs geladen. Die
-  Content-Security-Policy verbietet standardmäßig alle Ressourcen
-  (`default-src 'none'`), erlaubt nur Inline-Skript/Stylesheet und
-  `data:`-Bilder; Formulare und Basis-URLs sind gesperrt.
-- Interne Aktionen (`oxyd-ui:`) benötigen einen pro Prozess zufälligen
-  `ACTION_KEY`, eine echte Benutzer-Geste (`gesture != 0`) und müssen aus dem
-  Hauptframe einer passenden internen Seite stammen. Webseiten können solche
-  Aktionen daher weder per Link noch per Skript auslösen.
+- Interne Seiten werden lokal als eingebettete `data:`-URLs geladen. Die
+  Content-Security-Policy verbietet externe Ressourcen
+  (`default-src 'none'`) und schränkt Formulare sowie Basis-URLs ein.
+- Interne Aktionen (`oxyd-ui:`) benötigen einen zufälligen pro Prozess
+  erzeugten `ACTION_KEY`, eine echte Benutzer-Geste (`gesture != 0`), den
+  Hauptframe und eine passende interne Absenderseite. Vor Ausführung auf dem
+  UI-Thread prüft Oxyd Browser-ID und aktuelle URL erneut.
 - Der Editor-Message-Router akzeptiert nur Anfragen aus dem Hauptframe einer
-  Editor-URL, deren Token zur Anfrage und zur geöffneten Dokumentinstanz passt.
-  Webseiten haben keinen Zugriff auf diesen Kanal.
+  Editor-URL mit passendem Dokument-Token.
 
 ### Privatsphäre und Tor
 
-- Private und Tor-Sitzungen verwenden getrennte Profile und Prozesse.
+- Private und Tor-Sitzungen verwenden getrennte Prozesse und Profile.
   Sitzungscookies werden nur gespeichert, wenn die Option ausdrücklich
   aktiviert ist; für private Sitzungen ist sie wirkungslos.
 - Der Tor-Modus erzwingt einen SOCKS5-Proxy ohne direkten Fallback, löst DNS
@@ -91,92 +92,72 @@ oder den Browserprozess selbst kontrolliert.
   die Zeitzone auf UTC. Schlägt die WebRTC-Einschränkung fehl, beendet Oxyd
   den Start.
 - Der eingebaute Werbeblocker ist im Tor-Modus aus, um zusätzliche
-  Erkennungsflächen zu vermeiden.
-- `.onion`-Adressen werden außerhalb des Tor-Modus blockiert. Im Tor-Modus
-  werden keine privaten, lokalen oder Datei-URLs über den Schutzmechanismus
-  hinaus freigegeben.
-- **Grenze:** Oxyd ist kein vollständiger Tor-Browser-Fingerprintschutz. Die
-  genauen Einschränkungen und Voraussetzungen stehen in der README.
+  Erkennungsflächen zu vermeiden. Private Seiten-Ausnahmen werden nicht in
+  `allow.txt` gespeichert.
+- `.onion`-Adressen werden außerhalb des Tor-Modus blockiert (`tests/sessions.py`).
+- **Grenze:** Oxyd ist kein Tor Browser und bietet keinen vollständigen
+  Fingerprint-Schutz. Unter Windows muss `tor.exe` separat bereitgestellt
+  werden (`%LOCALAPPDATA%\Oxyd\runtime` bzw. `OXYD_TOR_RUNTIME` oder `PATH`);
+  der Tor-Modus ist dort weiterhin Beta.
 
 ### Editor
 
-- Der integrierte Editor öffnet ausschließlich Dateien, die der Benutzer
-  ausdrücklich öffnet (Kommandozeile, Dateimanager, Adressleiste) und speichert
-  nur an den Pfad, der dem Dokument zugeordnet ist bzw. über den nativen
-  Speichern-Dialog gewählt wurde.
-- Dateien werden als UTF-8 bis 16 MiB gelesen; fehlerhafte Kodierungen sperren
-  das Überschreiben. Das Speichern erfolgt atomar über eine eindeutige
-  Temp-Datei (`create_new`), `fsync` und `rename`, erhält bestehende
-  Dateirechte und prüft vorher, ob die Datei außerhalb von Oxyd verändert wurde.
+- Der Editor öffnet nur lokal übergeben Dateien und speichert nur an den
+  zugeordneten Pfad bzw. den im Windows-Speichern-Dialog gewählten Pfad.
+- Dateien werden als UTF-8 bis 16 MiB gelesen; ungültige Kodierungen und
+  größere Dateien werden nicht überschrieben. Das Speichern erfolgt atomar über
+  eine Temp-Datei, `fsync` und `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`.
+- Vor dem Überschreiben prüft Oxyd, ob sich die Datei außerhalb verändert hat.
+  Auf Windows werden der Read-Only-Zustand der alten Datei übernommen und die
+  Rechte (ACL) der neuen Temp-Datei aus dem Zielverzeichnis vererbt.
 
 ### Zustandsdateien und Dateisystem
 
-- Browser-Zustand (Sitzung, Verlauf, Lesezeichen, Ordner, Favicons,
-  Einstellungen, Zoom, Bibliothek, Mod-Zustand) wird über einen zentralen
-  `atomic_write`-Helfer geschrieben: neue Temp-Datei mit `O_EXCL`/`create_new`
-  im Zielverzeichnis, Modus `0600` (Unix), `fsync`, anschließender `rename`.
-  Vorhandene Temp-Pfade werden nicht wiederverwendet; ein Symlink am Zielpfad
-  wird ersetzt, nicht befolgt.
-- Zustandsdateien werden vor dem Einlesen größenbegrenzt (`read_bounded`):
-  Einstellungen/Fenster 64 KiB, Mod-Zustand 256 KiB, Session 2 MiB,
-  Verlauf/Favicons 8 MiB, Lesezeichen/Bibliothek 16 MiB, Mod-Manifest und
-  Mod-CSS 256 KiB. Übergroße oder beschädigte Dateien werden verworfen bzw.
-  als Fehler gemeldet, nie unbegrenzt in den Speicher geladen.
-- Datenverzeichnisse für Profile und temporäre Sitzungen werden mit Modus
-  `0700` angelegt. Sitzungsdateien enthalten nur HTTP(S)-URLs ohne
-  Zugangsdaten, keine privaten/Tor-Fenster und keine lokalen Pfade.
+- Browser-Zustand wird über `atomic_write` geschrieben: neue Temp-Datei mit
+  `create_new` im Zielverzeichnis, `sync_all`, `rename`. Ein Symlink am
+  Zielpfad wird durch die neue Datei ersetzt, nicht befolgt.
+- Zugriffsschutz unter Windows: Zustandsdateien liegen unter
+  `%APPDATA%\Oxyd` (Verlauf, Lesezeichen, Einstellungen, Bibliothek) und
+  `%LOCALAPPDATA%\Oxyd` (CEF-Profile, Filter, Mods). Die ACLs dieser
+  benutzereigenen Profilordner schützen sie vor anderen Benutzerkonten; ein
+  Linux-artiges `0600` existiert unter Windows nicht. Andere Prozesse des
+  **gleichen** Benutzers können die Dateien weiterhin lesen.
+- Zustandsdateien werden größenbegrenzt (`read_bounded`) gelesen; übergroße
+  oder kaputte Dateien führen zu sicheren Defaults bzw. Fehlermeldungen.
 - Mod-Wallpaper werden nur akzeptiert, wenn der kanonische Pfad innerhalb des
-  jeweiligen Mod-Ordners liegt. Symlinks, die aus dem Mod-Ordner
-  herausführen, werden abgelehnt; Mod-Ordner selbst müssen echte
-  Verzeichnisse sein.
-
-### Mods und Web-Modding
-
-- Mods sind lokale, vom Benutzer installierte Inhalte. `manifest.json` wird
-  größenbegrenzt gelesen; Pfade werden auf relative, sichere Bestandteile
-  geprüft.
-- `page_styles` injiziert vom Benutzer aktivierte CSS-Dateien in passende
-  Webseiten. Das ist beabsichtigtes Web-Modding und kann Netzwerkanfragen der
-  jeweiligen Seite beeinflussen; installierte Mods sollten deshalb aus
-  vertrauenswürdigen Quellen stammen.
-- Der BetterDiscord-Import entfernt externe `@import`-URLs und übernimmt die
-  Datei als lokalen Mod mit Theme-Farben und angepasstem CSS.
+  Mod-Ordners liegt; aus dem Ordner führende Symlinks werden abgelehnt.
 
 ### Updates und Lieferkette
 
-- Tor, Snowflake und libevent werden aus Ubuntu-Paketmetadaten bezogen, gegen
-  die dort angegebene SHA-256 geprüft, vor der Aktivierung getestet und nur
-  nach erfolgreichem Test ausgetauscht.
-- CEF wird über HTTPS vom offiziellen Spotify-Buildindex geladen und gegen
-  Größe und SHA-1 aus demselben Index geprüft. Das Archiv wird mit
-  `tarfile`-Filter `data` entpackt; `chrome-sandbox` und `oxyd.exe` werden nicht
-  aus dem Archiv übernommen. Neue Laufzeiten werden erst nach erfolgreichen
-  Tests (`tests/sessions.py`, `tests/desktop.sh`) über den `cef-current`-Symlink
-  aktiviert.
-- Filterlisten werden ausschließlich per HTTPS geladen, auf Mindestgröße und
-  Inhalt validiert und atomar ersetzt.
-- **Restrisiko:** CEF-Builds von Spotify sind nicht kryptografisch signiert;
-  die Integritätsprüfung ist an TLS und den Buildindex gebunden. Eine
-  Kompromittierung des CDN oder ein TLS-Angriff mit vertrauenswürdigem
-  Zertifikat ist nicht ausgeschlossen. Künftige Härtung: Pinning von
-  SHA-256-Werten bekannter CEF-Versionen und signierte Release-Artefakte.
+- Windows-Pakete werden in GitHub Actions gebaut (`release.yml`) und enthalten
+  `oxyd.exe`, `oxyd_helper.exe`, `oxyd-cli.exe` sowie die CEF-Laufzeitdateien
+  (ohne ungenutzte `bootstrap.exe`/`bootstrapc.exe`). Installer und Portable
+  sind aktuell **nicht code-signiert** (SmartScreen-Warnung beim ersten Start).
+- Beim lokalen Build (`scripts/build-win.ps1`) und im Release-Workflow lädt
+  der Build CEF exakt in der Version aus `oxyd/Cargo.toml` per HTTPS vom
+  Spotify-CDN und prüft SHA-1 und Größe gegen `index.json`.
+- Filterlisten lädt der Browser selbst per HTTPS (`curl.exe` mit
+  `--proto =https`) im Hintergrund nach; Listen werden auf Inhalt validiert und
+  über eine Temp-Datei ersetzt. Im Offline-Testbetrieb nutzen Tests lokale
+  Platzhalterdateien und rufen nichts aus dem Netz.
+- **Restrisiko:** SHA-1 und Größe stammen aus demselben HTTPS-Index wie der
+  Download. Kompromittierung des CDNs oder ein TLS-Angriff mit gültigem
+  Zertifikat sind nicht ausgeschlossen; außerdem sind die Windows-Pakete
+  wegen fehlender Code-Signierung nicht kryptografisch dem Herausgeber zugeordnet.
 
-## Bekannte Grenzen
+## Bekannte Grenzen (Zusammenfassung)
 
-- Schwachstellen in CEF/Chromium werden mit der Laufzeit übernommen; Oxyd
-  ersetzt keine Chromium-Sicherheitsupdates.
-- Same-User-Angreifer (Schadsoftware im Benutzerkonto, manipulierte
-  `PATH`-Einträge, kompromittierte Mods) liegen außerhalb des Schutzziels.
-- Der Agent-Modus ist eine absichtliche lokale Vollkontrolle und muss wie ein
-  Debug-Zugang behandelt werden.
-- Der Tor-Modus schützt die Netzwerkroute, aber nicht vor vollständigem
-  Browser-Fingerprinting.
+- **Keine Renderer-Sandbox auf Windows** (siehe oben) — die wichtigste offene
+  Härtungsaufgabe.
+- Kein Code-Signing der Windows-Installer; Chromium-Sicherheitslücken bleiben
+  bis zum nächsten Oxyd-Release im Browser.
+- Gleichberechtigte lokale Prozesse (Schadsoftware im Benutzerkonto,
+  manipulierte `PATH`-Einträge) liegen außerhalb des Schutzziels.
+- Der Agent-Modus öffnet CDP auf Loopback ohne Socket-ACL.
 
 ## Sicherheitslücken melden
 
 Bitte Sicherheitslücken **nicht** als öffentliches Issue melden, sondern über
 GitHubs vertrauliche Sicherheitsmeldung („Report a vulnerability“) im
-Repository `domi7602/oxyd`. Bitte beschreibe Version, Betriebssystem,
-Reproduktionsschritte und mögliche Auswirkungen. Eine Bestätigung und
-Einschätzung erfolgt so schnell wie möglich; Fixes werden nach Absprache
-veröffentlicht.
+Repository `domi7602/oxyd`. Bitte Version, Windows-Version,
+Reproduktionsschritte und Auswirkungen beschreiben.

@@ -2,10 +2,7 @@
 name = "oxyd"
 edition = "2024"
 publish = false
-description = "Ein eigener Chromium-Browser in Rust (Linux, CEF)"
-
-[lib]
-crate-type = ["cdylib"]
+description = "Ein eigener Chromium-Browser für Windows x64 (Rust, CEF)"
 
 [[bin]]
 name = "oxyd"
@@ -15,34 +12,14 @@ path = "src/main.rs"
 name = "oxyd_helper"
 path = "src/bin/oxyd_helper.rs"
 
-[features]
-default = ["sandbox", "linux-x11"]
-sandbox = ["cef/sandbox"]
-linux-x11 = ["x11-dl"]
-
-[package.metadata.cef.bundle]
-helper_name = "oxyd_helper"
-resources_path = "resources"
-
 [dependencies]
 url = "2"
 adblock = { version = "0.13.7", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
-base64 = "0.23"
-cef = { version = "158.1.1+158.0.7", features = ["build-util"] }
-
-[target.'cfg(unix)'.dependencies]
-sha1 = "0.10"
-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-libc = "0.2"
-x11-dl = { version = "2", optional = true }
-
-[target.'cfg(target_os = "windows")'.dependencies]
+cef = { version = "158.1.1+158.0.7" }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging"] }
 
-[target.'cfg(target_os = "windows")'.build-dependencies]
+[build-dependencies]
 winres = "0.1"

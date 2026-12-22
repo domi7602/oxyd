@@ -1,17 +1,14 @@
 //! oxyd-cli -- CDP-Kommandozeile fuer den oxyd-Browser.
 //!
-//! Der Browser stellt den DevTools-Endpunkt auf Unix als privaten 0600-Socket
-//! bereit (auf anderen Systemen weiterhin als Loopback-Port). Dieses Tool kapselt
+//! Der Browser stellt den DevTools-Endpunkt unter Windows als Loopback-TCP auf
+//! 127.0.0.1:<port> bereit. Dieses Tool kapselt
 //! die DevTools-Protokoll-Websocket-Verbindung in einfache Shell-Befehle: Tabs
 //! oeffnen, navigieren, lesen, klicken, tippen, Screenshots. Damit kann ein Agent
 //! den Browser ohne zusaetzliche Browser-Use-Werkzeuge bedienen.
 
 use std::collections::HashSet;
-use std::io::{Read, Write};
-#[cfg(not(unix))]
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-#[cfg(unix)]
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -19,7 +16,6 @@ use std::time::{Duration, Instant};
 use base64::Engine as _;
 use serde_json::{Value, json};
 use tungstenite::Message;
-#[cfg(not(unix))]
 use tungstenite::stream::MaybeTlsStream;
 
 mod evidence;
@@ -29,41 +25,106 @@ mod web;
 static INSTANCE_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
 static JSON_ERRORS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 const DEFAULT_PORT: u16 = 9222;
-#[cfg(not(target_os = "windows"))]
-const DEFAULT_DISPLAY: &str = ":99";
 const DEFAULT_SCREEN: &str = "1280x800x24";
 const LOAD_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_POLL: Duration = Duration::from_millis(500);
 
-#[cfg(unix)]
-type CdpSocket = UnixStream;
-#[cfg(not(unix))]
 type CdpSocket = MaybeTlsStream<TcpStream>;
 
-#[cfg(unix)]
-fn cdp_socket_path(port: u16) -> PathBuf {
-    if let Some(path) = std::env::var_os("OXYD_AGENT_SOCKET").filter(|value| !value.is_empty()) {
-        return PathBuf::from(path);
-    }
-    let base = std::env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".cache"))
-                .unwrap_or_else(std::env::temp_dir)
-        });
-    base.join("oxyd").join(format!("cdp-{port}.sock"))
-}
-
-#[cfg(unix)]
-fn cdp_endpoint(port: u16) -> String {
-    format!("unix:{}", cdp_socket_path(port).display())
-}
-
-#[cfg(not(unix))]
 fn cdp_endpoint(port: u16) -> String {
     format!("127.0.0.1:{port}")
+}
+
+fn read_tor_reply(reader: &mut BufReader<TcpStream>) -> Result<String, String> {
+    let mut out = String::new();
+    let mut in_data = false;
+    loop {
+        let mut line = String::new();
+        let n = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("Tor-Control lesen: {e}"))?;
+        if n == 0 {
+            return Err("Tor-Control-Verbindung geschlossen".into());
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if in_data {
+            if trimmed == "." {
+                in_data = false;
+            }
+            continue;
+        }
+        out.push_str(trimmed);
+        out.push('\n');
+        let bytes = trimmed.as_bytes();
+        if bytes.len() < 4 || bytes[3] == b' ' {
+            return Ok(out);
+        }
+        if bytes[3] == b'+' {
+            in_data = true;
+        }
+    }
+}
+
+fn tor_getinfo(reader: &mut BufReader<TcpStream>, stream: &mut TcpStream, key: &str) -> Result<String, String> {
+    let cmd = format!("GETINFO {key}\r\n");
+    stream
+        .write_all(cmd.as_bytes())
+        .map_err(|e| format!("Tor-Control schreiben: {e}"))?;
+    let reply = read_tor_reply(reader)?;
+    let prefix = format!("250-{key}=");
+    reply
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix).map(str::to_owned))
+        .ok_or_else(|| format!("Unerwartete Tor-Antwort auf GETINFO {key}: {reply}"))
+}
+
+fn tor_control_request(action: &str) -> Result<(), String> {
+    let session_dir = std::fs::read_to_string(daemon_dir().join("tor-status.session"))
+        .map_err(|_| "Keine Tor-Control-Sitzung auf diesem Port".to_owned())?;
+    let session_dir = PathBuf::from(session_dir.trim());
+    let port_text = std::fs::read_to_string(session_dir.join("control_port"))
+        .map_err(|e| format!("Tor-Control-Portdatei: {e}"))?;
+    let ctrl_port: u16 = port_text
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("PORT=")?.rsplit_once(':').map(|(_, p)| p.trim()))
+        .and_then(|p| p.parse().ok())
+        .ok_or("Tor-Control-Port ungültig")?;
+    let cookie = std::fs::read(session_dir.join("control_auth_cookie"))
+        .map_err(|e| format!("Tor-Control-Cookie: {e}"))?;
+    let hex: String = cookie.iter().map(|b| format!("{b:02x}")).collect();
+    let mut stream = TcpStream::connect(("127.0.0.1", ctrl_port))
+        .map_err(|e| format!("Tor-Control nicht erreichbar: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(
+        stream.try_clone().map_err(|e| format!("Tor-Control: {e}"))?,
+    );
+    stream
+        .write_all(format!("AUTHENTICATE {hex}\r\n").as_bytes())
+        .map_err(|e| format!("Tor-Control schreiben: {e}"))?;
+    let auth = read_tor_reply(&mut reader)?;
+    if !auth.starts_with("250") {
+        return Err(format!("Tor-Control-Auth fehlgeschlagen: {}", auth.trim()));
+    }
+    if action == "newnym" {
+        stream
+            .write_all(b"SIGNAL NEWNYM\r\n")
+            .map_err(|e| format!("Tor-Control schreiben: {e}"))?;
+        let reply = read_tor_reply(&mut reader)?;
+        if !reply.starts_with("250") {
+            return Err(reply.trim().to_owned());
+        }
+        println!("ok");
+    } else {
+        let version = tor_getinfo(&mut reader, &mut stream, "version")?;
+        let bootstrap = tor_getinfo(&mut reader, &mut stream, "status/bootstrap-phase")?;
+        let percent = bootstrap
+            .split("PROGRESS=")
+            .nth(1)
+            .and_then(|rest| rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse::<u8>().ok());
+        println!("{}", json!({"ok": true, "version": version, "bootstrap_phase": bootstrap, "bootstrap_percent": percent}));
+    }
+    Ok(())
 }
 
 fn main() {
@@ -160,36 +221,7 @@ fn run() -> Result<(), String> {
             {
                 return Err(format!("Kein laufender Daemon auf Port {port}"));
             }
-            #[cfg(unix)]
-            {
-                use std::io::{Read, Write};
-                use std::os::unix::net::UnixStream;
-                let session_dir =
-                    std::fs::read_to_string(daemon_dir().join("tor-status.session"))
-                        .map_err(|_| "Keine Tor-Control-Sitzung auf diesem Port")?;
-                let sock = PathBuf::from(session_dir.trim()).join("tor-control.sock");
-                let mut stream = UnixStream::connect(&sock)
-                    .map_err(|e| format!("Tor-Control-Socket nicht erreichbar: {e}"))?;
-                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-                stream
-                    .write_all(format!("{}\n", args[0]).as_bytes())
-                    .map_err(|e| format!("Tor-Control-Fehler: {e}"))?;
-                let mut resp = String::new();
-                stream
-                    .read_to_string(&mut resp)
-                    .map_err(|e| format!("Tor-Control-Antwort fehlt: {e}"))?;
-                let resp = resp.trim_end();
-                if args[0] == "newnym" && resp != "ok" {
-                    return Err(resp.to_owned());
-                }
-                println!("{resp}");
-                Ok(())
-            }
-            #[cfg(not(unix))]
-            {
-                Err("Tor-Control wird aktuell nur unter Unix unterstützt".into())
-            }
+            tor_control_request(&args[0])
         }
         "down" => {
             no_positional(&args, "down")?;
@@ -286,29 +318,9 @@ fn no_positional(args: &[String], command: &str) -> Result<(), String> {
 }
 
 // ---------------------------------------------------------------------------
-// HTTP (privater Unix-Socket auf Unix, Loopback-Fallback auf anderen Systemen)
+// HTTP (Loopback-CDP auf 127.0.0.1 bzw. [::1])
 // ---------------------------------------------------------------------------
 
-#[cfg(unix)]
-fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
-    let socket = cdp_socket_path(port);
-    http_unix(&socket, method, path)
-}
-
-#[cfg(unix)]
-fn http_unix(socket: &Path, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|error| format!("CDP-Socket {} nicht erreichbar ({error})", socket.display()))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let request = format!("{method} {path} HTTP/1.1\r\nHost: oxyd\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .map_err(|e| format!("HTTP-Schreiben fehlgeschlagen: {e}"))?;
-    read_http_response(&mut stream)
-}
-
-#[cfg(not(unix))]
 fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
     let mut failures = Vec::new();
     for host in ["127.0.0.1", "[::1]"] {
@@ -323,7 +335,6 @@ fn http(port: u16, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
     ))
 }
 
-#[cfg(not(unix))]
 fn http_at(port: u16, host: &str, method: &str, path: &str) -> Result<(u16, Vec<u8>), String> {
     let addr = format!("{host}:{port}")
         .to_socket_addrs()
@@ -494,15 +505,10 @@ fn normalize_url(input: &str) -> String {
 // ---------------------------------------------------------------------------
 
 fn cache_dir() -> PathBuf {
-    #[cfg(target_os = "windows")]
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("USERPROFILE"))
         .map(|d| PathBuf::from(d).join("Oxyd").join("cache"))
         .unwrap_or_else(|| std::env::temp_dir().join("oxyd-cache"));
-    #[cfg(not(target_os = "windows"))]
-    let base = std::env::var("HOME")
-        .map(|h| PathBuf::from(h).join(".cache/oxyd"))
-        .unwrap_or_else(|_| PathBuf::from("/tmp/oxyd-cache"));
     match INSTANCE_PORT.get().copied().unwrap_or(DEFAULT_PORT) {
         DEFAULT_PORT => base,
         port => base.join("instances").join(port.to_string()),
@@ -533,21 +539,11 @@ fn headless_control_socket() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-#[cfg(not(any(unix, windows)))]
-fn new_tab_via_control(_port: u16, _socket: &Path) -> Result<Value, String> {
-    Err("Steuer-Socket wird auf diesem System nicht unterstuetzt".into())
-}
-
-#[cfg(any(unix, windows))]
 fn new_tab_via_control(port: u16, socket: &Path) -> Result<Value, String> {
     let before: HashSet<String> = page_targets(port)?
         .into_iter()
         .filter_map(|t| t.get("id").and_then(|id| id.as_str()).map(str::to_owned))
         .collect();
-    #[cfg(unix)]
-    let mut stream = UnixStream::connect(socket)
-        .map_err(|e| format!("Steuer-Socket {}: {e}", socket.display()))?;
-    #[cfg(windows)]
     let mut stream = {
         let raw = std::fs::read_to_string(socket)
             .map_err(|e| format!("Steuer-Portdatei {}: {e}", socket.display()))?;
@@ -687,34 +683,15 @@ struct Cdp {
     events: Vec<Value>,
 }
 
-#[cfg(unix)]
-fn connect_ws(port: u16, url: &str) -> Result<tungstenite::WebSocket<UnixStream>, String> {
-    let path = url.strip_prefix("ws://oxyd").unwrap_or(url);
-    let stream = UnixStream::connect(cdp_socket_path(port))
-        .map_err(|error| format!("CDP-Socket nicht erreichbar ({error})"))?;
-    let _ = stream.set_read_timeout(Some(READ_POLL));
-    let (websocket, _) = tungstenite::client(format!("ws://oxyd{path}"), stream)
-        .map_err(|error| format!("WebSocket-Verbindung fehlgeschlagen: {error}"))?;
-    Ok(websocket)
-}
-
-#[cfg(not(unix))]
 fn connect_ws(
-    port: u16,
+    _port: u16,
     url: &str,
 ) -> Result<tungstenite::WebSocket<MaybeTlsStream<TcpStream>>, String> {
-    let _ = port;
     let (websocket, _) = tungstenite::connect(url)
         .map_err(|error| format!("WebSocket-Verbindung fehlgeschlagen: {error}"))?;
     Ok(websocket)
 }
 
-#[cfg(unix)]
-fn set_read_timeout(stream: &mut CdpSocket, timeout: Option<Duration>) {
-    let _ = stream.set_read_timeout(timeout);
-}
-
-#[cfg(not(unix))]
 fn set_read_timeout(stream: &mut CdpSocket, timeout: Option<Duration>) {
     if let MaybeTlsStream::Plain(tcp) = stream {
         let _ = tcp.set_read_timeout(timeout);
@@ -1500,9 +1477,6 @@ fn bundle_candidates() -> Vec<PathBuf> {
             candidates.push(target.join("bundle"));
         }
     }
-    // Debian package: /usr/bin/oxyd-cli and /usr/lib/oxyd/oxyd.exe.
-    #[cfg(unix)]
-    candidates.push(PathBuf::from("/usr/lib/oxyd"));
     candidates
 }
 
@@ -1518,41 +1492,6 @@ fn find_bundle() -> Option<PathBuf> {
         .find(|p| p.join("oxyd.exe").is_file())
 }
 
-#[cfg(any(not(target_os = "windows"), test))]
-fn display_number(display: &str) -> Option<u32> {
-    display
-        .strip_prefix("unix:")
-        .unwrap_or(display)
-        .trim_start_matches(':')
-        .split('.')
-        .next()
-        .and_then(|n| n.parse().ok())
-}
-
-#[cfg(any(not(target_os = "windows"), test))]
-fn same_display(a: &str, b: &str) -> bool {
-    match (display_number(a), display_number(b)) {
-        (Some(a), Some(b)) => a == b,
-        _ => a == b,
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn display_ready(display: &str) -> bool {
-    #[cfg(unix)]
-    {
-        let Some(num) = display_number(display) else {
-            return false;
-        };
-        std::os::unix::net::UnixStream::connect(format!("/tmp/.X11-unix/X{num}")).is_ok()
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = display;
-        false
-    }
-}
-
 fn cdp_ready(port: u16) -> bool {
     matches!(http(port, "GET", "/json/version"), Ok((200, _)))
 }
@@ -1565,19 +1504,6 @@ fn identity_path(pid_file: &Path) -> PathBuf {
     pid_file.with_extension("identity.json")
 }
 
-#[cfg(target_os = "linux")]
-fn process_start_time(pid: u32) -> Option<u64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-    // Field 22 overall, field 19 after the state field following ") ".
-    stat.rsplit_once(") ")?
-        .1
-        .split_whitespace()
-        .nth(19)?
-        .parse()
-        .ok()
-}
-
-#[cfg(target_os = "windows")]
 fn process_start_time(pid: u32) -> Option<u64> {
     use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
     use windows_sys::Win32::System::Threading::{
@@ -1604,23 +1530,13 @@ fn process_start_time(pid: u32) -> Option<u64> {
     }
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "windows")))]
-fn process_start_time(_pid: u32) -> Option<u64> {
-    None
-}
-
 fn process_identity(pid: u32) -> Option<Value> {
-    #[cfg(target_os = "linux")]
-    let boot_id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
-    #[cfg(target_os = "windows")]
-    let boot_id = "windows-filetime".to_owned();
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
-    let boot_id = String::new();
+    let boot_id = "windows-filetime";
     Some(json!({
         "version": 1,
         "pid": pid,
         "start_time": process_start_time(pid)?,
-        "boot_id": boot_id.trim(),
+        "boot_id": boot_id,
     }))
 }
 
@@ -1656,13 +1572,6 @@ fn forget_process(pid_file: &Path) {
 }
 
 fn process_alive(pid: u32) -> bool {
-    #[cfg(target_os = "linux")]
-    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-        return !stat
-            .rsplit_once(") ")
-            .is_some_and(|(_, fields)| fields.starts_with("Z "));
-    }
-    #[cfg(target_os = "windows")]
     {
         use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
         use windows_sys::Win32::System::Threading::{
@@ -1679,17 +1588,7 @@ fn process_alive(pid: u32) -> bool {
             ok != 0 && code == STILL_ACTIVE as u32
         }
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("kill")
-            .arg("-0")
-            .arg(pid.to_string())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
-    }
+
 }
 
 fn terminate(pid: u32) {
@@ -1700,7 +1599,6 @@ fn terminate_confirmed(pid: u32, pid_file: &Path) {
     terminate_with_identity(pid, Some(pid_file));
 }
 
-#[cfg(target_os = "windows")]
 fn terminate_with_identity(pid: u32, pid_file: Option<&Path>) {
     use std::os::windows::process::CommandExt;
     use windows_sys::Win32::Foundation::CloseHandle;
@@ -1746,90 +1644,6 @@ fn terminate_with_identity(pid: u32, pid_file: Option<&Path>) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
-fn terminate_with_identity(pid: u32, pid_file: Option<&Path>) {
-    let confirmed = || pid_file.is_none_or(|pid_file| process_matches_file(pid_file, pid));
-    if !process_alive(pid) || !confirmed() {
-        return;
-    }
-    let _ = Command::new("kill")
-        .arg("-TERM")
-        .arg(pid.to_string())
-        .status();
-    let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if !process_alive(pid) || !confirmed() {
-            return;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    if !process_alive(pid) || !confirmed() {
-        return;
-    }
-    let _ = Command::new("kill")
-        .arg("-KILL")
-        .arg(pid.to_string())
-        .status();
-}
-
-fn stop_spawned_xvfb(pid_file: &Path, pid: Option<u32>) {
-    if let Some(pid) = pid {
-        terminate_confirmed(pid, pid_file);
-    }
-    forget_process(pid_file);
-}
-
-fn spawn_detached(
-    program: &str,
-    args: &[String],
-    cwd: Option<&Path>,
-    envs: &[(&str, String)],
-    env_remove: &[&str],
-    log_path: &Path,
-) -> Result<u32, String> {
-    #[cfg(target_os = "windows")]
-    {
-        spawn_detached_windows(program, args, cwd, envs, env_remove, log_path)
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log_path)
-            .map_err(|e| format!("Log oeffnen {log_path:?}: {e}"))?;
-        let log_err = log.try_clone().map_err(|e| e.to_string())?;
-
-        // setsid loest den Prozess von unserer Session, damit er den CLI-Exit
-        // ueberlebt. Fehlt setsid, starten wir direkt (klappt hier auch meist).
-        let mut cmd = if Command::new("setsid").arg("--help").output().is_ok() {
-            let mut c = Command::new("setsid");
-            c.arg(program);
-            c
-        } else {
-            Command::new(program)
-        };
-        cmd.args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::from(log))
-            .stderr(Stdio::from(log_err));
-        if let Some(cwd) = cwd {
-            cmd.current_dir(cwd);
-        }
-        for (key, value) in envs {
-            cmd.env(key, value);
-        }
-        for key in env_remove {
-            cmd.env_remove(key);
-        }
-        let child = cmd
-            .spawn()
-            .map_err(|e| format!("{program} starten fehlgeschlagen: {e}"))?;
-        Ok(child.id())
-    }
-}
-
-#[cfg(any(target_os = "windows", test))]
 fn push_quoted_windows_arg(out: &mut String, arg: &str) {
     if !arg.is_empty()
         && !arg.ends_with('\\')
@@ -1864,7 +1678,6 @@ fn push_quoted_windows_arg(out: &mut String, arg: &str) {
     out.push('"');
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn merge_windows_env(
     base: Vec<(String, String)>,
     envs: &[(&str, String)],
@@ -1897,8 +1710,7 @@ fn merge_windows_env(
     block
 }
 
-#[cfg(target_os = "windows")]
-fn spawn_detached_windows(
+fn spawn_detached(
     program: &str,
     args: &[String],
     cwd: Option<&Path>,
@@ -2094,7 +1906,7 @@ fn windows_env_block_overrides_case_insensitively_and_removes() {
 }
 
 #[test]
-fn screen_size_validates_depth_and_normalizes_xvfb() {
+fn screen_size_validates_dimensions_and_depth() {
     assert_eq!(screen_size("800X600").unwrap().1, "800x600x24");
     assert_eq!(screen_size("800x600x16").unwrap().0, "800x600");
     for bad in [
@@ -2106,18 +1918,6 @@ fn screen_size_validates_depth_and_normalizes_xvfb() {
     ] {
         assert!(screen_size(bad).is_err());
     }
-}
-
-enum UpMode {
-    /// Echt headless: CEF windowless/OSR, kein X-Server, kein Fenster.
-    Headless { viewport: String },
-    /// Sichtbares Fenster (Desktop oder Xvfb).
-    #[cfg(not(target_os = "windows"))]
-    Windowed {
-        display: String,
-        desc: String,
-        xvfb: bool,
-    },
 }
 
 fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
@@ -2143,13 +1943,8 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     // Ohne --url zeigt oxyd seine eigene Startseite (oxyd://home).
     let url = take_opt(&mut args, "--url")?.map(|u| normalize_url(&u));
     let size = take_opt(&mut args, "--size")?.unwrap_or_else(|| DEFAULT_SCREEN.into());
-    #[cfg(target_os = "windows")]
-    let (viewport, _desc) = screen_size(&size)?;
-    #[cfg(not(target_os = "windows"))]
-    let (viewport, desc) = screen_size(&size)?;
-    let display_opt = take_opt(&mut args, "--display")?;
+    let (viewport, window_desc) = screen_size(&size)?;
     let _ = take_flag(&mut args, "--headless");
-    let force_xvfb = take_flag(&mut args, "--xvfb");
     let bundle = take_opt(&mut args, "--bundle")?
         .map(PathBuf::from)
         .or_else(find_bundle)
@@ -2184,51 +1979,17 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
                         .into(),
                 );
             }
-            // The recorded daemon is gone and Linux reused its PID.
+            // Der aufgezeichnete Daemon ist weg; Windows hat die PID ggf. neu vergeben.
         }
         forget_process(&browser_pid_file);
     }
-    // Default ist echt headless (kein X, kein Fenster). Ein Fenster gibt es
-    // nur im Xvfb-Modus -- der ist unsichtbar und hat keinen WM. Auf dem
-    // Desktop-Display oeffnet die CLI bewusst nichts.
-    let mode = if force_xvfb || display_opt.is_some() {
-        #[cfg(target_os = "windows")]
-        return Err(
-            "Xvfb/--display ist nur unter Linux verfügbar; bitte ohne --xvfb (headless) starten"
-                .into(),
-        );
-        #[cfg(not(target_os = "windows"))]
-        {
-            let display = display_opt.unwrap_or_else(|| DEFAULT_DISPLAY.into());
-            let current = std::env::var("DISPLAY").ok().filter(|d| !d.is_empty());
-            if current
-                .as_deref()
-                .is_some_and(|current| same_display(current, &display))
-            {
-                return Err(format!(
-                    "{display} ist der aktuelle Desktop-Display -- die CLI oeffnet dort keine Fenster. \
-                     Nutze headless (Default) oder einen anderen Xvfb-Display."
-                ));
-            }
-            UpMode::Windowed {
-                display,
-                desc,
-                xvfb: true,
-            }
-        }
-    } else {
-        UpMode::Headless { viewport }
-    };
-
     let mut envs: Vec<(&str, String)> = vec![("OXYD_AGENT_PORT", port.to_string())];
-    #[cfg(not(target_os = "windows"))]
-    {
-        let ld_path = match std::env::var("LD_LIBRARY_PATH") {
-            Ok(existing) if !existing.is_empty() => format!("{}:{}", bundle.display(), existing),
-            _ => bundle.display().to_string(),
-        };
-        envs.push(("LD_LIBRARY_PATH", ld_path));
-    }
+    envs.push(("OXYD_HEADLESS", "1".into()));
+    envs.push(("OXYD_VIEWPORT", viewport.clone()));
+    envs.push((
+        "OXYD_CONTROL_SOCKET",
+        daemon_dir().join("control.sock").display().to_string(),
+    ));
     let mut env_remove = vec!["OXYD_SESSION_DIR", "OXYD_TOR_PORT"];
     let tor_status = daemon_dir().join("tor-status");
     let _ = std::fs::remove_file(&tor_status);
@@ -2243,83 +2004,6 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     } else {
         env_remove.push("OXYD_PROFILE");
     }
-    #[cfg_attr(target_os = "windows", allow(unused_mut))]
-    let mut xvfb_pid: Option<u32> = None;
-
-    let (mode_label, window_desc) = match &mode {
-        UpMode::Headless { viewport } => {
-            envs.push(("OXYD_HEADLESS", "1".into()));
-            envs.push(("OXYD_VIEWPORT", viewport.clone()));
-            envs.push((
-                "OXYD_CONTROL_SOCKET",
-                daemon_dir().join("control.sock").display().to_string(),
-            ));
-            // Garantiert kein Weg zur Desktop-Session.
-            #[cfg(not(target_os = "windows"))]
-            {
-                env_remove.push("DISPLAY");
-                env_remove.push("WAYLAND_DISPLAY");
-            }
-            (format!("headless {viewport}"), viewport.clone())
-        }
-        #[cfg(not(target_os = "windows"))]
-        UpMode::Windowed {
-            display,
-            desc,
-            xvfb,
-        } => {
-            if !display_ready(display) {
-                if !xvfb {
-                    return Err(format!("Display {display} nicht erreichbar"));
-                }
-                let xvfb_args = vec![display.clone(), "-screen".into(), "0".into(), desc.clone()];
-                let pid = spawn_detached(
-                    "Xvfb",
-                    &xvfb_args,
-                    None,
-                    &[],
-                    &[],
-                    &daemon_dir().join("xvfb.log"),
-                )
-                .map_err(|e| format!("{e} -- ist xvfb installiert?"))?;
-                let xvfb_pid_file = daemon_dir().join("xvfb.pid");
-                if let Err(error) = register_process(&xvfb_pid_file, pid) {
-                    terminate(pid);
-                    forget_process(&xvfb_pid_file);
-                    return Err(format!("Xvfb-Identität: {error}"));
-                }
-                xvfb_pid = Some(pid);
-
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while Instant::now() < deadline && !display_ready(display) {
-                    std::thread::sleep(Duration::from_millis(100));
-                }
-                if !display_ready(display) {
-                    terminate_confirmed(pid, &daemon_dir().join("xvfb.pid"));
-                    forget_process(&daemon_dir().join("xvfb.pid"));
-                    return Err(format!(
-                        "Xvfb ist nicht hochgekommen -- Log: {}",
-                        daemon_dir().join("xvfb.log").display()
-                    ));
-                }
-                eprintln!("Xvfb: {display} ({desc})");
-            } else if *xvfb {
-                eprintln!("Display {display} laeuft bereits");
-            }
-
-            envs.push(("DISPLAY", display.clone()));
-            // Ein explizit angeforderter Fenstermodus gewinnt immer gegen
-            // geerbte Headless-Einstellungen.
-            env_remove.push("OXYD_HEADLESS");
-            env_remove.push("OXYD_VIEWPORT");
-            env_remove.push("OXYD_CONTROL_SOCKET");
-            // Der virtuelle Screen ist X11 -- sonst gewinnt Wayland aus der
-            // Session und das Fenster landet auf dem echten Desktop.
-            env_remove.push("WAYLAND_DISPLAY");
-            (format!("fenster {display}"), desc.clone())
-        }
-    };
-
     let mut browser_args = Vec::new();
     if tor {
         browser_args.push("--tor".into());
@@ -2329,14 +2013,7 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     if let Some(url) = &url {
         browser_args.push(format!("--url={url}"));
     }
-    #[cfg(target_os = "linux")]
-    if matches!(mode, UpMode::Windowed { .. }) {
-        // Auf Xvfb existiert kein Wayland -- X11 erzwingen.
-        browser_args.push("--ozone-platform=x11".into());
-    } else {
-        browser_args.push("--ozone-platform=headless".into());
-    }
-    let pid = match spawn_detached(
+    let pid = spawn_detached(
         &bundle.join("oxyd.exe").display().to_string(),
         &browser_args,
         Some(&bundle),
@@ -2347,17 +2024,10 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         } else {
             "browser.log"
         }),
-    ) {
-        Ok(pid) => pid,
-        Err(error) => {
-            stop_spawned_xvfb(&daemon_dir().join("xvfb.pid"), xvfb_pid);
-            return Err(error);
-        }
-    };
+    )?;
     if let Err(error) = register_process(&browser_pid_file, pid) {
         terminate(pid);
         forget_process(&browser_pid_file);
-        stop_spawned_xvfb(&daemon_dir().join("xvfb.pid"), xvfb_pid);
         return Err(format!("Browser-Identität: {error}"));
     }
 
@@ -2369,7 +2039,6 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     if !cdp_ready(port) {
         terminate_confirmed(pid, &browser_pid_file);
         forget_process(&browser_pid_file);
-        stop_spawned_xvfb(&daemon_dir().join("xvfb.pid"), xvfb_pid);
         let logfile = daemon_dir().join(if private {
             "session.log"
         } else {
@@ -2409,27 +2078,15 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
     } else {
         profile.as_deref().unwrap_or("(temporär)")
     };
-    let mode_label = format!("{mode_label}, Profil: {name}");
+    let mode_label = format!("headless {viewport}, Profil: {name}");
     if private {
         println!("Sitzung: {name}");
         let _ = std::fs::remove_file(daemon_dir().join("session.log"));
     }
     std::fs::write(daemon_dir().join("mode.txt"), &mode_label).ok();
 
-    match &mode {
-        UpMode::Headless { .. } => {
-            println!("up: headless (OSR, kein X), CDP auf {}", cdp_endpoint(port));
-            println!("    viewport:  {window_desc}");
-        }
-        #[cfg(not(target_os = "windows"))]
-        UpMode::Windowed { display, .. } => {
-            println!(
-                "up: Fenster auf {display} (Xvfb, unsichtbar), CDP auf {}",
-                cdp_endpoint(port)
-            );
-            println!("    fenster:   {window_desc}");
-        }
-    }
+    println!("up: headless (OSR, kein Fenster), CDP auf {}", cdp_endpoint(port));
+    println!("    viewport:  {window_desc}");
     println!(
         "    start-url: {}",
         url.as_deref().unwrap_or("Startseite (oxyd://home)")
@@ -2441,7 +2098,6 @@ fn cmd_down(port: u16) -> Result<(), String> {
     let dir = daemon_dir();
     let mut stopped = Vec::new();
     let browser_pid_file = dir.join("browser.pid");
-    let xvfb_pid_file = dir.join("xvfb.pid");
 
     if let Some(pid) = read_pid(&browser_pid_file)
         && process_alive(pid)
@@ -2450,12 +2106,6 @@ fn cmd_down(port: u16) -> Result<(), String> {
         return Err(
             "Browser-Prozessidentität stimmt nicht; kein Signal und kein CDP-Zugriff".into(),
         );
-    }
-    if let Some(pid) = read_pid(&xvfb_pid_file)
-        && process_alive(pid)
-        && !process_matches_file(&xvfb_pid_file, pid)
-    {
-        return Err("Xvfb-Prozessidentität stimmt nicht; kein Signal gesendet".into());
     }
     if !read_pid(&browser_pid_file).is_some_and(process_alive) && cdp_ready(port) {
         return Err("Kein eigener Oxyd-Daemon für diesen CDP-Port".into());
@@ -2497,17 +2147,8 @@ fn cmd_down(port: u16) -> Result<(), String> {
         }
         forget_process(&browser_pid_file);
     }
-    if let Some(pid) = read_pid(&xvfb_pid_file) {
-        if process_alive(pid) {
-            if !process_matches_file(&xvfb_pid_file, pid) {
-                return Err("Xvfb-Prozessidentität hat sich verändert".into());
-            }
-            terminate_confirmed(pid, &xvfb_pid_file);
-            stopped.push(format!("Xvfb (pid {pid})"));
-        }
-        forget_process(&xvfb_pid_file);
-    }
     let _ = std::fs::remove_file(dir.join("tor-status"));
+    let _ = std::fs::remove_file(dir.join("tor-status.session"));
     let _ = std::fs::remove_file(dir.join("mode.txt"));
     let _ = std::fs::remove_file(dir.join("port.txt"));
     let _ = std::fs::remove_file(dir.join("control.sock"));
@@ -2552,8 +2193,7 @@ fn print_help() {
         r##"oxyd-cli -- Agenten-Steuerung fuer den oxyd-Browser (CDP, privat)
 
 Daemon
-  oxyd-cli up [--profile <name>] [--url <url>] [--size 1280x800]     # headless (OSR, kein X)
-  oxyd-cli up --xvfb [--display :99] [--size 1280x800x24]
+  oxyd-cli up [--profile <name>] [--url <url>] [--size 1280x800]     # headless (OSR, kein Fenster)
   oxyd-cli up --private | --tor [--port <port>]
   oxyd-cli tor status [--port <port>]
   oxyd-cli down
@@ -2583,9 +2223,7 @@ Eingabe
   wait/click/fill: alternativ --role <rolle> [--name <exakt>], --timeout-ms N
 
 Global
-  --port <port>   logische CDP-Instanz (Default 9222 oder OXYD_AGENT_PORT)
-                  Unix: privater Socket unter $XDG_RUNTIME_DIR/oxyd/cdp-<port>.sock
-                  Windows: Loopback TCP 127.0.0.1:<port>
+  --port <port>   CDP-Port auf 127.0.0.1 (Default 9222 oder OXYD_AGENT_PORT)
   --page <id>     Tab (eindeutiges ID-Prefix/Titel-Teilstring); Default: letzter Tab
   --json-errors   Fehler als JSON mit code und message auf stderr
 
@@ -2604,7 +2242,7 @@ mod tests {
     use super::{
         bundle_candidates, editable_file_name, error_code, identity_matches, is_editable_file_url,
         is_internal_overlay, navigation_load_matches, parse_headless_viewport, percent_decode,
-        process_identity, same_display, select_explicit_target, take_opt,
+        process_identity, select_explicit_target, take_opt,
     };
     use serde_json::{Value, json};
     use std::path::Path;
@@ -2638,17 +2276,6 @@ mod tests {
         assert_eq!(parse_headless_viewport(""), None);
     }
 
-    #[cfg(unix)]
-    #[test]
-    fn bundle_candidates_include_the_debian_installation() {
-        assert!(
-            bundle_candidates()
-                .iter()
-                .any(|path| path == Path::new("/usr/lib/oxyd"))
-        );
-    }
-
-    #[cfg(not(unix))]
     #[test]
     fn bundle_candidates_include_local_target_bundle() {
         assert!(
@@ -2772,14 +2399,6 @@ mod tests {
             super::display_url("data:text/html;base64,PGh0bWw+#editor-0123456789abcdef"),
             "Oxyd Editor"
         );
-    }
-
-    #[test]
-    fn display_aliases_name_the_same_x_server() {
-        assert!(same_display(":0", ":0.0"));
-        assert!(same_display("unix:0", ":0.0"));
-        assert!(!same_display(":0", ":1"));
-        assert!(same_display(":99", ":99.0"));
     }
 
     #[test]

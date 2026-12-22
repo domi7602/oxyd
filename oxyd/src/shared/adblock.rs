@@ -1394,7 +1394,6 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn download_lock_excludes_another_opener() {
         let unique = std::time::SystemTime::now()
@@ -1409,7 +1408,8 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let second_path = path.clone();
         std::thread::spawn(move || {
-            let _second = download_lock(&second_path).unwrap();
+            let second = download_lock(&second_path).unwrap();
+            drop(second);
             tx.send(()).unwrap();
         });
         assert!(

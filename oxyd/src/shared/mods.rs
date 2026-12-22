@@ -1129,7 +1129,6 @@ mod tests {
         );
     }
 
-    #[cfg(unix)]
     #[test]
     fn mod_wallpaper_rejects_symlink_escape() {
         let unique = std::time::SystemTime::now()
@@ -1141,7 +1140,13 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let outside = root.join("geheim.png");
         std::fs::write(&outside, b"secret").unwrap();
-        std::os::unix::fs::symlink(&outside, dir.join("link.png")).unwrap();
+        if let Err(error) = std::os::windows::fs::symlink_file(&outside, dir.join("link.png")) {
+            let _ = std::fs::remove_dir_all(&root);
+            if error.raw_os_error() == Some(1314) {
+                return; // Ohne Symlink-Berechtigung keine Prüfung möglich.
+            }
+            panic!("Symlink-Anlage fehlgeschlagen: {error}");
+        }
         let manifest = serde_json::json!({
             "mod": {"payload": {"wallpaper": {"dark": {"image": "link.png"}}}}
         });

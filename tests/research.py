@@ -10,17 +10,14 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import argparse
 import hashlib
 import json
-import os
-from pathlib import Path
-import socket
 import subprocess
 import sys
 import tempfile
 import threading
+from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / 'target/release' / ('oxyd-cli.exe' if os.name == 'nt' else 'oxyd-cli')
+from offline_env import BUNDLE, ROOT, cli, free_port, prepare_env
 QUOTE = 'Ubuntu 22.04 und 24.04'
 SECTION = 'Unterstützte Distributionen'
 
@@ -136,27 +133,6 @@ class Site(BaseHTTPRequestHandler):
         pass
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return str(sock.getsockname()[1])
-
-
-def cli(env, port, *args, fail=False):
-    proc = subprocess.run(
-        [CLI, '--port', port, *args],
-        env=env,
-        cwd=ROOT,
-        text=True,
-        encoding='utf-8',
-        errors='replace',
-        capture_output=True,
-        timeout=60,
-    )
-    assert (proc.returncode != 0) == fail, (args, proc.stdout, proc.stderr)
-    return proc.stdout.strip(), proc.stderr.strip()
-
-
 def stop(env, port):
     try:
         cli(env, port, 'down')
@@ -166,26 +142,10 @@ def stop(env, port):
 
 def research_run(base, run_number):
     with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, HOME=tmp, XDG_RUNTIME_DIR=tmp)
-        if os.name == 'nt':
-            env['LOCALAPPDATA'] = tmp
-            env['APPDATA'] = tmp
-        env.pop('OXYD_AGENT_SOCKET', None)
-        env.pop('DISPLAY', None)
-        env.pop('WAYLAND_DISPLAY', None)
-        # Keine Filterdownloads waehrend des Tests: Platzhalter listen wie im
-        # Desktop-Test halten die Engine offline und verhindern Schreibzugriffe
-        # waehrend des Aufraeumens.
-        if os.name == 'nt':
-            filters = Path(tmp) / 'Oxyd/filters'
-        else:
-            filters = Path(tmp) / '.local/share/oxyd/filters'
-        filters.mkdir(parents=True)
-        for name in ('easylist', 'easyprivacy', 'badware', 'pgl'):
-            (filters / f'{name}.txt').write_text('! offline placeholder\n' * 200)
+        env = prepare_env(Path(tmp))
         port = free_port()
         try:
-            cli(env, port, 'up', '--url', base + '/search')
+            cli(env, port, 'up', '--url', base + '/search', '--bundle', str(BUNDLE))
 
             snapshot = json.loads(cli(env, port, 'snapshot', '--role', 'searchbox')[0])
             assert any(item.get('name') == 'Suche' for item in snapshot['elements']), snapshot

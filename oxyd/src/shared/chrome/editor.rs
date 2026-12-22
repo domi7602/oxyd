@@ -301,7 +301,6 @@ fn read_document(path: &Path) -> Result<String, String> {
     String::from_utf8(bytes).map_err(|_| "Die Datei ist nicht UTF-8-kodiert.".to_owned())
 }
 
-#[cfg(target_os = "windows")]
 fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
@@ -318,11 +317,6 @@ fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
     } else {
         Ok(())
     }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn replace_file(temp: &Path, target: &Path) -> io::Result<()> {
-    fs::rename(temp, target)
 }
 
 fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
@@ -955,10 +949,7 @@ mod tests {
 
     #[test]
     fn editable_extensions_are_case_insensitive_and_file_only() {
-        #[cfg(windows)]
         let base = "file:///C:/Temp";
-        #[cfg(not(windows))]
-        let base = "file:///tmp";
         assert!(editable_path(&format!("{base}/Notiz.MD")).is_some());
         assert!(editable_path(&format!("{base}/Notiz.markdown")).is_some());
         assert!(editable_path(&format!("{base}/Notiz.txt")).is_some());

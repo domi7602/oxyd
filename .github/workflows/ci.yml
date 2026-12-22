@@ -19,98 +19,14 @@ env:
 
 jobs:
   build:
-    name: Build und Unit-Tests
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Systempakete
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config cmake curl xvfb openbox xdotool \
-            libgtk-3-dev libnss3 libnspr4 libasound2t64 libgbm1 \
-            libxkbcommon0 libx11-xcb1 libxcomposite1 libxdamage1 libxrandr2 \
-            libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 \
-            libexpat1 libpci3 zenity
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
-
-      - name: CEF zwischenspeichern
-        uses: actions/cache@v6
-        with:
-          path: .cef
-          key: cef-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Bauen
-        run: |
-          cargo build --release -p oxyd -p oxyd-cli
-          cargo test -p oxyd-cli
-          # cargo test startet Tests im Paketverzeichnis -> absoluter Pfad noetig.
-          cef_lib_dir=$(find "$CEF_PATH" -name libcef.so -printf '%h\n' | head -1)
-          export LD_LIBRARY_PATH="$cef_lib_dir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          cargo test -p oxyd --bin oxyd
-          cargo clippy -p oxyd --all-targets -- -D warnings
-          cargo clippy -p oxyd-cli --all-targets -- -D warnings
-
-      - name: Headless-Testbundle
-        run: |
-          cef=$(find .cef -maxdepth 4 -name libcef.so -printf '%h\n' | head -1)
-          test -n "$cef"
-          mkdir -p target/bundle
-          cp -a "$cef/." target/bundle/
-          cp target/release/oxyd target/bundle/oxyd.exe
-          # Ubuntu 24.04 blockiert unprivilegierte User-Namespaces per AppArmor.
-          # Ohne Freigabe faellt CEF auf die SUID-Sandbox zurueck (PR_SET_DUMPABLE=0),
-          # deren /proc/<pid>-Dateien fuer Tests nicht mehr lesbar waeren.
-          # chrome-sandbox bleibt absichtlich unprivilegiert (0755, nicht root).
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-
-      - name: Belegbare Recherche
-        run: python3 tests/research.py --runs 20
-
-      - name: Extraktion und Tab-Auswahl
-        run: python3 tests/extract.py
-
-      - name: Sitzungen, Proxy und Crash-Aufräumen
-        run: python3 tests/sessions.py
-
-      - name: Desktop-Integration
-        run: bash tests/desktop.sh
-
-      - name: Sicherheitsgrenzen
-        run: bash tests/security.sh
-
-      - name: Editor-Integration
-        run: bash tests/editor.sh
-
-      - name: Werbeblocker-Integration
-        run: bash tests/adblock.sh
-
-      - name: Werbeblocker-Engine gegen die echten Listen
-        run: |
-          mkdir -p "$HOME/.local/share/oxyd/filters"
-          curl -fsSL --location --proto '=https' --proto-redir '=https' --max-time 120 \
-            -o "$HOME/.local/share/oxyd/filters/easylist.txt" \
-            https://easylist.to/easylist/easylist.txt
-          curl -fsSL --location --proto '=https' --proto-redir '=https' --max-time 120 \
-            -o "$HOME/.local/share/oxyd/filters/easyprivacy.txt" \
-            https://easylist.to/easylist/easyprivacy.txt
-          curl -fsSL --location --proto '=https' --proto-redir '=https' --max-time 120 \
-            -o "$HOME/.local/share/oxyd/filters/pgl.txt" \
-            'https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext'
-          cargo test -p oxyd --test engine -- --nocapture
-
-  windows:
-    name: Windows (Build, Tests, Recherche)
+    name: Windows-Build und Tests
     runs-on: windows-latest
     timeout-minutes: 45
     env:
       # Vermeidet sporadische rustc-dep_graph-Abbrueche (Stack-Overflow) unter Windows.
       CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "33554432"
+      PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v5
 
@@ -144,26 +60,34 @@ jobs:
           $cefDll = Get-ChildItem -Path $env:CEF_PATH -Recurse -Filter "libcef.dll" | Select-Object -First 1
           if (-not $cefDll) { throw "libcef.dll unter CEF_PATH nicht gefunden" }
           $env:Path = "$($cefDll.DirectoryName);$PWD\target\debug;$env:Path"
-          cargo test -p oxyd --no-default-features --bin oxyd
+          cargo test -p oxyd --bin oxyd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p oxyd --test engine
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p oxyd-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy -p oxyd --no-default-features --all-targets -- -D warnings
+          cargo clippy -p oxyd --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo clippy -p oxyd-cli --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Belegbare Recherche (Windows headless)
+      - name: Python-Syntax und Offline-Integrationstests
         shell: pwsh
-        env:
-          PYTHONIOENCODING: utf-8
         run: |
+          python -c "import glob, py_compile; [py_compile.compile(p, doraise=True) for pat in ('tests/*.py', 'scripts/*.py') for p in glob.glob(p)]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/research.py --runs 5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/extract.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/security.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/sessions.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   audit:
     name: Abhängigkeiten prüfen (cargo audit)
-    runs-on: ubuntu-24.04
+    runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
@@ -172,19 +96,3 @@ jobs:
         run: cargo install cargo-audit --locked
       - name: Bekannte Schwachstellen prüfen
         run: cargo audit
-
-  shellcheck:
-    name: Skripte prüfen
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - name: Syntax der Testskripte
-        run: |
-          for f in tests/*.sh scripts/*.sh; do
-            [ -e "$f" ] || continue
-            bash -n "$f"
-          done
-      - name: Python-Syntax
-        run: |
-          python3 -m py_compile tests/*.py scripts/*.py

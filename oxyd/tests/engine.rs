@@ -50,7 +50,15 @@ fn easylist_style_rules_work_offline() {
 /// The lists Oxyd actually ships and updates.
 #[test]
 fn shipped_lists_block_known_trackers() {
-    let dir = PathBuf::from(std::env::var("HOME").unwrap()).join(".local/share/oxyd/filters");
+    let dir = std::env::var_os("OXYD_TEST_FILTERS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("Oxyd")
+                .join("filters")
+        });
     let lists = std::fs::read_dir(&dir)
         .map(|entries| {
             entries

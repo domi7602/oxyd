@@ -37,8 +37,8 @@ try {
     Write-Host "CEF_PATH=$cefRoot"
 
     if (-not $SkipBuild) {
-        Write-Host "Baue oxyd (Windows, --no-default-features)..."
-        cargo build --release --no-default-features -p oxyd
+        Write-Host "Baue oxyd..."
+        cargo build --release -p oxyd
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
         Write-Host "Baue oxyd-cli..."
@@ -57,14 +57,10 @@ try {
         } else {
             throw "CEF-Version in oxyd/Cargo.toml nicht gefunden."
         }
-        Write-Host "Lade CEF $cefVer fuer windows64 vom Spotify-CDN..."
+        Write-Host "Lade CEF $cefVer (exakt) fuer windows64 vom Spotify-CDN..."
         $index = Invoke-RestMethod -Uri "https://cef-builds.spotifycdn.com/index.json"
         $entry = $index.windows64.versions | Where-Object { $_.cef_version -like "$cefVer+*" } | Select-Object -First 1
-        if (-not $entry) {
-            $major = ($cefVer -split '\.')[0]
-            $entry = $index.windows64.versions | Where-Object { $_.cef_version -like "$major.*" -and $_.channel -eq "stable" } | Select-Object -First 1
-        }
-        if (-not $entry) { throw "Kein windows64-Build fuer CEF $cefVer gefunden." }
+        if (-not $entry) { throw "Kein exakter windows64-Build fuer CEF $cefVer gefunden." }
         $file = $entry.files | Where-Object { $_.type -eq "minimal" } | Select-Object -First 1
         if (-not $file) { throw "Kein minimal-Archiv fuer $($entry.cef_version) gefunden." }
         $url = "https://cef-builds.spotifycdn.com/$($file.name)"
@@ -72,6 +68,12 @@ try {
         Write-Host "Download: $url"
         curl.exe -fsSL -o $archive $url
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        $actualSize = (Get-Item $archive).Length
+        $actualSha1 = (Get-FileHash $archive -Algorithm SHA1).Hash.ToLowerInvariant()
+        if ($file.sha1 -and ($actualSha1 -ne $file.sha1.ToLowerInvariant() -or ($file.size -and $actualSize -ne [long]$file.size))) {
+            Remove-Item $archive -Force -ErrorAction SilentlyContinue
+            throw "SHA-1-/Groessenpruefung des CEF-Archivs fehlgeschlagen."
+        }
         tar.exe -xf $archive -C $cefRoot
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         Remove-Item $archive -Force
@@ -83,8 +85,9 @@ try {
     Write-Host "CEF-Bundle-Quelle: $cefReleaseDir"
 
     Write-Host "Erstelle Bundle unter target\bundle\..."
+    Remove-Item "target\bundle\bootstrap.exe", "target\bundle\bootstrapc.exe" -Force -ErrorAction SilentlyContinue
     Copy-Item -Path "$cefReleaseDir\*" -Destination "target\bundle\" -Recurse -Force `
-        -Exclude "include", "cmake", "libcef_dll", "Debug", "tests", "CMakeLists.txt", "archive.json", "*.lib", "*.pdb"
+        -Exclude "include", "cmake", "libcef_dll", "Debug", "tests", "CMakeLists.txt", "archive.json", "*.lib", "*.pdb", "bootstrap.exe", "bootstrapc.exe"
     $resDir = Join-Path (Split-Path $cefReleaseDir -Parent) "Resources"
     if (Test-Path $resDir) {
         Copy-Item -Path "$resDir\*" -Destination "target\bundle\" -Recurse -Force
@@ -104,16 +107,21 @@ try {
 
     if ($SmokeTest) {
         Write-Host "Starte Windows-Smoke-Test mit oxyd-cli..."
-        & "target\bundle\oxyd-cli.exe" up --url about:blank --bundle "$PWD\target\bundle"
+        $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+        $listener.Start()
+        $smokePort = $listener.LocalEndpoint.Port
+        $listener.Stop()
+        $cli = "target\bundle\oxyd-cli.exe"
+        & $cli --port $smokePort up --url about:blank --bundle "$PWD\target\bundle"
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         try {
-            & "target\bundle\oxyd-cli.exe" status
+            & $cli --port $smokePort status
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $title = & "target\bundle\oxyd-cli.exe" eval "document.readyState"
+            $state = & $cli --port $smokePort eval "document.readyState"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Write-Host "readyState=$title"
+            Write-Host "readyState=$state"
         } finally {
-            & "target\bundle\oxyd-cli.exe" down
+            & $cli --port $smokePort down
         }
     }
 } finally {

@@ -17,58 +17,17 @@ pub mod simple_handler;
 pub mod theme;
 pub mod tor;
 
-#[cfg(target_os = "macos")]
-pub type Library = library_loader::LibraryLoader;
-
-#[cfg(not(target_os = "macos"))]
 pub struct Library;
 
-#[cfg(target_os = "linux")]
-fn close_inherited_fds() {
-    // close_range(2) ab Linux 5.9; aeltere Kernel fallen auf die ueblichen
-    // niedrigen Deskriptoren zurueck. Laeuft im Kind nach fork() vor exec(),
-    // daher nur async-signal-sichere Aufrufe (Syscall/libc::close).
-    let result = unsafe {
-        libc::syscall(
-            libc::SYS_close_range,
-            3 as libc::c_long,
-            u32::MAX as libc::c_long,
-            0 as libc::c_long,
-        )
-    };
-    if result == 0 {
-        return;
-    }
-    for fd in 3..=4095 {
-        unsafe {
-            libc::close(fd);
-        }
-    }
-}
-
-/// Vorbereitung fuer externe Helfer (curl, zenity, xdg-open, Tor, ...).
-/// Schliesst im Kind alle geerbten Deskriptoren ab 3. Sonst erbt z. B. der
-/// Adblock-Downloader den DevTools-Listen-Socket von CEF und haelt den Port
-/// nach einem Browser-Crash weiter besetzt.
+/// Vorbereitung fuer externe Helfer (curl.exe, PowerShell, Tor, ...).
 pub(crate) fn command(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
-    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
-    let mut cmd = std::process::Command::new(program);
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        unsafe {
-            cmd.pre_exec(|| {
-                close_inherited_fds();
-                Ok(())
-            });
-        }
-    }
-    cmd
+    std::process::Command::new(program)
 }
 
-/// Schreibt Browser-Zustand atomar und privat (0600): neue Temp-Datei mit
-/// `create_new` (kein Symlink-Folgen) im Zielverzeichnis, fsync, rename.
-/// Ein Symlink am Zielpfad wird durch die neue Datei ersetzt, nicht befolgt.
+/// Schreibt Browser-Zustand atomar: neue Temp-Datei mit `create_new` (kein
+/// Symlink-Folgen) im Zielverzeichnis, fsync, rename. Die Datei erbt die ACL
+/// des Benutzerprofil-Verzeichnisses. Ein Symlink am Zielpfad wird durch die
+/// neue Datei ersetzt, nicht befolgt.
 pub(crate) fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
 
@@ -92,8 +51,6 @@ pub(crate) fn atomic_write(path: &std::path::Path, data: &[u8]) -> std::io::Resu
         ));
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
         let mut file = match options.open(&temp) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -143,22 +100,9 @@ pub fn html_data_url(html: &str) -> String {
 
 #[allow(dead_code)]
 pub fn load_cef() -> Library {
-    #[cfg(target_os = "macos")]
-    let library = {
-        let loader = library_loader::LibraryLoader::new(&std::env::current_exe().unwrap(), false);
-        assert!(loader.load());
-        loader
-    };
-    #[cfg(not(target_os = "macos"))]
-    let library = Library;
-
     // Initialize the CEF API version.
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
-
-    #[cfg(target_os = "macos")]
-    crate::mac::setup_simple_application();
-
-    library
+    Library
 }
 
 /// Positional argument passed by a desktop launcher or the command line.
@@ -207,33 +151,19 @@ pub fn headless_active() -> bool {
 
 #[allow(dead_code)]
 pub fn config_dir() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("APPDATA")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|base| std::path::PathBuf::from(base).join("Oxyd"))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".config/oxyd"))
-    }
+    std::env::var_os("APPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|base| std::path::PathBuf::from(base).join("Oxyd"))
 }
 
 pub fn data_dir() -> Option<std::path::PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        std::env::var_os("LOCALAPPDATA")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(|base| std::path::PathBuf::from(base).join("Oxyd"))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        std::env::var_os("HOME")
-            .map(|home| std::path::PathBuf::from(home).join(".local/share/oxyd"))
-    }
+    std::env::var_os("LOCALAPPDATA")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(|base| std::path::PathBuf::from(base).join("Oxyd"))
 }
 
-pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut u8) {
+pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine) {
+    let sandbox_info = std::ptr::null_mut();
     let switch = CefString::from("type");
     let is_browser_process = cmd_line.has_switch(Some(&switch)) != 1;
 
@@ -244,7 +174,7 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         println!("launch browser process");
         assert_eq!(ret, -1, "cannot execute browser process");
         if headless_requested(cmd_line) {
-            println!("headless active: windowless OSR, kein X-Fenster");
+            println!("headless active: windowless OSR");
         }
     } else {
         let process_type = CefString::from(&cmd_line.switch_value(Some(&switch)));
@@ -262,7 +192,7 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     let cache_dir = if let Some(root) = session::root() {
         root.join("cef")
     } else if let Some(name) = session::profile() {
-        let base = data_dir().expect("Profile requires HOME or LOCALAPPDATA");
+        let base = data_dir().expect("Profil benötigt LOCALAPPDATA oder USERPROFILE");
         assert!(base.is_absolute());
         base.join("profiles").join(name)
     } else {
@@ -271,14 +201,12 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
     };
     let mut dirs = std::fs::DirBuilder::new();
     dirs.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut dirs, 0o700);
     dirs.create(&cache_dir)
         .expect("Cannot create Oxyd cache directory");
 
     let cache_dir = cache_dir.to_str().expect("Invalid cache path");
     let settings = Settings {
-        no_sandbox: !cfg!(feature = "sandbox") as _,
+        no_sandbox: 1,
         root_cache_path: CefString::from(cache_dir),
         cache_path: CefString::from(if session::profile().is_some() {
             cache_dir
@@ -303,9 +231,6 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
         1
     );
 
-    #[cfg(target_os = "macos")]
-    let _delegate = crate::mac::setup_simple_app_delegate();
-
     run_message_loop();
 
     shutdown();
@@ -315,7 +240,6 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine, sandbox_info: *mut
 mod tests {
     use super::positional_url;
 
-    #[cfg(unix)]
     #[test]
     fn read_bounded_rejects_oversized_files_and_directories() {
         let dir = std::env::temp_dir().join(format!(
@@ -341,11 +265,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
-    #[cfg(unix)]
     #[test]
-    fn atomic_write_is_private_and_replaces_symlinks() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn atomic_write_replaces_existing_files_and_symlinks() {
         let dir = std::env::temp_dir().join(format!(
             "oxyd-atomic-{}-{}",
             std::process::id(),
@@ -356,22 +277,29 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let target = dir.join("state.json");
-        // Bestehende Datei mit zu offenen Rechten wird ersetzt.
         std::fs::write(&target, b"alt").unwrap();
-        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
         super::atomic_write(&target, b"neu").unwrap();
         assert_eq!(std::fs::read(&target).unwrap(), b"neu");
-        let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode, 0o600);
-        // Symlink am Ziel wird ersetzt, nicht befolgt.
+
+        // Symlink am Ziel wird ersetzt, nicht befolgt (falls Symlink-Rechte bestehen).
         let outside = dir.join("outside.txt");
         std::fs::write(&outside, b"geheim").unwrap();
         std::fs::remove_file(&target).unwrap();
-        std::os::unix::fs::symlink(&outside, &target).unwrap();
-        super::atomic_write(&target, b"ersetzt").unwrap();
-        assert_eq!(std::fs::read(&outside).unwrap(), b"geheim");
-        assert_eq!(std::fs::read(&target).unwrap(), b"ersetzt");
-        assert!(std::fs::symlink_metadata(&target).unwrap().file_type().is_file());
+        match std::os::windows::fs::symlink_file(&outside, &target) {
+            Ok(()) => {
+                super::atomic_write(&target, b"ersetzt").unwrap();
+                assert_eq!(std::fs::read(&outside).unwrap(), b"geheim");
+                assert_eq!(std::fs::read(&target).unwrap(), b"ersetzt");
+                assert!(std::fs::symlink_metadata(&target).unwrap().file_type().is_file());
+            }
+            Err(error) if error.raw_os_error() == Some(1314) => {
+                std::fs::write(&target, b"neu").unwrap();
+                super::atomic_write(&target, b"ersetzt").unwrap();
+                assert_eq!(std::fs::read(&target).unwrap(), b"ersetzt");
+            }
+            Err(error) => panic!("Symlink-Anlage fehlgeschlagen: {error}"),
+        }
+
         // Keine Temp-Dateien bleiben liegen.
         let leftovers = std::fs::read_dir(&dir)
             .unwrap()
@@ -380,28 +308,6 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn child_commands_do_not_inherit_browser_fds() {
-        use std::os::fd::AsRawFd;
-        // dup2 loescht FD_CLOEXEC: ohne close_range im Kind waere FD 987
-        // fuer den Helfer sichtbar (z. B. ein CEF-Listen-Socket).
-        let devnull = std::fs::File::open("/dev/null").unwrap();
-        let fd = unsafe { libc::dup2(devnull.as_raw_fd(), 987) };
-        assert_eq!(fd, 987);
-        let inherited = super::command("sh")
-            .args(["-c", "test -e /proc/self/fd/987"])
-            .status()
-            .expect("sh starten");
-        unsafe {
-            libc::close(987);
-        }
-        assert!(
-            !inherited.success(),
-            "FD 987 wurde an den Kindprozess vererbt"
-        );
     }
 
     #[test]
@@ -414,10 +320,7 @@ mod tests {
             positional_url("about:blank"),
             Some("about:blank".to_owned())
         );
-        #[cfg(windows)]
         let (path, expected) = (r"C:\Temp\Oxyd Test.html", "file:///C:/Temp/Oxyd%20Test.html");
-        #[cfg(not(windows))]
-        let (path, expected) = ("/tmp/Oxyd Test.html", "file:///tmp/Oxyd%20Test.html");
         assert_eq!(positional_url(path), Some(expected.to_owned()));
     }
 

@@ -2,106 +2,86 @@
 
 ## Unveröffentlicht
 
+### Plattform
+
+- **Oxyd ist jetzt Windows-only (Windows x64).** Linux- und macOS-Code
+  (`linux.rs`, `mac/`, `simple_handler/linux.rs`, GTK/gsettings-Theme-Erkennung,
+  `zenity`-Dialoge, `xdg-open`), der private Unix-Socket-CDP-Server samt
+  `sha1`/`tungstenite`/`base64`-Crate-Abhängigkeiten, die Cargo-Features
+  `sandbox`/`linux-x11`, der ungenutzte `cdylib`-/`RunWinMain`-Pfad (`lib.rs`,
+  `win.rs`), Linux-Build-Skripte, APT/systemd-Updater, `.deb`-Paketierung und
+  die Linux-Jobs in CI und Release sind entfernt.
+- Historische Linux-Releases bleiben unter `v0.1.0` und `v0.2.0` erhalten.
+
 ### Browser und Oberfläche
 
-- Tab-Animationen und Ladeanzeige: Neue Tabs gleiten kurz ein und
-  geschlossene kollapieren weich (aus bei „Bewegung reduzieren“); jeder
-  ladende Tab zeigt seinen Lade-Fortschritt als dünnen Akzentbalken, auch
-  im Hintergrund; der aktive Tab trägt eine abgeblendete Akzentlinie mit
-  Glow und Flossenkanten. Tab-Zeilen bleiben zwischen Aktualisierungen
-  bestehen, damit Animationen und Tastaturfokus Titellwechsel überleben.
-- Tab-Umschalter mit Favicons, Host-/URL-Vorschau, Zustands-Badges, Suche,
-  Tastatursteuerung und Aktionen für neue, duplizierte, stummgeschaltete,
-  pausierte und wieder geöffnete Tabs.
-- Chrome-artige Tab-Leiste mit Overflow-Pfeilen, Tabs-Menü
+- Tab-Animationen und Ladeanzeige (Akzentbalken im Tab), aufgewerteter
+  Tab-Umschalter, Chrome-artige Tab-Leiste mit Overflow-Pfeilen, Tabs-Menü
   (`tabs-menu.html`) und persistentem Host-Zoom.
 - Integrierter Editor für lokale Markdown- und Textdateien mit Vorschau,
-  Speichern unter, Änderungsschutz, atomarem Speichern, Konflikterkennung und
-  zuverlässiger Übertragung großer Inhalte.
-- Startseite mit Tageszeit-Panorama: Morgengrauen, Tag, Abendrot und Nacht
-  wechseln nach Uhrzeit, mit wandernder Sonne, Sternen und stärkerer Glut am
-  Abend; feste Szene oder Automatik unter Einstellungen.
-- Suchmaschine für Startseite und Adressleiste wählbar: DuckDuckGo, Google,
-  Brave Search, Startpage, Bing, Ecosia, Qwant, Yandex und Mojeek. Bestehende
-  Profile mit der alten Google-Option werden automatisch migriert.
-- Mod-Loader kompatibel mit Opera-GX-`manifest.json`-Paketen (Theme,
-  Wallpaper, Seiten-CSS sowie einfarbige und Farbverlauf-Hintergründe).
-- Lesezeichenordner überarbeitet und Video-Kontextmenü mit Loop-Option.
+  atomarem Speichern (`MoveFileExW`) und Konflikterkennung.
+- Startseite mit Tageszeit-Panorama; wählbare Suchmaschine (DuckDuckGo, Google,
+  Brave, Startpage, Bing, Ecosia, Qwant, Yandex, Mojeek) inkl. Untermenü.
+- Mod-Loader (Opera-GX-`manifest.json` und BetterDiscord-Theme-Import);
+  Lesezeichenordner überarbeitet, Video-Kontextmenü mit Loop-Option.
 
 ### Sicherheit
 
-- `SECURITY.md` beschreibt Bedrohungsmodell, Vertrauensgrenzen und bekannte
-  Einschränkungen (u. a. Agent-Port, Tor-Fingerprinting, Update-Vertrauen).
-- Zustandsdateien werden größenbegrenzt gelesen; übergroße oder kaputte
-  Dateien führen zu sicheren Standardwerten bzw. Fehlermeldungen statt zu
-  unbegrenztem Speicherverbrauch.
-- CEF-Callbacks und UI-Pfade behandeln fehlende Fenster, Tabs und Browser ohne
-  `unwrap`/`expect`-Panics; vergiftete Mutexe werden toleriert.
-- Tor-Integrationstests prüfen zusätzlich `TZ=UTC` im gesamten CEF-Prozessbaum,
-  `host-resolver-rules` und `--disable-quic` im Netzwerkdienst, fehlendes
-  `--no-sandbox` sowie WebSocket-Traffic über den SOCKS-Proxy.
-- CI prüft `cargo clippy --all-targets -D warnings` auch für das `oxyd`-Crate
-  und führt einen eigenen `cargo audit`-Job aus; Updater und CI erzwingen
-  HTTPS auch für Redirects (`--proto-redir =https`).
-- Browser-Zustand wird zentral atomar mit Modus 0600 geschrieben
-  (`create_new`-Temp-Datei, `fsync`, `rename`); Symlinks am Zielpfad werden
-  ersetzt statt befolgt.
-- Mod-Wallpaper dürfen den Mod-Ordner nicht über Symlinks verlassen;
-  Mod-Ordner müssen echte Verzeichnisse sein.
-- Neuer Integrationstest `tests/security.sh` prüft in der CI die Isolation des
-  CDP-Endpunkts gegen Webinhalt, gesperrte `oxyd-ui:`-Navigation, private
-  Zustandsdateien und die Sandbox-Flags der CEF-Kinder.
-- Auf Unix ersetzt ein privater `0600`-Unix-Socket den bisherigen
-  Loopback-CDP-Port. CEF startet ohne Remote-Debugging-TCP-Switch; der
-  HTTP-/WebSocket-Endpunkt nutzt die in-process DevTools-API. Native
-  `--remote-debugging-port`-/`--remote-debugging-pipe`-Switches werden entfernt.
-- CDP-Agent-Port `0` wird abgelehnt.
+- `SECURITY.md` auf Windows aktualisiert (inkl. ehrlicher Darstellung, dass
+  die CEF-Renderer-Sandbox unter Windows derzeit mit `no_sandbox = 1` aus ist).
+- CDP läuft unter Windows ausschließlich bei explizitem Agent-Port auf
+  Loopback-TCP `127.0.0.1:<port>`; Port `0` (auch `"00"`) wird abgelehnt.
+- Interne `oxyd-ui:`-Aktionen bleiben durch zufälligen Prozess-Token, Geste,
+  Hauptframe und Absender-URL geschützt; Atomar-Schreiben (`create_new`,
+  `fsync`, `rename`) ersetzt Symlinks am Ziel statt ihnen zu folgen.
 
-### Windows (Beta)
+### Windows-Build und `oxyd-cli`
 
-- `oxyd-cli` läuft unter Windows ohne X11-Display: Headless-Steuerung über
-  Loopback-IPC mit Portdatei, CDP über `127.0.0.1:<port>`, Prozess-Zuordnung
-  über `GetProcessTimes` und Cache-/Daemon-Pfade unter `%LOCALAPPDATA%\Oxyd`.
-- Dateipfade mit Laufwerksbuchstaben (`C:\…`) werden auf der Kommandozeile
-  nicht mehr als URL-Schema missverstanden.
-- Dialoge ohne `zenity` (PowerShell-basiert), Systemthema über die
-  Windows-Registry und `tor.exe`/`snowflake-client.exe` ohne
-  `LD_LIBRARY_PATH`; `curl.exe` und `tor.exe` starten ohne Konsolenfenster.
-- Download-Sperre des Werbeblockers nutzt plattformübergreifend `file.lock()`.
-- `oxyd-cli up` erzeugt den Browser unter Windows mit expliziter
-  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (nur STDIO-Handles). Zuvor erbte
-  `oxyd.exe` PowerShell-Pipes und hielt sie bis zum Browser-Ende offen,
-  wodurch `oxyd-cli up` in PowerShell-Pipelines schien zu hängen.
-- Icon-Ressourcen werden per `winres` eingebettet (Multi-Size-Icons,
-  explizites Linken von `resource.lib` für die `oxyd`-Binary).
-- Build-Skript `scripts/build-win.ps1` (CEF-Download, Release-Build ohne
-  Linux-Default-Features, Bundle, SHA-256-Prüfung und `-SmokeTest`).
-- Offline-Test `tests/research.py` läuft jetzt auch unter Windows; ein eigener
-  Windows-Job in der Push-CI prüft Build, Unit-Tests, Clippy und Recherche.
+- `oxyd-cli` nutzt durchgehend Loopback-TCP für CDP und den lokalen
+  Steuerkanal (`control.sock` als TCP-Portdatei); Unix-Socket- und
+  Xvfb/`--display`/`setsid`-Code entfernt. Hilfetext und Daemon-Pfade auf
+  Windows (`%LOCALAPPDATA%\Oxyd\cache`) ausgerichtet.
+- `oxyd-cli up` erzeugt den Browser mit expliziter
+  `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` (nur STDIO). Zuvor erbte `oxyd.exe`
+  PowerShell-Pipes und hielt sie bis zum Browser-Ende offen, wodurch gepipte
+  `oxyd-cli up`-Aufrufe hingen.
+- Dateipfade mit Laufwerksbuchstaben (`C:\…`) werden nicht mehr als
+  URL-Schema fehlinterpretiert. Externe Helfer (`curl.exe`, `tor.exe`,
+  PowerShell, `reg.exe`) laufen ohne Konsolenfenster.
+- `tor info` und `tor newnym` nutzen jetzt direkt den Loopback-TCP-Client des
+  Tor-Control-Protokolls mit Cookie-Auth (statt der früheren Unix-Socket-Bridge).
+- Icon-Ressourcen über `winres` (Multi-Size-Icons) direkt in `oxyd.exe`.
+- `scripts/build-win.ps1` (CEF-Download mit SHA-1- und Größenprüfung und exakt
+  gepinnter Version, Release-Build, Bundle ohne `bootstrap*.exe`, SHA-256-
+  Prüfung und `-SmokeTest` auf einem freien CDP-Port).
+- Bundle enthalten keine ungenutzten `bootstrap.exe`/`bootstrapc.exe` mehr.
 
-### Stabilität
+### Stabilität und Tests
 
-- Verlauf, Downloads und die übrigen eingebauten Manager stürzen unter CEF 158
-  nicht mehr ab (libcef-Null-Deref in Chromiums Actor-UI); die ungenutzte
-  `GlicActorUi` ist dafür deaktiviert.
-- Kindprozesse (Filter-Download, Dialoge, Tor, externe Öffner) erben keine
-  Browser-Deskriptoren mehr; nach einem Browser-Crash bleibt der CDP-Port frei.
-  `oxyd-cli` erreicht den DevTools-Server zusätzlich über `[::1]`, falls IPv4
-  belegt ist. Desktop- und Editor-Tests legen Platzhalter für alle Filterlisten
-  an und laden nichts aus dem Netz.
-
-### Werkzeuge und Tests
-
-- Separater Editor-Integrationstest für Startargumente, Markdown/Text,
-  2-MiB-Inhalte, Lade-Fehlern, Dateikonflikte, Reload/History und das Bestätigen
-  ungespeicherter Änderungen.
+- Verlauf, Downloads und Manager stürzen unter CEF 158 nicht mehr ab
+  (`GlicActorUi` deaktiviert). Kindprozesse übernehmen keine fremden
+  Verbindungs-Handles.
 - Race-Condition in zwei Adblock-Unit-Tests behoben, die sich gegenseitig
-  die globale Ausnahmeliste geleert haben.
-- CI gibt unprivilegierte User-Namespaces unter Ubuntu 24.04 per `sysctl`
-  frei, damit CEF mit aktiviertem `sandbox`-Feature die User-NS-Sandbox
-  statt der nicht-dumpable SUID-Sandbox nutzt.
-- `tungstenite` und `sha1` sind in `oxyd` nur noch Unix-Abhängigkeiten (nur
-  der Unix-CDP-Socket nutzt sie).
+  die globale Ausnahmeliste geleert haben. Adblock-`file.lock()`-,
+  Mod-Symlink- und atomare Schreibtests laufen jetzt nativ auf Windows.
+- CI läuft nur noch auf `windows-latest` (inkl. `cargo audit` auf Windows) und
+  prüft Unit-/Engine-Tests, Clippy und die vier Offline-Python-Tests:
+  - `tests/research.py` (20 Durchläufe lokal unter Windows grün getestet,
+    5 in der CI) und `tests/extract.py` sind auf Windows portiert (UTF-8).
+  - Neu: `tests/security.py` prüft CDP-Zugriffsschutz gegen Webinhalte,
+    CSRF-Tab-Schutz, `oxyd-ui:`-Sperre und Werbeblocker gegen ein Server-Log.
+  - `tests/sessions.py` für Windows neu aufgesetzt: Profil-/Temporär-/Privat-
+    Trennung, `.onion`-Sperre außerhalb Tor und PID-Recycling-Schutz.
+  - Entfernt: die Linux-only Bash-Tests (`desktop.sh`, `editor.sh`, `adblock.sh`,
+    `security.sh`) sowie nicht mehr passende Linux-Fixtures. Native Windows-
+    Fenster-UI ist dadurch nicht mehr automatisiert abgedeckt (siehe Roadmap).
+- Release-Workflow baut eigenständig Windows-Installer und Portable-ZIP
+  ohne `needs: deb` und legt das GitHub-Release selbst an; `SHA256SUMS`
+  für die Windows-Artefakte. CEF-Download exakt gepinnt und per SHA-1/Größe
+  aus dem offiziellen Buildindex geprüft.
+- Vorbereitete Windows-Basis aus der Phase vor der Umstellung: Registry-Theme,
+  PowerShell-Dialoge, Loopback-IPC, Multi-Size-Icons und
+  Prozess-Startzeiten per `GetProcessTimes`.
 
 ## 0.2.0 – 2026-12-20
 

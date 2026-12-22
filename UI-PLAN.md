@@ -1,5 +1,7 @@
 # Oxyd – Grafikplan (Entwurf)
 
+> Hinweis: historischer Entwurf aus der frühen Projektphase (Linux/GTK). Oxyd ist inzwischen Windows-only; System-Hell/Dunkel kommt unter Windows aus der Registry.
+
 Ziel: Oxyd soll nicht nur funktionieren, sondern wie ein ruhiger, moderner
 Linux-Browser aussehen und sich in die Desktop-Umgebung einfügen. Der Plan
 ordnet, was heute steht, welche visuellen Defizite das sind und in welcher

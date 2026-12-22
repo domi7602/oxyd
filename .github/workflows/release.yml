@@ -17,80 +17,9 @@ env:
   CEF_PATH: ${{ github.workspace }}/.cef
 
 jobs:
-  deb:
-    name: Debian-Paket bauen
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v5
-
-      - name: Systempakete
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential pkg-config cmake dpkg-dev \
-            libgtk-3-dev libnss3 libnspr4 libasound2t64 libgbm1 \
-            libxkbcommon0 libx11-xcb1 libxcomposite1 libxdamage1 libxrandr2 \
-            libatk-bridge2.0-0t64 libatspi2.0-0t64 libcups2t64 libdrm2 \
-            libexpat1 libpci3
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: CEF zwischenspeichern
-        uses: actions/cache@v6
-        with:
-          path: .cef
-          key: cef-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: Version bestimmen
-        id: version
-        run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            V="${{ inputs.version }}"
-            T="v$V"
-          else
-            V="${GITHUB_REF_NAME#v}"
-            T="$GITHUB_REF_NAME"
-          fi
-          echo "version=$V" >>"$GITHUB_OUTPUT"
-          echo "tag=$T" >>"$GITHUB_OUTPUT"
-          echo "Baue $V ($T)"
-
-      - name: Bauen
-        run: |
-          cargo build --release -p oxyd -p oxyd-cli
-
-      - name: Paket bauen
-        run: |
-          cef=$(find .cef -maxdepth 4 -name libcef.so -printf '%h\n' | head -1)
-          echo "CEF: $cef"
-          scripts/package.sh \
-            --cef "$cef" \
-            --bin target/release/oxyd \
-            --cli target/release/oxyd-cli \
-            --version "${{ steps.version.outputs.version }}" \
-            --out dist
-          cd dist && sha256sum *.deb > SHA256SUMS
-
-      - name: Release veröffentlichen
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          tag="${{ steps.version.outputs.tag }}"
-          if gh release view "$tag" >/dev/null 2>&1; then
-            gh release upload "$tag" dist/* --clobber
-          else
-            gh release create "$tag" dist/* \
-              --title "Oxyd ${{ steps.version.outputs.version }}" \
-              --generate-notes \
-              --target "$GITHUB_SHA"
-          fi
-
   windows:
     name: Windows-Installer (.exe) und Portable (.zip) bauen
     runs-on: windows-latest
-    needs: deb
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
@@ -102,7 +31,7 @@ jobs:
         uses: actions/cache@v6
         with:
           path: .cef
-          key: cef-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: cef-release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
 
       - name: CEF für Windows herunterladen
         shell: pwsh
@@ -119,14 +48,10 @@ jobs:
           } else {
             throw "CEF-Version in oxyd/Cargo.toml nicht gefunden"
           }
-          Write-Host "Lade CEF $cefVer fuer windows64 vom Spotify-CDN..."
+          Write-Host "Lade CEF $cefVer (exakt) fuer windows64 vom Spotify-CDN..."
           $index = Invoke-RestMethod -Uri "https://cef-builds.spotifycdn.com/index.json"
           $entry = $index.windows64.versions | Where-Object { $_.cef_version -like "$cefVer+*" } | Select-Object -First 1
-          if (-not $entry) {
-            $major = ($cefVer -split '\.')[0]
-            $entry = $index.windows64.versions | Where-Object { $_.cef_version -like "$major.*" -and $_.channel -eq "stable" } | Select-Object -First 1
-          }
-          if (-not $entry) { throw "Kein windows64-Build fuer CEF $cefVer gefunden" }
+          if (-not $entry) { throw "Kein exakter windows64-Build fuer CEF $cefVer gefunden" }
           $file = $entry.files | Where-Object { $_.type -eq "minimal" } | Select-Object -First 1
           if (-not $file) { throw "Kein minimal-Archiv fuer $($entry.cef_version) gefunden" }
           $url = "https://cef-builds.spotifycdn.com/$($file.name)"
@@ -134,6 +59,12 @@ jobs:
           Write-Host "Download: $url"
           curl.exe -fsSL -o $archive $url
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $actualSize = (Get-Item $archive).Length
+          $actualSha1 = (Get-FileHash $archive -Algorithm SHA1).Hash.ToLowerInvariant()
+          if ($file.sha1 -and ($actualSha1 -ne $file.sha1.ToLowerInvariant() -or ($file.size -and $actualSize -ne [long]$file.size))) {
+            Remove-Item $archive -Force -ErrorAction SilentlyContinue
+            throw "SHA-1-/Groessenpruefung des CEF-Archivs fehlgeschlagen"
+          }
           tar.exe -xf $archive -C ".cef"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Remove-Item $archive -Force
@@ -156,7 +87,7 @@ jobs:
           "tag=$T" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
           Write-Host "Baue Windows $V ($T)"
 
-      - name: Bauen (ohne Linux-Sandbox/X11)
+      - name: Bauen (Windows x64)
         shell: pwsh
         run: |
           $lib = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" | Select-Object -First 1
@@ -165,7 +96,7 @@ jobs:
           $cefRoot = Split-Path $lib.DirectoryName -Parent
           $env:CEF_PATH = $cefRoot
           Write-Host "CEF_PATH=$cefRoot"
-          cargo build --release --no-default-features -p oxyd
+          cargo build --release -p oxyd
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release -p oxyd-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -178,7 +109,7 @@ jobs:
           $cef = $found.DirectoryName
           Write-Host "CEF: $cef"
           New-Item -ItemType Directory -Force -Path "stage", "dist" | Out-Null
-          Copy-Item -Path "$cef\*" -Destination "stage\" -Recurse -Force -Exclude "include", "cmake", "libcef_dll", "Debug", "tests", "*.lib", "*.pdb"
+          Copy-Item -Path "$cef\*" -Destination "stage\" -Recurse -Force -Exclude "include", "cmake", "libcef_dll", "Debug", "tests", "*.lib", "*.pdb", "bootstrap.exe", "bootstrapc.exe"
           $resDir = Join-Path (Split-Path $cef -Parent) "Resources"
           if (Test-Path $resDir) {
             Copy-Item -Path "$resDir\*" -Destination "stage\" -Recurse -Force
@@ -192,10 +123,12 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
-          & "stage\oxyd-cli.exe" --help | Out-Null
-          if ($LASTEXITCODE -ne 0) { throw "oxyd-cli.exe --help fehlgeschlagen (Exit $LASTEXITCODE)" }
+          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
+          $listener.Start()
+          $port = $listener.LocalEndpoint.Port
+          $listener.Stop()
           $env:OXYD_HEADLESS = "1"
-          $env:OXYD_AGENT_PORT = "9222"
+          $env:OXYD_AGENT_PORT = "$port"
           $env:OXYD_VIEWPORT = "1280x800"
           $proc = Start-Process -FilePath "$PWD\stage\oxyd.exe" `
             -ArgumentList "--url=about:blank" `
@@ -208,7 +141,7 @@ jobs:
                 throw "oxyd.exe wurde vorzeitig beendet (Exit $($proc.ExitCode))"
               }
               try {
-                $ver = Invoke-RestMethod -Uri "http://127.0.0.1:9222/json/version" -TimeoutSec 2
+                $ver = Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 2
                 Write-Host "CDP antwortet: $($ver.Browser)"
                 $ready = $true
                 break
@@ -217,14 +150,12 @@ jobs:
               }
             }
             if (-not $ready) {
-              throw "Timeout beim Warten auf CDP unter http://127.0.0.1:9222/json/version"
+              throw "Timeout beim Warten auf CDP unter http://127.0.0.1:$port/json/version"
             }
           } finally {
             if (-not $proc.HasExited) {
               taskkill.exe /F /T /PID $proc.Id *> $null
             }
-            Get-Process -Name "oxyd", "oxyd_helper" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-            Start-Sleep -Seconds 1
           }
 
       - name: Portable ZIP erstellen
@@ -253,7 +184,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Get-FileHash "dist\oxyd_${v}_win64_*" -Algorithm SHA256 | ForEach-Object {
             "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
-          } | Out-File -Encoding ascii "dist\SHA256SUMS-windows.txt"
+          } | Out-File -Encoding ascii "dist\SHA256SUMS"
 
       - name: Windows-Assets ins Release hochladen
         env:
@@ -262,4 +193,9 @@ jobs:
         run: |
           $tag = "${{ steps.version.outputs.tag }}"
           $files = (Get-ChildItem -File "dist").FullName
-          gh release upload $tag @files --clobber
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag @files --title "Oxyd ${{ steps.version.outputs.version }}" --generate-notes --target $env:GITHUB_SHA
+          } else {
+            gh release upload $tag @files --clobber
+          }

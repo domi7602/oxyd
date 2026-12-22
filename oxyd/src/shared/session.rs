@@ -32,7 +32,6 @@ pub fn init_profile(cmd: &CommandLine) {
         }
         let automated = super::headless_requested(cmd)
             || env::var_os("OXYD_AGENT_PORT").is_some()
-            || env::var_os("OXYD_AGENT_SOCKET").is_some()
             || [
                 "agent-port",
                 "remote-debugging-port",
@@ -98,26 +97,16 @@ fn tor_runtime() -> PathBuf {
 }
 
 fn tor_command(dir: &Path) -> Command {
-    let bin = if cfg!(windows) { "tor.exe" } else { "tor" };
+    let bin = "tor.exe";
     let bundled = dir.join(bin);
-    let has_bundled = bundled.is_file();
-    let mut cmd = if has_bundled {
+    let mut cmd = if bundled.is_file() {
         super::command(bundled)
     } else {
         super::command(bin)
     };
-    #[cfg(not(target_os = "windows"))]
-    if has_bundled {
-        cmd.env("LD_LIBRARY_PATH", dir);
-    } else {
-        cmd.env_remove("LD_LIBRARY_PATH");
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd
 }
 
@@ -145,8 +134,7 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
     super::tor::ensure_runtime(&runtime, &write_both)?;
     let transport =
         super::tor::resolve_transport(&runtime, env::var("OXYD_TOR_TRANSPORT").ok().as_deref())?;
-    #[cfg(unix)]
-    let transport_label = transport.label;
+    write_status(&dir.join("transport"), transport.label);
     let status_prefix = transport.status_prefix;
     let mut settings = format!(
         "SocksPort auto\nControlPort auto\nControlPortWriteToFile {}\nCookieAuthentication 1\nCookieAuthFile {}\nLog notice stdout\nSafeLogging 1\nClientOnly 1\n",
@@ -168,13 +156,6 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
         .stdout(Stdio::piped())
         .spawn()
         .map_err(|e| io::Error::other(format!("Tor-Start: {e}")))?;
-    #[cfg(unix)]
-    super::tor::spawn_control_server(
-        dir.clone(),
-        control_port_file,
-        cookie_file,
-        transport_label.to_owned(),
-    );
     let output = child.stdout.take().unwrap();
     session.1 = Some(child);
     let (tx, rx) = std::sync::mpsc::channel();
@@ -242,21 +223,24 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
         .map_err(|_| io::Error::other("Kein Tor-SOCKS-Port verfügbar"))
 }
 
-#[cfg(unix)]
-pub fn tor_newnym() -> io::Result<()> {
+fn tor_control() -> io::Result<super::tor::TorControl> {
     let dir = root().ok_or_else(|| io::Error::other("Keine Tor-Sitzung aktiv"))?;
-    let resp = super::tor::send_control(&dir, "newnym")?;
-    if resp == "ok" {
-        Ok(())
-    } else {
-        Err(io::Error::other(resp))
-    }
+    let port_text = fs::read_to_string(dir.join("control_port"))?;
+    let port = super::tor::parse_control_port(&port_text)
+        .ok_or_else(|| io::Error::other("Tor-Control-Port ungültig"))?;
+    super::tor::TorControl::connect(port, &dir.join("control_auth_cookie"))
 }
 
-#[cfg(unix)]
+pub fn tor_newnym() -> io::Result<()> {
+    tor_control()?.newnym()
+}
+
 pub fn tor_info() -> io::Result<String> {
-    let dir = root().ok_or_else(|| io::Error::other("Keine Tor-Sitzung aktiv"))?;
-    super::tor::send_control(&dir, "info")
+    let transport = root()
+        .and_then(|dir| fs::read_to_string(dir.join("transport")).ok())
+        .unwrap_or_else(|| "tor".to_owned());
+    let mut client = tor_control()?;
+    Ok(client.info_json(&transport).to_string())
 }
 
 pub fn tor_log() -> String {
@@ -265,25 +249,8 @@ pub fn tor_log() -> String {
         .unwrap_or_default()
 }
 
-fn resolve_executable_path(exe: PathBuf) -> PathBuf {
-    #[cfg(target_os = "linux")]
-    if let Some(raw) = exe.to_str()
-        && let Some(stripped) = raw.strip_suffix(" (deleted)")
-    {
-        let candidate = PathBuf::from(stripped);
-        if candidate.is_file() {
-            return candidate;
-        }
-        let launcher = PathBuf::from("/usr/bin/oxyd");
-        if launcher.is_file() {
-            return launcher;
-        }
-    }
-    exe
-}
-
 fn current_executable() -> io::Result<PathBuf> {
-    env::current_exe().map(resolve_executable_path)
+    env::current_exe()
 }
 
 pub fn supervise() -> io::Result<Option<i32>> {
@@ -307,9 +274,6 @@ pub fn supervise() -> io::Result<Option<i32>> {
         .env_remove("OXYD_TOR_PORT")
         .env_remove("OXYD_TOR_STATUS")
         .env("OXYD_SESSION_DIR", &session.0);
-    #[cfg(not(target_os = "windows"))]
-    cmd.env("XDG_CACHE_HOME", session.0.join("cache"))
-        .env("XDG_CONFIG_HOME", session.0.join("config"));
     for arg in args {
         if arg == "--private" || arg == "--tor" {
             continue;
@@ -334,23 +298,6 @@ pub fn supervise() -> io::Result<Option<i32>> {
         }
         cmd.arg(arg);
     }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::process::CommandExt;
-        let parent = std::process::id();
-        // Keep a forced supervisor shutdown from orphaning the CEF process.
-        unsafe {
-            cmd.pre_exec(move || {
-                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) != 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::getppid() as u32 != parent {
-                    return Err(io::Error::from_raw_os_error(libc::ESRCH));
-                }
-                Ok(())
-            });
-        }
-    }
     if use_tor {
         cmd.env("TZ", "UTC");
         cmd.env("OXYD_TOR_PORT", start_tor(&mut session)?.to_string());
@@ -359,10 +306,7 @@ pub fn supervise() -> io::Result<Option<i32>> {
 }
 
 pub(super) fn temporary() -> io::Result<Session> {
-    let base = env::var_os("XDG_RUNTIME_DIR")
-        .map(PathBuf::from)
-        .filter(|path| path.is_absolute())
-        .unwrap_or_else(env::temp_dir);
+    let base = env::temp_dir();
     let dir = base.join(format!(
         "oxyd-{}-{}",
         std::process::id(),
@@ -371,11 +315,7 @@ pub(super) fn temporary() -> io::Result<Session> {
             .unwrap_or_default()
             .as_nanos()
     ));
-    #[cfg_attr(not(unix), allow(unused_mut))]
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(&dir)?;
+    fs::DirBuilder::new().create(&dir)?;
     Ok(Session(dir, None, None))
 }
 
@@ -389,8 +329,7 @@ pub fn restrict_webrtc() -> bool {
 }
 
 fn extensions_disabled(headless: bool, private: bool) -> bool {
-    // Headless hat kein Desktop und lädt sonst systemweite Desktop-Erweiterungen
-    // wie den Plasma-Browser-Helfer, der ohne Wayland/X11 sofort abstürzt.
+    // Headless und private Sitzungen laden keine systemweiten Erweiterungen.
     headless || private
 }
 
@@ -399,10 +338,6 @@ pub fn configure(cl: &CommandLine) {
     let value = |name: &str, v: &str| {
         cl.append_switch_with_value(Some(&CefString::from(name)), Some(&CefString::from(v)))
     };
-    #[cfg(target_os = "linux")]
-    if profile().is_some() && !super::headless_requested(cl) {
-        value("password-store", "gnome-libsecret");
-    }
     if extensions_disabled(super::headless_requested(cl), private()) {
         flag("disable-extensions");
     }
@@ -502,7 +437,6 @@ pub fn open(use_tor: bool, url: Option<&str>) {
         let mut cmd = super::command(exe);
         cmd.arg(if use_tor { "--tor" } else { "--private" })
             .env_remove("OXYD_AGENT_PORT")
-            .env_remove("OXYD_AGENT_SOCKET")
             .env_remove("OXYD_SESSION_DIR")
             .env_remove("OXYD_TOR_PORT")
             .env_remove("OXYD_TOR_STATUS");

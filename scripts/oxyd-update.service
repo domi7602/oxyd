@@ -1,9 +1,0 @@
-[Unit]
-Description=Oxyd: Tor und kompatible Chromium-Patches aktualisieren
-
-[Service]
-Type=oneshot
-WorkingDirectory=%h/Projekte/oxyd
-ExecStart=/usr/bin/python3 scripts/update.py --apply
-TimeoutStartSec=30min
-Nice=10

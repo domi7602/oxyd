@@ -57,26 +57,6 @@ wrap_window_delegate! {
     impl PanelDelegate {}
 
     impl WindowDelegate {
-        fn linux_window_properties(
-            &self,
-            _window: Option<&mut Window>,
-            properties: Option<&mut LinuxWindowProperties>,
-        ) -> i32 {
-            let Some(properties) = properties else { return 0 };
-            // Match oxyd.desktop so the shell groups windows under the launcher.
-            // cef-rs 158 only writes borrowed strings back to output structs.
-            static ID: [u16; 5] = [b'o' as u16, b'x' as u16, b'y' as u16, b'd' as u16, 0];
-            let id = cef::sys::cef_string_utf16_t {
-                str_: ID.as_ptr().cast_mut(),
-                length: ID.len() - 1,
-                dtor: None,
-            };
-            properties.wayland_app_id = id.into();
-            properties.wm_class_name = id.into();
-            properties.wm_class_class = id.into();
-            1
-        }
-
         fn on_window_created(&self, window: Option<&mut Window>) {
             let browser_view = self.browser_view.borrow().clone();
             let (Some(window), Some(browser_view)) = (window, browser_view.as_ref()) else {
@@ -287,10 +267,8 @@ wrap_app! {
             };
 
             super::session::configure(cl);
-            // Use the native GTK theme. Forcing Chromium dark mode paints
-            // the maximized Wayland frame red on Alloy windows.
-            // Echtes Headless: Ozone-Headless statt X11/Wayland. Ohne das
-            // sucht CEF beim Start ein Display, auch fuer windowless Browser.
+            // Headless nutzt Ozones headless-Plattformmodul, damit CEF kein
+            // Desktop-Fenster sucht (auch fuer windowless Browser).
             if super::headless_requested(cl) {
                 cl.append_switch_with_value(
                     Some(&CefString::from("ozone-platform")), Some(&CefString::from("headless")),
@@ -434,7 +412,6 @@ wrap_browser_process_handler! {
                         None,
                     );
                 }
-                #[cfg(any(unix, windows))]
                 if let Some(client) = self.default_client() {
                     super::control::start(client);
                 }
@@ -479,7 +456,6 @@ wrap_browser_process_handler! {
                     ..Default::default()
                 };
 
-                #[cfg(target_os = "windows")]
                 let window_info = window_info.set_as_popup(Default::default(), "cefsimple");
 
                 let mut client = self.default_client();
@@ -559,10 +535,7 @@ mod tests {
 
     #[test]
     fn startup_urls_preserve_explicit_url_and_collect_desktop_arguments() {
-        #[cfg(windows)]
         let (path, expected) = (r"C:\Temp\Oxyd Test.html", "file:///C:/Temp/Oxyd%20Test.html");
-        #[cfg(not(windows))]
-        let (path, expected) = ("/tmp/Oxyd Test.html", "file:///tmp/Oxyd%20Test.html");
         let urls = collect_startup_urls(
             "https://first.example/".to_owned(),
             [

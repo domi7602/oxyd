@@ -165,25 +165,8 @@ fn get_data_uri(data: &[u8], mime_type: &str) -> String {
     format!("data:{mime_type};base64,{uri}")
 }
 
-#[cfg(target_os = "macos")]
-mod mac;
-#[cfg(target_os = "macos")]
-use mac::*;
-
-#[cfg(target_os = "windows")]
 mod win;
-#[cfg(target_os = "windows")]
 use win::*;
-
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "linux")]
-use linux::*;
-
-#[cfg(not(target_os = "macos"))]
-fn platform_show_window(_browser: Option<&mut Browser>) {
-    todo!("Implement platform_show_window for non-macOS platforms");
-}
 
 static SIMPLE_HANDLER_INSTANCE: OnceLock<Weak<Mutex<SimpleHandler>>> = OnceLock::new();
 
@@ -316,20 +299,6 @@ impl SimpleHandler {
 
         let Some(mut browser) = browser.cloned() else { return };
         super::adblock::prearm_youtube(Some(&mut browser));
-
-        // The extension manager uses Chrome style, desktop tabs use Alloy.
-        // Agent-Betrieb: sichtbares Fenster ohne Dock-Eintrag und ohne
-        // Fokus-Klau (vom CLI via OXYD_NO_DOCK=1 gesetzt). Im Headless-Modus
-        // gibt es gar kein Fenster. Etwas verzoegert, weil der X11-Window-Handle
-        // direkt nach dem Erstellen noch nicht brauchbar ist.
-        #[cfg(all(target_os = "linux", feature = "linux-x11"))]
-        if std::env::var("OXYD_NO_DOCK")
-            .map(|v| !v.is_empty() && v != "0")
-            .unwrap_or(false)
-        {
-            let mut task = ApplyWindowHints::new(std::process::id());
-            post_delayed_task(ThreadId::UI, Some(&mut task), 400);
-        }
 
         // Add to the list of existing browsers.
         self.browser_list.push(browser.clone());
@@ -840,19 +809,6 @@ wrap_load_handler! {
         ) {
             let mut inner = self.inner.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             inner.on_load_error(browser, frame, error_code, error_text, failed_url);
-        }
-    }
-}
-
-wrap_task! {
-    struct ApplyWindowHints {
-        pid: u32,
-    }
-
-    impl Task {
-        fn execute(&self) {
-            #[cfg(all(target_os = "linux", feature = "linux-x11"))]
-            crate::linux::apply_hints_to_process_windows(self.pid);
         }
     }
 }

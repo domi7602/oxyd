@@ -1,141 +1,101 @@
-# Oxyd – Roadmap
+# Oxyd – Roadmap (Windows x64)
 
-Ziel: Oxyd ergänzt die Websuche von der ersten Suchanfrage bis zur überprüfbaren
-Antwort. Der Agent plant die Recherche und bewertet Belege. Oxyd liefert ihm
-Suchtreffer, bedienbare Seiten und nachvollziehbare Quellen.
+Ziel: Oxyd ist ein eigener, schlanker **Windows-Browser** (Rust, CEF, Chromium 158)
+mit eingebautem Werbeblocker, Editor, Recherche-Belegen und einer starken
+headless Steuerung (`oxyd-cli`) für Agenten.
 
-**Stand Dezember 2026:** Die Browser-Grundlagen stehen: eigene Oberfläche mit
-Tab-Leiste, Sitzungswiederherstellung, Lesezeichen, Profile, private Fenster,
-Tor-Modus, Werbeblocker und eine headless CLI für Agenten. Die Roadmap ist
-deshalb kein Aufgabenstau mehr, sondern dokumentiert den erreichten Stand und
-die nächsten Ausbaustufen.
+**Stand Dezember 2026:** Oxyd wurde von der ursprünglichen Linux-Version auf
+**Windows-only** umgestellt. Linux/macOS-Code, Unix-CDP-Socket, `.deb`-Pakete,
+systemd-/APT-Updater und die Linux-CI sind entfernt. Die Browser-Funktionen
+stehen weitgehend; die nächsten Meilensteine machen Windows alltagstauglich und
+sicherer.
 
-## Erster durchgängiger Test: Recherche
+## 1 · Browser-Grundlagen und Agentensteuerung
 
-**Status: umgesetzt.** Der deterministische Offline-Test
-`python3 tests/research.py --runs 20` deckt den Ablauf vollständig ab.
+**Status: umgesetzt und automatisiert getestet.**
 
-Frage: „Welche Linux-Distributionen unterstützt die aktuelle stabile Version
-von VS Code offiziell, und welche Mindestversionen nennt Microsoft?“
+- Eigene Views-Oberfläche mit Tab-Leiste, Tab-Umschalter, Lesezeichenleiste,
+  Omnibox mit Vorschlägen, Sitzungswiederherstellung und Arbeitsbereichen.
+- Integrierter Editor für `.md`/`.txt` mit Vorschau, atomarem Speichern und
+  Konfliktschutz; Recherche-Seite `oxyd://research` und CLI `evidence`/`results`.
+- Eingebauter Werbeblocker (`adblock-rust`) im Browserprozess mit Shield und
+  Seiten-Ausnahmen; aktiv in normalen und privaten Sitzungen.
+- Headless CLI (`oxyd-cli`) über Loopback-CDP `127.0.0.1:<port>` mit Rollen-/
+  Namens-Snapshot, `fill`/`click`/`wait`, `extract`, `evidence`, Sitzungs- und
+  PID-Identitätsschutz und expliziter Handle-Liste beim Prozessstart (keine
+  PowerShell-Pipe-Hänger mehr).
 
-1. Suchtreffer aus einer vorhandenen Websuche als URLs übernehmen. Alternativ
-   über die DuckDuckGo-Suche in Oxyd starten. Beide Wege führen zur gleichen
-   Trefferliste mit Titel, URL, Vorschautext und Herkunft.
-2. Relevante Originalquellen in getrennten Headless-Tabs öffnen. Den Inhalt
-   lesen, weiterführenden Links folgen und bei Bedarf gezielt nachsuchen.
-3. Belegstellen mit finaler URL, Seitentitel, DOM-basiertem Abschnitt, kurzem
-   Originaltext, Abrufzeit und SHA-256 des sichtbaren Quelltexts über
-   `oxyd-cli evidence --text "…" --json` erfassen. Das versionierte Schema
-   `oxyd.evidence.v2` enthält zusätzlich Sprache, Kontext und optionalen
-   Selektor. `results` liefert Suchtreffer als `oxyd.results.v1`.
-   Suchvorschauen dienen nur zur Auswahl.
-4. Der Agent ordnet Belege den Aussagen zu, unterscheidet offizielle
-   Unterstützung von technischer Kompatibilität und benennt offene Punkte.
+**Abnahme (automatisiert auf `windows-latest` in der CI):**
+`tests/research.py`, `tests/extract.py`, `tests/security.py` und
+`tests/sessions.py` laufen offline auf lokalen HTTP-Servern. Unit-Tests
+(`--bin oxyd`, `--test engine`, `oxyd-cli`) und Clippy mit `-D warnings` sind grün.
 
-**Abnahme:** Beide Einstiege funktionieren. Jede genannte Versionsgrenze ist
-auf einer geöffneten Seite nachprüfbar. Fehlt der Beleg, bleibt die Angabe
-offen. Der lokale Test verwendet ein veraltetes Suchsnippet, eine unerreichbare
-Quelle, einen Redirect, verzögert geladenen Inhalt sowie mehrdeutige und
-versteckte Zitate. 20 aufeinanderfolgende Headless-Durchläufe laufen ohne feste
-Pausen durch; jeder Erfolgsfall erzeugt genau einen Beleg.
+## 2 · Sicherheitsniveau für den Alltag
 
-## 1 · Zuverlässig warten und klicken
+**Status: teilweise offen – wichtigster nächster Schritt.**
 
-**Status: funktional umgesetzt.**
+- Umgesetzt: Loopback-CDP ist default-aus und schützt nachweislich gegen
+  WebSocket-/CORS-/CSRF-Zugriffe aus Webinhalten; interne `oxyd-ui:`-Aktionen
+  sind per Token, Geste und Absender-URL gesperrt; Zustandsdateien werden
+  atomar geschrieben und größenbegrenzt gelesen.
+- **Offen (kritisch für Alltagsempfehlung):**
+  1. **CEF-Renderer-Sandbox unter Windows aktivieren.** Derzeit läuft Oxyd mit
+     `no_sandbox = 1` (siehe `SECURITY.md`). Ziel: Chromium-Renderer- und
+     Netzwerk-Service-Sandbox mit korrektem Bootstrap (`RunWinMain` oder CEF-
+     Subprocess-Bootstrap ohne Rückbau auf Linux-SUID-Pfade).
+  2. **Code-Signing für Windows-Builds** (Signatur-Zertifikat oder zunächst
+     transparenter Download über Releases mit geprüften `SHA256SUMS`) und
+     `SHA256SUMS`-Download in der README dokumentieren.
+  3. Automatische Windows-Updates (bzw. klarer Installer-Upgrade-Pfad) statt
+     manuellem Austausch der Dateien.
 
-- `wait --selector … --timeout-ms 5000` wartet auf ein sichtbares, eindeutiges
-  Ziel. `wait`, `click` und `fill` akzeptieren CSS oder Rolle mit optionalem
-  exakten Namen.
-- `click` misst die Position nach dem Scrollen erneut und prüft den Treffer am
-  Klickpunkt. Verdeckte oder deaktivierte Ziele werden abgelehnt beziehungsweise
-  abgewartet. Ein zweiter Klick erfolgt nicht blind.
-- Nach Aktionen prüft der Aufrufer den Folgezustand mit `wait`; das
-  Ladeereignis allein sagt nichts über nachgeladene Inhalte aus.
+**Abnahme:** Sandbox-Status in `oxyd.exe` und seinen CEF-Kindprozessen gemessen
+(kein `--no-sandbox` mehr), bestätigt durch Integrationstest auf Windows.
 
-**Abnahme:** Der Recherche-Test führt 20 headless Durchläufe aus. Bei fehlendem,
-verdecktem, deaktiviertem oder mehrdeutigem Ziel entsteht kein falscher Klick.
+## 3 · Windows-Desktop-Alltag und UI
 
-## 2 · Seiten für Agenten lesbar machen
+**Status: lokal auf Windows 11 angelaufen, CI-UI-Abdeckung offen.**
 
-**Status: auf Rolle/Name-Basis umgesetzt.**
+- Umgesetzt: PowerShell/`System.Windows.Forms`-Dialoge statt `zenity`, Systemthema
+  über die Windows-Registry (`AppsUseLightTheme`), Explorer-Integration für
+  Downloads/Ordner, Windows-Pfade (`%APPDATA%`, `%LOCALAPPDATA%`), Laufwerks-
+  pfad-Argumente und `scripts\build-win.ps1` inkl. `vswhere`-CMake-Erkennung.
+- Offen:
+  - Automatisierte UI-Abdeckung auf Windows (Fenster-Tastenkürzel Strg+T/W/L/Tab,
+    Lesezeichen per Strg+D, Sitzungswiederherstellung im Fenster) – aktuell
+    werden diese Wege lokal manuell oder nur auf früheren Linux-Bash-Tests
+    geprüft. Ziel: kleiner Windows-UI-Automation-Test oder headless-fähige
+    Editor-/Dialogprüfung.
+  - Echte Alltags-Erprobung auf Windows 11 über mehrere Tage (Fokus, Multi-
+    Monitor/DPI, Drucken, Passwort-/Autofill-Verhalten von CEF).
 
-- `snapshot` gibt sichtbare Bedienelemente als JSON mit Rolle, zugänglichem
-  Namen, Zustand und Seiten-ID aus.
-- `click` und `fill` verwenden dieselben Rollen und Namen; CSS-Selektoren
-  bleiben als Alternative verfügbar.
-- Fehler sind eindeutig und werden als nicht gefunden, deaktiviert, verdeckt
-  oder mehrdeutig beschrieben. `--json-errors` liefert stabile Fehlercodes
-  für die automatische Auswertung.
+## 4 · Tor-Modus unter Windows
 
-**Abnahme:** Ein Agent kann ein lokales Suchformular ohne Koordinaten oder
-eigenes JavaScript ausfüllen und das Ergebnis auslesen. Der Recherche-Test
-nutzt dafür `snapshot`, `fill`, `click` und `wait`.
+**Status: Code vorbereitet (Beta), Live-Test ausstehend.**
 
-## 3 · Desktop und CLI zusammenbringen
+- `tor.exe` aus `%LOCALAPPDATA%\Oxyd\runtime` bzw. `OXYD_TOR_RUNTIME` oder
+  `PATH`, ohne Konsolenfenster; SOCKS5-Erzwingung und Fingerprint-Einschränkungen
+  wie bisher. `tor info`/`tor newnym` laufen inzwischen direkt über Tor Control
+  (Loopback-TCP mit Cookie-Auth) statt über einen Unix-Socket.
+- Offen:
+  - `tor.exe` für Windows beziehen (offizielles Tor Expert Bundle mit SHA-256-
+    Prüfung im Installer oder dokumentierte manuelle Platzierung; oder On-demand-
+    Download analog zum früheren Linux-Pfad mit gepinntem Hash) und einen
+    **echten Live-Test** unter Windows durchführen (`check.torproject.org/api/ip`
+    mit `IsTor: true` und eine `.onion`-Seite).
+  - Optional lokales SOCKS5-Test-Fixture als Rust-Binary für Proxy-/Fail-closed-
+    Tests ohne externen Tor-Zugang (portabel aus dem früheren `sessions.py`).
 
-**Status: umgesetzt.**
+## 5 · Release und Qualität
 
-- `oxyd://home` ist die gemeinsame Startseite für Adressleiste, CLI und neue
-  Tabs.
-- Tab-Leiste, Strg+T/W/Tab und Links mit neuem Ziel im Tab sind vorhanden.
-- Desktop-Fokus und CLI-Ziel sind getrennt; stabile Tab-IDs und `--page`
-  erlauben die gezielte Bedienung von Hintergrundtabs.
-- Sitzungswiederherstellung, Verlauf und Lesezeichen sind implementiert.
+**Status: Windows-CI aktiv, Release-Workflow Windows-only.**
 
-**Abnahme:** Drei Tabs öffnen, per CLI gezielt den Hintergrundtab bedienen,
-aktiven Tab schließen und die verbleibenden Tabs nach Neustart wiederfinden.
-Der Desktop-Test `bash tests/desktop.sh` prüft diese Zusammenarbeit.
-
-## 4 · Profile und Datenschutz
-
-**Status: umgesetzt.**
-
-- Getrennte Datenverzeichnisse für Desktop und Agenten, optionale flüchtige
-  Agentenprofile und CLI-Zustand pro CDP-Instanz sind vorhanden.
-- Der eingebaute Werbeblocker filtert Netzwerk- und kosmetische Regeln im
-  Browserprozess. Private Sitzungen filtern ebenfalls, Tor-Sitzungen nicht.
-- Das Shield zeigt Blockierungen je Seite, die häufigsten blockierten Hosts
-  und die Sitzungssumme. Ausnahmen lassen sich pro Website umschalten.
-- CDP bleibt beim normalen Desktop-Start aus; auf Unix horcht es nur auf einem
-  privaten `0600`-Unix-Socket, nicht auf Loopback.
-
-**Abnahme:** `tests/sessions.py`, `tests/adblock.sh` und
-`cargo test -p oxyd --test engine` prüfen Profiltrennung, Proxy-Schutz,
-Filterwirkung und Ausnahmen.
-
-## 5 · Browser-UX und Alltag
-
-**Status: Ausbau für v0.2 umgesetzt.**
-
-- Tab-Leiste mit Favicons, Lade- und Pausensymbolen, Mittelklick und
-  Umsortieren per Maus oder Tastatur. Die Omnibox wechselt zu offenen Tabs.
-- Startseite mit lokalen Schnellzugriffen und „Zuletzt geschlossen“.
-  `oxyd://settings` bündelt Suche, Startseite, Akzente, Cookies und Verlauf.
-- `oxyd://workspaces` speichert Web-Tabs eines Fensters mit Reihenfolge
-  und Auswahl und öffnet sie in einem neuen Fenster.
-- „Als Quelle speichern“ übernimmt markierte Textstellen nach denselben
-  Regeln wie die CLI. `oxyd://research` zeigt Belege und exportiert Markdown.
-
-**Abnahme:** `tests/desktop.sh` prüft unter anderem die Tab-Reihenfolge,
-den Wechsel ohne Neuladen, Arbeitsbereiche und die Übereinstimmung von
-Desktop- und CLI-Belegen. `tests/adblock.sh` schaltet die Ausnahme im Shield.
-
-Ladebalken in den Tabs und das aufgewertete Tabs-Menü sind ebenfalls umgesetzt.
-
-## 6 · Qualität und Release
-
-**Status: 0.2.0 veröffentlicht (2026-12-20).** Die Version steht als Tag
-`v0.2.0` und über den Release-Workflow auf GitHub Releases bereit: `.deb`
-für Ubuntu amd64 sowie Windows-Installer und Portable-ZIP. Die CI führt
-Recherche-, Extraktions-, Sitzungs-, Desktop-, Sicherheits-, Editor- und
-Werbeblocker-Tests aus. Die lokalen Praxisprüfungen umfassten zusätzlich
-native Wayland-Eingaben für Tab-Wechsel, Tab-Verschieben und das
-Recherche-Kontextmenü.
-
-Nächste Ausbaustufe: Windows-Portierung von der Beta zur stabilen Nutzung.
-Lokale Grün-Prüfung auf einem echten Windows-11-PC (Unit-Tests, Release-Build
-über `scripts/build-win.ps1`, `oxyd-cli`-Smoke-Test und Desktop-Fenster) ist
-bereits erfolgt; der Offline-Recherchetest läuft ebenfalls unter Windows, und
-die Push-CI hat einen eigenen Windows-Job. Die Linux-CI läuft wieder grün.
-Offen sind die weitere Desktop-Alltagsprüfung, der Tor-Modus mit `tor.exe`
-live unter Windows sowie Code-Signing für die Windows-Pakete.
+- `.github/workflows/ci.yml` baut unter `windows-latest` Release und Bundle,
+  führt Unit-/Engine-Tests, Clippy und alle vier Offline-Python-Tests aus und
+  prüft `cargo audit` auf Windows.
+- `.github/workflows/release.yml` baut ohne Linux-Vorjob Installer
+  (`win64_setup.exe`), Portable (`win64_portable.zip`) und `SHA256SUMS` und legt
+  das GitHub-Release direkt selbst an (oder aktualisiert es).
+- Nächster Schritt: nach lokalen Prüfungen und grüner CI eine Windows-Beta-Version
+  (z. B. `0.3.0-beta.1` oder `0.3.0`) taggen und über den Release-Workflow
+  ausliefern; `README.md`-Release-Verweis und `CHANGELOG.md` dann final datieren.

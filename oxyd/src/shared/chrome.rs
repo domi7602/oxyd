@@ -2129,10 +2129,7 @@ pub fn command(id: i32) {
                 && !entry.full_path.is_empty()
                 && let Some(parent) = std::path::Path::new(&entry.full_path).parent()
             {
-                #[cfg(target_os = "windows")]
                 let _ = super::command("explorer").arg(parent).spawn();
-                #[cfg(not(target_os = "windows"))]
-                let _ = super::command("xdg-open").arg(parent).spawn();
             }
         }
         CLEAR_DOWNLOADS => {

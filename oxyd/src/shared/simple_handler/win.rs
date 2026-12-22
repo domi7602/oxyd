@@ -16,3 +16,13 @@ pub fn platform_title_change(browser: Option<&mut Browser>, title: Option<&CefSt
     let title: Vec<_> = title.encode_utf16().chain(iter::once(0)).collect();
     unsafe { SetWindowTextW(window, title.as_ptr()) };
 }
+
+pub fn platform_show_window(browser: Option<&mut Browser>) {
+    let Some(window) = window_from_browser(browser) else {
+        return;
+    };
+    unsafe {
+        ShowWindow(window, SW_SHOW);
+        SetForegroundWindow(window);
+    }
+}

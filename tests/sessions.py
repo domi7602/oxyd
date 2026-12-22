@@ -1,232 +1,121 @@
-"""Local integration test for the built Linux bundle and release CLI."""
+"""Windows-Sitzungs- und Profil-Isolationstest (offline, ohne Bash).
+
+Prueft Profil-Persistenz, Temporaerprofile, private Sitzungen, onion-Sperre
+ausserhalb von Tor und den Schutz gegen PID-Wiederverwendung.
+"""
 from contextlib import ExitStack
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
-import os
 from pathlib import Path
-import signal
-import socket
 import subprocess
+import sys
 import tempfile
-import threading
-import time
 
-ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / 'target/release/oxyd-cli'
+from offline_env import BUNDLE, free_port, prepare_env, cli
 
-
-class Site(BaseHTTPRequestHandler):
-    hits = 0
-
-    def do_GET(self):
-        Site.hits += 1
-        self.send_response(200)
-        self.send_header('Content-Type', 'text/html')
-        self.end_headers()
-        self.wfile.write(b'<title>Local test</title>unproxied')
-
-    def log_message(self, *_):
-        pass
+PAGE = '<!doctype html><html lang="de"><title>Sitzungstest</title><main>Sitzungstest</main></html>'
 
 
-def free_port():
-    with socket.socket() as sock:
-        sock.bind(('127.0.0.1', 0))
-        return str(sock.getsockname()[1])
+def daemon_dir(env: dict, port: str) -> Path:
+    base = Path(env['LOCALAPPDATA']) / 'Oxyd' / 'cache'
+    if int(port) == 9222:
+        return base / 'daemon'
+    return base / 'instances' / port / 'daemon'
 
 
 def main():
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import threading
+
+    class Site(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = PAGE.encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory()))
         site = stack.enter_context(ThreadingHTTPServer(('127.0.0.1', 0), Site))
         threading.Thread(target=site.serve_forever, daemon=True).start()
         stack.callback(site.shutdown)
         url = f'http://127.0.0.1:{site.server_port}/'
-        env = dict(os.environ, HOME=str(tmp), XDG_RUNTIME_DIR=str(tmp),
-                   OXYD_TOR_RUNTIME=str(tmp))
-        env.pop('OXYD_AGENT_SOCKET', None)
+        env = prepare_env(tmp)
 
-        def cmdline(pid):
-            try:
-                return Path(f'/proc/{pid}/cmdline').read_bytes().replace(b'\0', b' ').decode(errors='replace')
-            except OSError:
-                return ''
+        def run(port: str, *args, fail: bool = False) -> str:
+            return cli(env, port, *args, fail=fail)[0]
 
-        def environ(pid):
-            try:
-                return Path(f'/proc/{pid}/environ').read_bytes().split(b'\0')
-            except OSError:
-                return []
+        # 1) Benanntes Profil behaelt localStorage, Temporärprofil nicht.
+        p1 = free_port()
+        run(p1, 'up', '--profile', 'profil-a', '--url', url, '--bundle', str(BUNDLE))
+        assert run(p1, 'eval', "localStorage.setItem('k','wert-1'); 'ok'") == 'ok'
+        run(p1, 'down')
+        run(p1, 'up', '--profile', 'profil-a', '--url', url, '--bundle', str(BUNDLE))
+        assert run(p1, 'eval', "localStorage.getItem('k')") == 'wert-1'
+        run(p1, 'down')
 
-        def process_tree(pid):
-            parents = {}
-            for entry in Path('/proc').iterdir():
-                if not entry.name.isdigit():
-                    continue
-                try:
-                    stat = (entry / 'stat').read_text()
-                    parents[int(entry.name)] = int(stat.rsplit(')', 1)[1].split()[1])
-                except (OSError, ValueError, IndexError):
-                    continue
-            seen, todo = [pid], [pid]
-            while todo:
-                parent = todo.pop()
-                for child, ppid in parents.items():
-                    if ppid == parent and child not in seen:
-                        seen.append(child)
-                        todo.append(child)
-            return seen
-        # Stand-in for the Tor process. No connection to the public Tor network.
-        stub = tmp / 'tor'
-        stub.write_text((Path(__file__).with_name('socks_fixture.py')).read_text())
-        stub.chmod(0o700)
+        p2 = free_port()
+        run(p2, 'up', '--url', url, '--bundle', str(BUNDLE))
+        run(p2, 'eval', "localStorage.setItem('tmpkey','geheim'); 'ok'")
+        run(p2, 'down')
+        run(p2, 'up', '--url', url, '--bundle', str(BUNDLE))
+        assert run(p2, 'eval', "String(localStorage.getItem('tmpkey'))") == 'null'
+        run(p2, 'down')
+        print('OK: Benanntes Profil persistent, Temporaerprofil fluechtig')
 
-        def cli(port, *args, fail=False):
-            proc = subprocess.run([CLI, '--port', port, *args], env=env, cwd=ROOT,
-                                  text=True, capture_output=True, timeout=40)
-            assert (proc.returncode != 0) == fail, (args, proc.stdout, proc.stderr)
-            return proc.stdout.strip()
+        # 2) Private Sitzung: inkompatibel mit --profile, kein persistenter Profilordner.
+        run(p2, 'up', '--private', '--profile', 'profil-a', '--url', url, fail=True)
+        run(p2, 'up', '--private', '--url', url, '--bundle', str(BUNDLE))
+        run(p2, 'eval', "localStorage.setItem('priv','nur-dort'); 'ok'")
+        run(p2, 'down')
+        profil_a_local = tmp / 'local' / 'Oxyd' / 'profiles' / 'profil-a'
+        assert profil_a_local.is_dir(), 'Benanntes Profil-Verzeichnis fehlt'
+        assert run(p2, 'up', '--url', url, '--bundle', str(BUNDLE))
+        assert run(p2, 'eval', "String(localStorage.getItem('priv'))") == 'null'
+        run(p2, 'down')
+        print('OK: Private Sitzung isoliert und fluechtig')
 
-        def start(*args):
-            port = free_port()
-            cli(port, 'up', *args)
-            stack.callback(cli, port, 'down')
-            return port
+        # 3) .onion ausserhalb von Tor darf nicht direkt aufgeloest werden.
+        run(p2, 'up', '--url', url, '--bundle', str(BUNDLE))
+        run(p2, 'goto', 'http://testsiteexample.onion/', fail=True)
+        after_onion = run(p2, 'eval', 'location.href')
+        assert not after_onion.startswith('http://testsiteexample.onion/'), after_onion
+        run(p2, 'down')
+        print('OK: .onion ausserhalb von Tor nicht direkt aufgerufen')
 
-        normal = start('--profile', 'test', '--url', url)
-        anonymous = start('--url', url)
-        cli(anonymous, 'eval', 'localStorage.k="agent";document.cookie="a=agent;Max-Age=3600"')
-        cli(anonymous, 'down')
-        cli(anonymous, 'up', '--url', url)
-        assert cli(anonymous, 'eval', 'document.cookie || localStorage.k || "empty"') == 'empty'
-        cli(anonymous, 'down')
-        private = start('--private', '--url', url)
-        tor = start('--tor')
-        cli(normal, 'eval', 'localStorage.k="normal";document.cookie="a=normal"')
-        for port in (normal, private):
-            cli(port, 'goto', 'http://example.onion/', fail=True)
-        assert not (tmp / 'seen').exists() or 'example.onion' not in (tmp / 'seen').read_text()
-        assert cli(private, 'eval', 'document.cookie || localStorage.k || "empty"') == 'empty'
-        cli(private, 'eval', 'localStorage.k="private";document.cookie="a=private"')
-        assert cli(normal, 'eval', 'document.cookie+":"+localStorage.k') == 'a=normal:normal'
-        cli(private, 'down')
-        cli(private, 'up', '--private', '--url', url)
-        assert cli(private, 'eval', 'document.cookie || localStorage.k || "empty"') == 'empty'
-
-        for target in ('http://example.onion/', 'http://oxyd-test.invalid/', url):
-            cli(tor, 'goto', target)
-            assert cli(tor, 'read') == 'proxied'
-        assert 'example.onion' in (tmp / 'seen').read_text()
-        assert 'oxyd-test.invalid' in (tmp / 'seen').read_text()
-        # Auch WebSocket-Verbindungen laufen ueber den SOCKS-Proxy.
-        cli(tor, 'eval', '''(async () => {
-            const ws = new WebSocket('ws://example.onion:4321/socket');
-            await new Promise(resolve => {
-                ws.onopen = ws.onerror = ws.onclose = resolve;
-                setTimeout(resolve, 900);
-            });
-            return 'done';
-        })()''')
-        assert 'example.onion 4321' in (tmp / 'seen').read_text()
-        # Tor-Prozessbaum: Zeitzone UTC fuer Browser und alle CEF-Kinder,
-        # Netzwerkdienst nur mit Proxy-DNS und ohne QUIC, nirgends --no-sandbox.
-        supervisor = int((tmp / '.cache/oxyd/instances' / tor / 'daemon/browser.pid').read_text())
-        tree = process_tree(supervisor)
-        browsers = [
-            pid for pid in tree
-            if pid != supervisor and '--type=' not in cmdline(pid)
-            and 'oxyd.exe' in cmdline(pid)
-        ]
-        assert len(browsers) == 1, (browsers, [(p, cmdline(p)[:80]) for p in tree])
-        tor_browser = browsers[0]
-        for pid in [tor_browser] + process_tree(tor_browser):
-            assert b'TZ=UTC' in environ(pid), (pid, cmdline(pid)[:80])
-            assert '--no-sandbox' not in cmdline(pid), (pid, cmdline(pid)[:80])
-        network = [
-            cmdline(pid) for pid in process_tree(tor_browser)
-            if '--utility-sub-type=network.mojom.NetworkService' in cmdline(pid)
-        ]
-        assert network, 'Netzwerkdienst nicht gefunden'
-        assert '--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE 127.0.0.1' in network[0]
-        assert '--disable-quic' in network[0]
-        assert cli(tor, 'eval', 'Intl.DateTimeFormat().resolvedOptions().timeZone') == 'UTC'
-        assert cli(tor, 'eval', '!!document.createElement("canvas").getContext("webgl")') == 'false'
-        assert cli(tor, 'eval', '''(() => {
-            const c = document.createElement('canvas');
-            c.getContext('2d').fillRect(0,0,20,20);
-            try { return c.toDataURL().length > 10; } catch { return false; }
-        })()''') == 'false'
-        # STUN is UDP. A direct WebRTC request would bypass the SOCKS proxy.
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as stun:
-            stun.bind(('127.0.0.1', 0))
-            stun.settimeout(.3)
-            result = cli(tor, 'eval', '''(async () => {
-                const pc = new RTCPeerConnection({iceServers:[{urls:"stun:127.0.0.1:PORT"}]});
-                const candidates = [];
-                pc.onicecandidate = e => { if (e.candidate) candidates.push(e.candidate.type); };
-                pc.createDataChannel("test");
-                await pc.setLocalDescription(await pc.createOffer());
-                await new Promise(resolve => setTimeout(resolve, 1200));
-                pc.close();
-                return candidates.length;
-            })()'''.replace('PORT', str(stun.getsockname()[1])))
-            assert result == '0', result
-            try:
-                stun.recv(128)
-            except TimeoutError:
-                pass
-            else:
-                raise AssertionError('WebRTC contacted STUN directly')
-        assert '100%' in cli(tor, 'tor', 'status')
-        (tmp / 'stop').touch()
-        for _ in range(50):
-            if 'gesperrt' in cli(tor, 'tor', 'status'):
-                break
-            time.sleep(.1)
-        else:
-            raise AssertionError('Proxy failure not detected')
-        hits = Site.hits
-        cli(tor, 'goto', url + 'offline', fail=True)
-        assert Site.hits == hits
-        cli(tor, 'down')
-        # Simulate the CEF process dying. Its supervisor must clean up.
-        pid_file = tmp / '.cache/oxyd/instances' / private / 'daemon/browser.pid'
-        parent = pid_file.read_text().strip()
-        children = Path(f'/proc/{parent}/task/{parent}/children').read_text().split()
-        assert len(children) == 1
-        os.kill(int(children[0]), signal.SIGKILL)
-        for _ in range(50):
-            if not list(tmp.glob('oxyd-*')):
-                break
-            time.sleep(.1)
-        cli(private, 'down')
-        assert not list(tmp.glob('oxyd-*')), 'Temporary profile left behind'
-
-        # A stale PID file must never terminate an unrelated process whose PID
-        # has been reused. Starting a new daemon may replace the stale record.
-        stale_port = free_port()
-        daemon = tmp / '.cache/oxyd/instances' / stale_port / 'daemon'
-        daemon.mkdir(parents=True)
-        sleeper = subprocess.Popen(['sleep', '30'])
+        # 4) PID-Wiederverwendung: fremder Prozess mit gefälschter PID-Datei wird nicht getötet.
+        p3 = free_port()
+        sleeper = subprocess.Popen(
+            [sys.executable, '-c', 'import time; time.sleep(90)'],
+            creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
         try:
-            (daemon / 'browser.pid').write_text(str(sleeper.pid))
-            identity = {
+            ddir = daemon_dir(env, p3)
+            ddir.mkdir(parents=True, exist_ok=True)
+            (ddir / 'browser.pid').write_text(str(sleeper.pid), encoding='utf-8')
+            fake_id = {
                 'version': 1,
                 'pid': sleeper.pid,
-                'start_time': 0,
-                'boot_id': Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
+                'start_time': 1,
+                'boot_id': 'windows-filetime',
             }
-            (daemon / 'browser.identity.json').write_text(json.dumps(identity))
-            cli(stale_port, 'down', fail=True)
-            assert sleeper.poll() is None, 'down killed a reused PID'
-            cli(stale_port, 'up', '--url', url)
-            assert sleeper.poll() is None, 'up killed a reused PID'
-            cli(stale_port, 'down')
-            assert sleeper.poll() is None, 'down killed the wrong process'
+            (ddir / 'browser.identity.json').write_text(json.dumps(fake_id), encoding='utf-8')
+
+            run(p3, 'down', fail=True)
+            assert sleeper.poll() is None, 'Fremder Prozess wurde von down beendet!'
+
+            run(p3, 'up', '--url', url, '--bundle', str(BUNDLE))
+            assert sleeper.poll() is None, 'Fremder Prozess wurde von up beendet!'
+            run(p3, 'down')
+            assert sleeper.poll() is None, 'Fremder Prozess wurde nach Neustart beendet!'
+            print('OK: PID-Identitaetsschutz verhindert Beenden fremder Prozesse')
         finally:
-            sleeper.terminate()
-            sleeper.wait()
-        print('OK: private storage, Tor, crash cleanup and stale PID protection')
+            sleeper.kill()
+            sleeper.wait(timeout=10)
 
 
 if __name__ == '__main__':

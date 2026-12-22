@@ -7,14 +7,10 @@
 //! Erkennung in dieser Reihenfolge:
 //! 1. `OXYD_THEME=light|dark` (explizit, auch zum Testen)
 //! 2. Windows: `HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize\AppsUseLightTheme`
-//! 3. Linux/Unix: `gsettings get org.gnome.desktop.interface color-scheme`
-//! 4. Linux/Unix: `~/.config/gtk-{3.0,4.0}/settings.ini`
-//! 5. Dunkel als Default
+//! 3. Dunkel als Default
 
 use cef::{ColorId, ImplWindow, Insets, MenuColorType, Size, Window};
 use std::env;
-#[cfg(not(target_os = "windows"))]
-use std::path::PathBuf;
 use std::sync::OnceLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -227,23 +223,12 @@ fn detect_mode() -> Mode {
         && let Some(mode) = Mode::parse(&value) {
             return mode;
         }
-    #[cfg(target_os = "windows")]
     if let Some(mode) = windows_registry_mode() {
         return mode;
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        if let Some(mode) = gsettings_color_scheme() {
-            return mode;
-        }
-        if let Some(mode) = gtk_settings_mode() {
-            return mode;
-        }
     }
     Mode::Dark
 }
 
-#[cfg(any(target_os = "windows", test))]
 fn mode_from_windows_reg_output(output: &str) -> Option<Mode> {
     for line in output.lines() {
         if !line.to_ascii_lowercase().contains("appsuselighttheme") {
@@ -259,7 +244,6 @@ fn mode_from_windows_reg_output(output: &str) -> Option<Mode> {
     None
 }
 
-#[cfg(target_os = "windows")]
 fn windows_registry_mode() -> Option<Mode> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -280,83 +264,6 @@ fn windows_registry_mode() -> Option<Mode> {
     mode_from_windows_reg_output(&text)
 }
 
-#[cfg(not(target_os = "windows"))]
-fn gsettings_value(key: &str) -> Option<String> {
-    let output = super::command("gsettings")
-        .args(["get", "org.gnome.desktop.interface", key])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let value = String::from_utf8_lossy(&output.stdout).trim().to_string();
-    let value = value.trim_matches('\'').trim_matches('"').to_lowercase();
-    (!value.is_empty()).then_some(value)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn gsettings_color_scheme() -> Option<Mode> {
-    let scheme = gsettings_value("color-scheme")?;
-    if scheme.contains("dark") {
-        Some(Mode::Dark)
-    } else {
-        // "default" und "prefer-light" werden als hell behandelt.
-        Some(Mode::Light)
-    }
-}
-
-#[cfg(not(target_os = "windows"))]
-fn gtk_settings_mode() -> Option<Mode> {
-    let home = PathBuf::from(env::var_os("HOME")?);
-    for version in ["gtk-3.0", "gtk-4.0"] {
-        let path = home.join(".config").join(version).join("settings.ini");
-        if let Ok(text) = std::fs::read_to_string(path)
-            && let Some(mode) = mode_from_gtk_settings(&text) {
-                return Some(mode);
-            }
-    }
-    None
-}
-
-/// Wertet die `[Settings]`-Zeilen einer GTK-settings.ini aus.
-#[cfg(any(not(target_os = "windows"), test))]
-pub(crate) fn mode_from_gtk_settings(text: &str) -> Option<Mode> {
-    let mut prefer_dark = None;
-    let mut theme_name: Option<String> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-            continue;
-        }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        match key.trim() {
-            "gtk-application-prefer-dark-theme" => {
-                prefer_dark = match value.trim() {
-                    "1" | "true" => Some(true),
-                    "0" | "false" => Some(false),
-                    _ => None,
-                };
-            }
-            "gtk-theme-name" => {
-                theme_name = Some(value.trim().to_ascii_lowercase());
-            }
-            _ => {}
-        }
-    }
-    if let Some(dark) = prefer_dark {
-        return Some(if dark { Mode::Dark } else { Mode::Light });
-    }
-    theme_name.map(|name| {
-        if name.contains("dark") || name.contains("night") {
-            Mode::Dark
-        } else {
-            Mode::Light
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -367,22 +274,6 @@ mod tests {
         assert_eq!(Mode::parse("HELL"), Some(Mode::Light));
         assert_eq!(Mode::parse("dunkel"), Some(Mode::Dark));
         assert_eq!(Mode::parse("unbekannt"), None);
-    }
-
-    #[test]
-    fn gtk_ini_dunkel_vor_hell() {
-        let text = "[Settings]\ngtk-theme-name=Mint-Y\ngtk-application-prefer-dark-theme=1\n";
-        assert_eq!(mode_from_gtk_settings(text), Some(Mode::Dark));
-        let text = "[Settings]\ngtk-theme-name=Mint-Y-Dark\ngtk-application-prefer-dark-theme=0\n";
-        assert_eq!(mode_from_gtk_settings(text), Some(Mode::Light));
-    }
-
-    #[test]
-    fn gtk_ini_zieht_themenname_heran() {
-        let text = "[Settings]\ngtk-theme-name=Adwaita-dark\n";
-        assert_eq!(mode_from_gtk_settings(text), Some(Mode::Dark));
-        let text = "[Settings]\ngtk-theme-name=Adwaita\n";
-        assert_eq!(mode_from_gtk_settings(text), Some(Mode::Light));
     }
 
     #[test]

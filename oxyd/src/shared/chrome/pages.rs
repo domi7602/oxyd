@@ -271,16 +271,9 @@ pub(super) fn refresh() {
         } else if page == "tor-internals" {
             let active = session::tor();
             let info: Option<Value> = if active {
-                #[cfg(unix)]
-                {
-                    session::tor_info()
-                        .ok()
-                        .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                }
-                #[cfg(not(unix))]
-                {
-                    None
-                }
+                session::tor_info()
+                    .ok()
+                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
             } else {
                 None
             };
@@ -465,17 +458,8 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             notice("Tor-Fenster wird gestartet…".into());
         }
         ("tor-internals", "newnym") => {
-            #[cfg(unix)]
-            {
-                session::tor_newnym()?;
-                notice("Neue Tor-Identität angefordert (SIGNAL NEWNYM).".into());
-            }
-            #[cfg(not(unix))]
-            {
-                return Err(io::Error::other(
-                    "Tor-Control wird aktuell nur unter Unix unterstützt.",
-                ));
-            }
+            session::tor_newnym()?;
+            notice("Neue Tor-Identität angefordert (SIGNAL NEWNYM).".into());
         }
         ("home", "hide") if persistent() => {
             let site = url::Url::parse(get("site"))
