@@ -25,10 +25,16 @@ cargo build --release -p oxyd-cli
 ```
 
 Oder komplett (CEF-Prüfung/Download nach `.cef/`, Build, Bundle nach
-`target\bundle\` und SHA-256-Prüfung):
+`target\bundle\` und SHA-256-Prüfung, optional mit Headless-Smoke-Test):
 
 ```powershell
-.\scripts\build-win.ps1
+.\scripts\build-win.ps1 -SmokeTest
+```
+
+Offline-End-to-End-Test der Agenten-Steuerung (lokale HTTP-Seiten, kein Netz):
+
+```powershell
+python tests/research.py --runs 5
 ```
 
 Nach dem Bauen bzw. Kopieren nach `target\bundle\` mit `Get-FileHash` prüfen,

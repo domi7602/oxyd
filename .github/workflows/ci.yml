@@ -101,6 +101,57 @@ jobs:
             'https://pgl.yoyo.org/adservers/serverlist.php?hostformat=adblockplus&showintro=0&mimetype=plaintext'
           cargo test -p oxyd --test engine -- --nocapture
 
+  windows:
+    name: Windows (Build, Tests, Recherche)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      # Vermeidet sporadische rustc-dep_graph-Abbrueche (Stack-Overflow) unter Windows.
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: CEF zwischenspeichern
+        uses: actions/cache@v6
+        with:
+          path: .cef
+          key: cef-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+
+      - name: CEF, Release-Build und Bundle
+        shell: pwsh
+        run: |
+          .\scripts\build-win.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Unit-Tests und Clippy
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          foreach ($sub in @(
+              "Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin",
+              "Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja")) {
+            $dir = Join-Path $vsPath $sub
+            if (Test-Path $dir) { $env:Path = "$dir;$env:Path" }
+          }
+          cargo test -p oxyd --no-default-features --bin oxyd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test -p oxyd-cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy -p oxyd --no-default-features --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo clippy -p oxyd-cli --all-targets -- -D warnings
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Belegbare Recherche (Windows headless)
+        shell: pwsh
+        run: |
+          python tests/research.py --runs 5
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   audit:
     name: Abhängigkeiten prüfen (cargo audit)
     runs-on: ubuntu-24.04

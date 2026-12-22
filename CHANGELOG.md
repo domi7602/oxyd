@@ -76,6 +76,8 @@
   explizites Linken von `resource.lib` für die `oxyd`-Binary).
 - Build-Skript `scripts/build-win.ps1` (CEF-Download, Release-Build ohne
   Linux-Default-Features, Bundle, SHA-256-Prüfung und `-SmokeTest`).
+- Offline-Test `tests/research.py` läuft jetzt auch unter Windows; ein eigener
+  Windows-Job in der Push-CI prüft Build, Unit-Tests, Clippy und Recherche.
 
 ### Stabilität
 

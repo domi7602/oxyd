@@ -20,7 +20,7 @@ import threading
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[1]
-CLI = ROOT / 'target/release/oxyd-cli'
+CLI = ROOT / 'target/release' / ('oxyd-cli.exe' if os.name == 'nt' else 'oxyd-cli')
 QUOTE = 'Ubuntu 22.04 und 24.04'
 SECTION = 'Unterstützte Distributionen'
 
@@ -165,13 +165,19 @@ def stop(env, port):
 def research_run(base, run_number):
     with tempfile.TemporaryDirectory() as tmp:
         env = dict(os.environ, HOME=tmp, XDG_RUNTIME_DIR=tmp)
+        if os.name == 'nt':
+            env['LOCALAPPDATA'] = tmp
+            env['APPDATA'] = tmp
         env.pop('OXYD_AGENT_SOCKET', None)
         env.pop('DISPLAY', None)
         env.pop('WAYLAND_DISPLAY', None)
         # Keine Filterdownloads waehrend des Tests: Platzhalter listen wie im
         # Desktop-Test halten die Engine offline und verhindern Schreibzugriffe
         # waehrend des Aufraeumens.
-        filters = Path(tmp) / '.local/share/oxyd/filters'
+        if os.name == 'nt':
+            filters = Path(tmp) / 'Oxyd/filters'
+        else:
+            filters = Path(tmp) / '.local/share/oxyd/filters'
         filters.mkdir(parents=True)
         for name in ('easylist', 'easyprivacy', 'badware', 'pgl'):
             (filters / f'{name}.txt').write_text('! offline placeholder\n' * 200)

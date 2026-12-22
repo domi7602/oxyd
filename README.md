@@ -209,9 +209,12 @@ Suchvorschauen allein sind keine Belegquelle: Erst die ursprüngliche Seite
 öffnen, dann `evidence` ausführen.
 
 Der deterministische Offline-Test `python3 tests/research.py --runs 20`
-prüft den vollständigen Ablauf: lokale Suche mit veraltetem Snippet,
-strukturierte Trefferliste, Öffnen und Lesen der Originalquelle, Redirect,
-verzögerten Inhalt sowie fehlende, mehrdeutige und versteckte Belege.
+(unter Windows PowerShell: `python tests/research.py --runs 5` – benötigt
+ein vorheriges `.\scripts\build-win.ps1`) prüft den vollständigen Ablauf:
+lokale Suche mit veraltetem Snippet, strukturierte Trefferliste, Öffnen und
+Lesen der Originalquelle, Redirect, verzögerten Inhalt sowie fehlende,
+mehrdeutige und versteckte Belege. Die Push-CI lässt ihn unter Linux mit
+20 und unter Windows mit 5 Durchläufen laufen.
 
 ## Fenster und private Sitzungen (Linux)
 

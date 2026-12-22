@@ -135,6 +135,7 @@ Recherche-Kontextmenü.
 Nächste Ausbaustufe: Windows-Portierung von der Beta zur stabilen Nutzung.
 Lokale Grün-Prüfung auf einem echten Windows-11-PC (Unit-Tests, Release-Build
 über `scripts/build-win.ps1`, `oxyd-cli`-Smoke-Test und Desktop-Fenster) ist
-bereits erfolgt. Offen sind die weitere Desktop-Alltagsprüfung, der Tor-Modus
-mit `tor.exe` live unter Windows, eine grün durchlaufende Linux-CI auf `main`
-sowie Code-Signing für die Windows-Pakete.
+bereits erfolgt; der Offline-Recherchetest läuft ebenfalls unter Windows, und
+die Push-CI hat einen eigenen Windows-Job. Die Linux-CI läuft wieder grün.
+Offen sind die weitere Desktop-Alltagsprüfung, der Tor-Modus mit `tor.exe`
+live unter Windows sowie Code-Signing für die Windows-Pakete.
