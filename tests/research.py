@@ -148,6 +148,8 @@ def cli(env, port, *args, fail=False):
         env=env,
         cwd=ROOT,
         text=True,
+        encoding='utf-8',
+        errors='replace',
         capture_output=True,
         timeout=60,
     )
