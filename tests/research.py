@@ -4,6 +4,7 @@ Benoetigt die Release-CLI unter target/release und ein Browser-Bundle unter
 target/bundle (oder OXYD_BUNDLE). Der Test startet pro Durchlauf einen eigenen
 headless Browser und nutzt ausschliesslich lokale HTTP-Seiten.
 """
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -16,6 +17,7 @@ import tempfile
 import threading
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
+from urllib.request import urlopen
 
 from offline_env import BUNDLE, ROOT, cli, free_port, prepare_env
 QUOTE = 'Ubuntu 22.04 und 24.04'
@@ -138,6 +140,30 @@ def stop(env, port):
         cli(env, port, 'down')
     except (AssertionError, subprocess.TimeoutExpired):
         pass
+
+
+def check_parallel_tabs(env, port, base):
+    def pages():
+        with urlopen(f'http://127.0.0.1:{port}/json/list', timeout=5) as response:
+            return {p['id']: p['url'] for p in json.load(response) if p['type'] == 'page'}
+
+    before = pages()
+    urls = [base + '/search?tab=a', base + '/search?tab=b']
+    start = threading.Barrier(len(urls), timeout=10)
+
+    def open_tab(url):
+        start.wait()
+        _, log = cli(env, port, 'new', url)
+        return next(line.removeprefix('neuer Tab: ') for line in log.splitlines()
+                    if line.startswith('neuer Tab: '))
+
+    with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+        ids = list(pool.map(open_tab, urls))
+    after = pages()
+    assert len(set(ids)) == len(urls), ids
+    assert after.keys() - before.keys() == set(ids), (before, after, ids)
+    for tab_id, url in zip(ids, urls):
+        assert after[tab_id] == url, (tab_id, url, after)
 
 
 def research_run(base, run_number):
@@ -280,6 +306,8 @@ def research_run(base, run_number):
                 '--json-errors', fail=True
             )
             assert json.loads(error)['error']['code'] == 'selector_not_found', error
+
+            check_parallel_tabs(env, port, base)
         finally:
             stop(env, port)
 

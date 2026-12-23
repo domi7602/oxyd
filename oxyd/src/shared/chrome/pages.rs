@@ -251,7 +251,7 @@ pub(super) fn refresh() {
         });
     }
     if page == "home" {
-        if let Some(wp) = mods::active_wallpaper(mode) {
+        if !prefs.blank && let Some(wp) = mods::active_wallpaper(mode) {
             state["mod_wallpaper"] = json!({
                 "color": wp.color,
                 "gradient": wp.gradient,
@@ -407,7 +407,13 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
                 target,
                 "settings" | "tor-internals" | "mods" | "workspaces" | "research"
             ) {
-                open(target);
+                if matches!(page, "home" | "editor") {
+                    open(target);
+                } else if let Some(url) = resolve(&format!("oxyd://{target}"))
+                    && let Some(view) = active()
+                {
+                    super::navigate(&view, &url);
+                }
             }
             return Ok(());
         }

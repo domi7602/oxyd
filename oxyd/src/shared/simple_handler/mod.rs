@@ -869,7 +869,8 @@ thread_local! {
 }
 
 pub fn download_entries() -> Vec<DownloadEntry> {
-    TRANSFERS.with_borrow(|items| items.values().rev().take(8).cloned().collect())
+    // Beide Anzeigen verwenden denselben Verlauf. Nur das Menü begrenzt die IDs.
+    TRANSFERS.with_borrow(|items| items.values().rev().cloned().collect())
 }
 
 pub fn clear_finished_downloads() {

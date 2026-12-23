@@ -133,6 +133,9 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
     `alert`/`confirm`, `beforeunload` und Berechtigungen sowie `window.print()`
     als No-op ohne PDF-Schreiben.
   - Beide Suiten laufen in der Windows-CI (offline).
+- `python tests/layout.py` prüft im sichtbaren Testfenster die Verwaltungsnavigation
+  bei 100/125/150 % erzwungener CEF-Skalierung, Größenwechsel und Fokus nach
+  Enter per CDP (ohne globale Eingaben). Kein Ersatz für echte Monitorwechsel.
 - Offen:
   - Echte Alltags-Erprobung auf Windows 11 über mehrere Tage (Fokus,
     Multi-Monitor/DPI-Verhalten).
@@ -228,9 +231,12 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
   führt Unit-/Engine-Tests, Clippy und alle sieben Offline-Python-Tests (inkl.
   `tests/tor_offline.py` sowie `tests/desktop.py` und `tests/dialogs.py` mit
   sichtbarem Fenster) aus und prüft `cargo audit` auf Windows.
-- `.github/workflows/release.yml` baut ohne Linux-Vorjob Installer
-  (`win64_setup.exe`), Portable (`win64_portable.zip`) und `SHA256SUMS` und legt
-  das GitHub-Release direkt selbst an (oder aktualisiert es).
+- `.github/workflows/release.yml` ruft für den Release-Commit dieselbe CI auf.
+  Erst nach erfolgreichem Windows-Testlauf und `cargo audit` wird das geprüfte
+  Bundle ohne Neubau als Installer, Portable ZIP und `SHA256SUMS` verpackt.
+  Nur der Veröffentlichungsjob hat Schreibrechte. Ein vorhandener Tag muss
+  auf den geprüften Commit zeigen. Nur beim manuellen Start darf ein fehlender
+  Tag für diesen Commit angelegt werden. Bestehende Releases werden nicht überschrieben.
 - Nächster Schritt: nach lokalen Prüfungen und grüner CI eine Windows-Beta-Version
   (z. B. `0.3.0-beta.1` oder `0.3.0`) taggen und über den Release-Workflow
   ausliefern; `README.md`-Release-Verweis und `CHANGELOG.md` dann final datieren.

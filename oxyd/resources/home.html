@@ -376,7 +376,7 @@
     applyPreferences(state);
     const gear = document.getElementById('gear');
     if (gear) {
-      gear.hidden = !state.persistent;
+      gear.hidden = !state.persistent || state.blank;
       gear.onclick = () => { location.href = `oxyd-ui:${state.key}/go?page=mods`; };
     }
     const nav = document.querySelector('nav');
@@ -387,6 +387,9 @@
     }
     const quick = document.getElementById('quick');
     const closed = document.getElementById('closed');
+    const focusedTile = [...quick.children].findIndex(tile => tile.contains(document.activeElement));
+    const focusedUrl = quick.children[focusedTile]?.querySelector('a').href;
+    const focusedHide = document.activeElement.matches('#quick button');
     quick.replaceChildren();
     closed.replaceChildren();
     for (const item of state.links?.quick || []) {
@@ -427,6 +430,12 @@
       closed.append(link);
     }
     quick.hidden = !quick.childElementCount;
+    if (focusedTile >= 0 && !state.blank) {
+      const same = [...quick.querySelectorAll('a')].find(link => link.href === focusedUrl);
+      const fallback = quick.children[Math.min(focusedTile, quick.childElementCount - 1)];
+      const target = same && focusedHide ? same.nextElementSibling : same || fallback?.querySelector('a');
+      (target || input).focus({preventScroll:true});
+    }
     document.getElementById('recent').hidden = !closed.childElementCount;
   };
   // Headless tabs have no desktop controller; the initial flags work there too.

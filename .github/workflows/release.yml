@@ -6,180 +6,77 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version ohne v, z. B. 0.1.0'
+        description: 'Version ohne v, z. B. 0.3.0-beta.1'
+        type: string
         required: true
 
 permissions:
-  contents: write
-
-env:
-  CARGO_TERM_COLOR: always
-  CEF_PATH: ${{ github.workspace }}/.cef
+  contents: read
 
 jobs:
-  windows:
-    name: Windows-Installer (.exe) und Portable (.zip) bauen
+  version:
     runs-on: windows-latest
-    timeout-minutes: 60
+    outputs:
+      value: ${{ steps.check.outputs.version }}
+    steps:
+      - id: check
+        shell: pwsh
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+        run: |
+          $v = if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $env:REQUESTED_VERSION
+          } else {
+            $env:GITHUB_REF_NAME -creplace '^v', ''
+          }
+          if ($v -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?\z' -or $v.Contains('--')) {
+            throw 'Ungültige Release-Version'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$v") {
+            throw 'Tag und Version stimmen nicht überein'
+          }
+          "version=$v" >> $env:GITHUB_OUTPUT
+
+  ci:
+    needs: version
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_bundle: true
+
+  windows:
+    needs: [version, ci]
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.value }}
     steps:
       - uses: actions/checkout@v5
-
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
-
-      - name: CEF zwischenspeichern
-        uses: actions/cache@v6
         with:
-          path: .cef
-          key: cef-release-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
-
-      - name: CEF für Windows herunterladen
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: oxyd-win64-${{ github.sha }}
+          path: stage
+      - name: Geprüftes Bundle vorbereiten
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path ".cef" | Out-Null
-          $existing = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-          if ($existing) {
-            Write-Host "CEF bereits im Cache: $($existing.DirectoryName)"
-            exit 0
+          foreach ($file in 'oxyd.exe','oxyd-cli.exe','oxyd.dll','libcef.dll','icudtl.dat','resources.pak','locales') {
+            if (-not (Test-Path -LiteralPath "stage\$file")) { throw "Bundle unvollständig: $file" }
           }
-          $toml = Get-Content "oxyd\Cargo.toml" -Raw
-          if ($toml -match 'cef\s*=\s*\{\s*version\s*=\s*"[^"]+\+([0-9]+\.[0-9]+\.[0-9]+)"') {
-            $cefVer = $Matches[1]
-          } else {
-            throw "CEF-Version in oxyd/Cargo.toml nicht gefunden"
-          }
-          Write-Host "Lade CEF $cefVer (exakt) fuer windows64 vom Spotify-CDN..."
-          $index = Invoke-RestMethod -Uri "https://cef-builds.spotifycdn.com/index.json"
-          $entry = $index.windows64.versions | Where-Object { $_.cef_version -like "$cefVer+*" } | Select-Object -First 1
-          if (-not $entry) { throw "Kein exakter windows64-Build fuer CEF $cefVer gefunden" }
-          $file = $entry.files | Where-Object { $_.type -eq "minimal" } | Select-Object -First 1
-          if (-not $file) { throw "Kein minimal-Archiv fuer $($entry.cef_version) gefunden" }
-          $url = "https://cef-builds.spotifycdn.com/$($file.name)"
-          $archive = Join-Path ".cef" $file.name
-          Write-Host "Download: $url"
-          curl.exe -fsSL -o $archive $url
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $actualSize = (Get-Item $archive).Length
-          $actualSha1 = (Get-FileHash $archive -Algorithm SHA1).Hash.ToLowerInvariant()
-          if ($file.sha1 -and ($actualSha1 -ne $file.sha1.ToLowerInvariant() -or ($file.size -and $actualSize -ne [long]$file.size))) {
-            Remove-Item $archive -Force -ErrorAction SilentlyContinue
-            throw "SHA-1-/Groessenpruefung des CEF-Archivs fehlgeschlagen"
-          }
-          tar.exe -xf $archive -C ".cef"
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Remove-Item $archive -Force
-          $found = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" | Select-Object -First 1
-          if (-not $found) { throw "libcef.dll nach dem Entpacken nicht gefunden" }
-          Write-Host "Entpackt: $($found.DirectoryName)"
-
-      - name: Version bestimmen
-        id: version
-        shell: pwsh
-        run: |
-          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
-            $V = "${{ inputs.version }}"
-            $T = "v$V"
-          } else {
-            $T = "${{ github.ref_name }}"
-            $V = $T -replace '^v', ''
-          }
-          "version=$V" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          "tag=$T" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
-          Write-Host "Baue Windows $V ($T)"
-
-      - name: Bauen (Windows x64)
-        shell: pwsh
-        run: |
-          $lib = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" | Select-Object -First 1
-          if (-not $lib) { throw "libcef.dll fehlt unter .cef" }
-          # CEF_PATH zeigt auf das CEF-Wurzelverzeichnis (mit Release/ und Resources/).
-          $cefRoot = Split-Path $lib.DirectoryName -Parent
-          $env:CEF_PATH = $cefRoot
-          Write-Host "CEF_PATH=$cefRoot"
-          cargo build --release -p oxyd
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release -p oxyd-cli
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-      - name: Bundle zusammenstellen
-        shell: pwsh
-        run: |
-          $found = Get-ChildItem -Path ".cef" -Recurse -Filter "libcef.dll" | Select-Object -First 1
-          if (-not $found) { throw "libcef.dll nicht gefunden" }
-          $cef = $found.DirectoryName
-          Write-Host "CEF: $cef"
-          New-Item -ItemType Directory -Force -Path "stage", "dist" | Out-Null
-          Copy-Item -Path "$cef\*" -Destination "stage\" -Recurse -Force -Exclude "include", "cmake", "libcef_dll", "Debug", "tests", "*.lib", "*.pdb", "bootstrap.exe", "bootstrapc.exe"
-          $resDir = Join-Path (Split-Path $cef -Parent) "Resources"
-          if (Test-Path $resDir) {
-            Copy-Item -Path "$resDir\*" -Destination "stage\" -Recurse -Force
-          }
-          # Sandbox-Betrieb (CEF M138+): bootstrap.exe als oxyd.exe + oxyd.dll.
-          $bootstrap = Join-Path $cef "bootstrap.exe"
-          if (-not (Test-Path $bootstrap)) { throw "bootstrap.exe nicht im CEF-Paket gefunden" }
-          Copy-Item $bootstrap "stage\oxyd.exe" -Force
-          Copy-Item "target\release\oxyd.dll" "stage\oxyd.dll" -Force
-          Copy-Item "target\release\oxyd-cli.exe" "stage\oxyd-cli.exe" -Force
-          foreach ($p in @(
-            @{ A = $bootstrap; B = "stage\oxyd.exe" },
-            @{ A = "target\release\oxyd.dll"; B = "stage\oxyd.dll" },
-            @{ A = "target\release\oxyd-cli.exe"; B = "stage\oxyd-cli.exe" }
-          )) {
-            $ha = (Get-FileHash $p.A -Algorithm SHA256).Hash.ToLower()
-            $hb = (Get-FileHash $p.B -Algorithm SHA256).Hash.ToLower()
-            if ($ha -ne $hb) { throw "Hash-Mismatch beim Bundle-Kopieren: $($p.B)" }
-          }
-          Copy-Item "LICENSE" "stage\LICENSE" -Force
-
-      - name: Headless-Smoke-Test
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $listener = [System.Net.Sockets.TcpListener]::new([System.Net.IPAddress]::Loopback, 0)
-          $listener.Start()
-          $port = $listener.LocalEndpoint.Port
-          $listener.Stop()
-          $env:OXYD_HEADLESS = "1"
-          $env:OXYD_AGENT_PORT = "$port"
-          $env:OXYD_VIEWPORT = "1280x800"
-          $proc = Start-Process -FilePath "$PWD\stage\oxyd.exe" `
-            -ArgumentList "--url=about:blank" `
-            -WorkingDirectory "$PWD\stage" `
-            -PassThru
-          try {
-            $ready = $false
-            for ($i = 0; $i -lt 40; $i++) {
-              if ($proc.HasExited) {
-                throw "oxyd.exe wurde vorzeitig beendet (Exit $($proc.ExitCode))"
-              }
-              try {
-                $ver = Invoke-RestMethod -Uri "http://127.0.0.1:$port/json/version" -TimeoutSec 2
-                Write-Host "CDP antwortet: $($ver.Browser)"
-                $ready = $true
-                break
-              } catch {
-                Start-Sleep -Milliseconds 500
-              }
-            }
-            if (-not $ready) {
-              throw "Timeout beim Warten auf CDP unter http://127.0.0.1:$port/json/version"
-            }
-          } finally {
-            if (-not $proc.HasExited) {
-              taskkill.exe /F /T /PID $proc.Id *> $null
-            }
-          }
+          Copy-Item LICENSE stage\LICENSE -Force
+          New-Item -ItemType Directory -Path dist | Out-Null
 
       - name: Portable ZIP erstellen
         shell: pwsh
         run: |
-          $v = "${{ steps.version.outputs.version }}"
+          $v = $env:VERSION
           Compress-Archive -Path "stage\*" -DestinationPath "dist\oxyd_${v}_win64_portable.zip" -CompressionLevel Optimal
 
       - name: Inno-Setup-Installer (.exe) erstellen
         shell: pwsh
         run: |
-          $v = "${{ steps.version.outputs.version }}"
+          $v = $env:VERSION
           $iscc = Get-Command "ISCC.exe" -ErrorAction SilentlyContinue
           if (-not $iscc) {
             $fallback = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
@@ -187,6 +84,7 @@ jobs:
               $isccPath = $fallback
             } else {
               choco install innosetup -y --no-progress
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
               $isccPath = $fallback
             }
           } else {
@@ -198,16 +96,52 @@ jobs:
             "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
           } | Out-File -Encoding ascii "dist\SHA256SUMS"
 
-      - name: Windows-Assets ins Release hochladen
+      - uses: actions/upload-artifact@v7
+        with:
+          name: oxyd-dist-${{ github.sha }}
+          path: dist/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
+  publish:
+    needs: [version, ci, windows]
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    concurrency: release-v${{ needs.version.outputs.value }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+      - uses: actions/download-artifact@v8
+        with:
+          name: oxyd-dist-${{ github.sha }}
+          path: dist
+      - name: Tag prüfen und Windows-Assets veröffentlichen
         env:
           GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ needs.version.outputs.value }}
         shell: pwsh
         run: |
-          $tag = "${{ steps.version.outputs.tag }}"
-          $files = (Get-ChildItem -File "dist").FullName
-          gh release view $tag *> $null
-          if ($LASTEXITCODE -ne 0) {
-            gh release create $tag @files --title "Oxyd ${{ steps.version.outputs.version }}" --generate-notes --target $env:GITHUB_SHA
-          } else {
-            gh release upload $tag @files --clobber
+          $tag = "v$env:VERSION"
+          $files = @("dist/oxyd_$($env:VERSION)_win64_setup.exe", "dist/oxyd_$($env:VERSION)_win64_portable.zip", 'dist/SHA256SUMS')
+          foreach ($file in $files) {
+            if ((Get-Item -LiteralPath $file -ErrorAction Stop).Length -eq 0) { throw "Leere Datei: $file" }
           }
+          # Annotierte Tags zeigen zunächst auf ein Tag-Objekt, ^{} auf den Commit.
+          $refs = @(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}")
+          if ($LASTEXITCODE -ne 0) { throw 'Remote-Tags nicht lesbar' }
+          if ($refs.Count -eq 0) {
+            if ($env:GITHUB_EVENT_NAME -ne 'workflow_dispatch') { throw 'Release-Tag fehlt' }
+            gh api --method POST "repos/$env:GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$env:GITHUB_SHA"
+            if ($LASTEXITCODE -ne 0) { throw 'Tag konnte nicht angelegt werden' }
+          } else {
+            $peeled = $refs | Where-Object { $_.EndsWith('^{}') }
+            $ref = if ($peeled) { $peeled } else { $refs[0] }
+            if (($ref -split "`t")[0] -ne $env:GITHUB_SHA) { throw 'Tag zeigt auf einen anderen Commit' }
+          }
+          # Bereits veröffentlichte Versionen nie teilweise überschreiben.
+          gh release create $tag @files --verify-tag --title "Oxyd $env:VERSION" --generate-notes
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

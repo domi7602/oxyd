@@ -5,12 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+  workflow_call:
+    inputs:
+      release_bundle:
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: ci-${{ github.ref }}
+  group: ci-${{ github.workflow }}-${{ inputs.release_bundle && github.run_id || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,6 +34,9 @@ jobs:
       PYTHONIOENCODING: utf-8
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
 
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
@@ -42,7 +50,9 @@ jobs:
       - name: CEF, Release-Build und Bundle
         shell: pwsh
         run: |
-          .\scripts\build-win.ps1
+          python tests/cef_version.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\scripts\build-win.ps1 -SmokeTest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Unit-Tests und Clippy
@@ -57,18 +67,16 @@ jobs:
             if (Test-Path $dir) { $env:Path = "$dir;$env:Path" }
           }
           # Testbinary liegt in OUT_DIR und braucht libcef.dll im PATH (auch bei warmem rust-cache).
-          $cefDll = Get-ChildItem -Path $env:CEF_PATH -Recurse -Filter "libcef.dll" | Select-Object -First 1
-          if (-not $cefDll) { throw "libcef.dll unter CEF_PATH nicht gefunden" }
-          $env:Path = "$($cefDll.DirectoryName);$PWD\target\debug;$env:Path"
-          cargo test -p oxyd --lib
+          $env:Path = "$PWD\target\bundle;$PWD\target\debug;$env:Path"
+          cargo test --locked -p oxyd --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p oxyd --test engine
+          cargo test --locked -p oxyd --test engine
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test -p oxyd-cli
+          cargo test --locked -p oxyd-cli
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy -p oxyd --all-targets -- -D warnings
+          cargo clippy --locked -p oxyd --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo clippy -p oxyd-cli --all-targets -- -D warnings
+          cargo clippy --locked -p oxyd-cli --all-targets -- -D warnings
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Python-Syntax und Offline-Integrationstests
@@ -91,12 +99,27 @@ jobs:
           python tests/dialogs.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Geprüftes Windows-Bundle übergeben
+        if: inputs.release_bundle
+        uses: actions/upload-artifact@v7
+        with:
+          name: oxyd-win64-${{ github.sha }}
+          path: |
+            target/bundle/**
+            !target/bundle/**/*.log
+          if-no-files-found: error
+          retention-days: 7
+          overwrite: true
+
   audit:
     name: Abhängigkeiten prüfen (cargo audit)
     runs-on: windows-latest
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: cargo-audit installieren
         run: cargo install cargo-audit --locked

@@ -51,14 +51,24 @@ unter `%LOCALAPPDATA%\Oxyd`. Die Deinstallation lässt Profildaten erhalten.
 
 Voraussetzungen: **Windows 10/11 x64**, Rust (`rustup`, MSVC-Toolchain) und
 **Visual Studio Build Tools** mit MSVC, CMake und Ninja. Das Skript findet
-CMake und Ninja über `vswhere`, lädt CEF exakt in der gepinnten Version vom
-Spotify-CDN (SHA-1- und Größenprüfung gegen den offiziellen Buildindex) nach
-`.cef\`, baut, legt das Bundle in `target\bundle\` ab und gleicht die
+CMake und Ninja über `vswhere` und vergleicht `cef` und `cef-dll-sys` in
+`Cargo.lock` mit der Vorgabe in `oxyd/Cargo.toml`. Bei leerem Cache lädt
+`cef-dll-sys` das Minimalarchiv vom Spotify-CDN (Größen- und SHA-1-Prüfung).
+Das Skript prüft die Produktversion von `libcef.dll` im versionierten Cache
+`.cef\<Version>\cef_windows_x86_64` und im Bundle `target\bundle\`.
+`-SkipBuild` und `-SkipCefDownload` setzen den passenden Cache voraus.
+Es gleicht außerdem die
 SHA-256-Hashes der gebauten und gebündelten Dateien (`oxyd.exe`, `oxyd.dll`, `oxyd-cli.exe`) ab:
 
 ```powershell
 .\scripts\build-win.ps1 -SmokeTest
 ```
+
+`-SmokeTest` öffnet `about:blank` mit einem eigenen Profil, Cache und
+Temp-Verzeichnis und räumt diese beim Beenden wieder auf. Nur für diesen Test
+ist der Werbeblocker deaktiviert, damit er keine Filterlisten herunterlädt.
+`tests/security.py` prüft den Werbeblocker separat. Der Build selbst kann
+weiterhin CEF und Cargo-Abhängigkeiten herunterladen.
 
 Danach startet `.\target\bundle\oxyd.exe` die eigene Oberfläche (mit Sandbox).
 Im Bundle liegt `oxyd.exe` als bytegleiche Kopie von CEFs `bootstrap.exe`,
@@ -80,8 +90,7 @@ $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.e
 $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
 $env:Path = "$vsPath\Common7\IDE\CommonExtensions\Microsoft\CMake\CMake\bin;$vsPath\Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja;$env:Path"
 $env:CEF_PATH = "$PWD\.cef"
-$cefDll = Get-ChildItem $env:CEF_PATH -Recurse -Filter libcef.dll | Select-Object -First 1
-$env:Path = "$($cefDll.DirectoryName);$PWD\target\debug;$env:Path"
+$env:Path = "$PWD\target\bundle;$PWD\target\debug;$env:Path"
 $env:CARGO_INCREMENTAL = "0"
 $env:RUST_MIN_STACK = "33554432"
 
@@ -115,6 +124,25 @@ Druckauftrag, kein Mikrofon-/Kamerazugriff ohne „Nein“).
 
 Die Push-CI auf GitHub Actions läuft ebenfalls auf `windows-latest` und führt
 Build, Bundle, Unit-/Engine-Tests, Clippy und diese sieben Python-Tests aus.
+
+### Optionaler Desktop-Benchmark (nicht Teil der CI)
+
+Nach dem Bundle-Build mit Python und `psutil`: `python tests/performance.py`.
+Mit `--json messung.json` landen die Daten zusätzlich in einer neuen Datei.
+Das sichtbare Fenster während des Tests in Ruhe lassen (kein `SendInput`).
+Der Test nutzt ein frisches Profil, Platzhalterfilter und statische Loopback-Seiten
+mit je 100 Artikeln. Komponentenupdates und Hintergrundnetzwerk werden per
+Chromium-Startoptionen eingeschränkt. Das ist kein Test realer Websites.
+
+Startzeit: ab Prozessaufruf inklusive CDP-Abfrage, bis das Fenster sichtbar und die geladene Startseite per CDP abfragbar
+ist. Danach 1/10/25/50 Tabs, zurück auf einen und 30 Sekunden Leerlauf.
+Je Stufe 2 Sekunden Beruhigungszeit, dann 5 Sekunden Messung (Leerlauf: 30).
+CPU über den Prozessbaum, 100 % = ein logischer Kern; bei wechselnden Prozessen
+bis zu zwei Wiederholungen. Kurzlebige Prozesse zwischen den beiden Stichproben
+können fehlen. Währenddessen keine zweite Instanz aus demselben Bundle starten,
+da die Abschlussprüfung auch diese melden würde. Private Bytes in MiB sind zugesicherter Speicher,
+nicht der physisch belegte RAM. Für Vergleiche mehrfach unter gleichen Bedingungen
+messen, insbesondere mit gleicher Fenstergröße und Sichtbarkeit.
 
 ## Profile und Sitzungen
 

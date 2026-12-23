@@ -20,7 +20,7 @@ const NEXT: i32 = 3;
 const ADDRESS: i32 = 4;
 const EXTENSIONS: i32 = 5;
 const GO_HOME: i32 = 6;
-const SEARCH: i32 = 7;
+const BLANK_HOME: i32 = 7;
 const COOL: i32 = 8;
 const SEARCH_ENGINE_MENU: i32 = 9;
 const BOOKMARK: i32 = 11;
@@ -2098,7 +2098,10 @@ pub fn command(id: i32) {
             let Some(host) = super::adblock::host_of(&url) else {
                 return;
             };
-            super::adblock::toggle_site(&host);
+            if let Err(error) = super::adblock::toggle_site(&host) {
+                eprintln!("Oxyd: Werbeblocker-Ausnahme: {error}");
+                return;
+            }
             if let Some(mut browser) = view.browser() {
                 super::adblock::refresh_site_scripts(Some(&mut browser), &url);
             }
@@ -2137,10 +2140,10 @@ pub fn command(id: i32) {
             refresh_download_badges();
         }
         FIRST_TAB.. => switch((id - FIRST_TAB) as usize),
-        SEARCH | COOL | KEEP_SESSION_COOKIES => {
+        BLANK_HOME | COOL | KEEP_SESSION_COOKIES => {
             let mut prefs = PREFS.with_borrow(|p| *p);
             match id {
-                SEARCH => prefs.blank = !prefs.blank,
+                BLANK_HOME => prefs.blank = !prefs.blank,
                 COOL => prefs.cool = !prefs.cool,
                 KEEP_SESSION_COOKIES => prefs.keep_session_cookies = !prefs.keep_session_cookies,
                 _ => unreachable!(),
@@ -2235,7 +2238,8 @@ fn menu(button: &Button, action: Action) {
             );
             model.set_enabled(FIRST_DOWNLOAD, 0);
         } else {
-            for (i, entry) in entries.iter().enumerate() {
+            let slots = (FIRST_TAB - FIRST_DOWNLOAD) as usize;
+            for (i, entry) in entries.iter().take(slots).enumerate() {
                 let id = FIRST_DOWNLOAD + i as i32;
                 let name = entry.name.replace('&', "&&");
                 let label = if entry.in_progress {
@@ -2250,10 +2254,15 @@ fn menu(button: &Button, action: Action) {
                 } else if entry.canceled {
                     format!("✕  {name}  (abgebrochen)")
                 } else {
-                    name
+                    format!("!  {name}  (fehlgeschlagen)")
                 };
                 model.add_item(id, Some(&CefString::from(label.as_str())));
                 model.set_enabled(id, (!entry.full_path.is_empty()) as i32);
+            }
+            if entries.len() > slots {
+                let more = format!("… {} weitere Downloads", entries.len() - slots);
+                model.add_item(0, Some(&CefString::from(more.as_str())));
+                model.set_enabled(0, 0);
             }
         }
         model.add_separator();
@@ -2371,7 +2380,7 @@ fn menu(button: &Button, action: Action) {
         model.add_separator();
         model.add_item(SETTINGS, Some(&CefString::from("Einstellungen")));
         for (id, label, on) in [
-            (SEARCH, "Suchfeld auf der Startseite", !p.blank),
+            (BLANK_HOME, "Leere Startseite", p.blank),
             (COOL, "Blaue Akzente", p.cool),
         ] {
             model.add_check_item(id, Some(&CefString::from(label)));
@@ -2937,7 +2946,7 @@ impl Toolbar {
             .set_placeholder_text(Some(&CefString::from(if compact {
                 "Suche"
             } else {
-                "Suchen oder Adresse eingeben"
+                "Suche oder Webadresse  ·  Strg+L"
             })));
         let size = if compact {
             theme::COMPACT_BUTTON
@@ -3001,7 +3010,7 @@ fn toolbar() -> Option<Toolbar> {
     let address = textfield_create(Some(&mut AddressBarDelegate::new(RefCell::new(
         String::new(),
     ))))?;
-    address.set_accessible_name(Some(&CefString::from("Adresse oder Suche")));
+    address.set_accessible_name(Some(&CefString::from("Adresse oder Suche (Strg+L)")));
     panel.add_child_view(Some(&mut View::from(&address)));
 
     if super::session::private() {
@@ -3116,11 +3125,30 @@ fn toolbar() -> Option<Toolbar> {
     Some(toolbar)
 }
 
-pub fn refresh_download_badges() {
-    let entries = super::simple_handler::download_entries();
-    let visible = !entries.is_empty();
+#[test]
+fn download_badge_distinguishes_outcomes() {
+    use super::simple_handler::DownloadEntry;
+    let mut entry = DownloadEntry {
+        id: 1, name: String::new(), full_path: String::new(), percent: 42, received: 0,
+        in_progress: false, complete: false, canceled: true,
+    };
+    let badge = |item: &DownloadEntry| download_badge(std::slice::from_ref(item)).0;
+    assert_eq!(badge(&entry), "↓ ×");
+    entry.canceled = false;
+    assert_eq!(badge(&entry), "↓ !");
+    let failed = entry.clone();
+    entry.complete = true;
+    assert_eq!(badge(&entry), "↓ ✓");
+    assert_eq!(download_badge(&[entry.clone(), failed]).0, "↓ !");
+    entry.complete = false;
+    entry.in_progress = true;
+    assert_eq!(badge(&entry), "↓ 42%");
+    assert_eq!(download_badge(&[entry.clone(), entry]).0, "↓ 2");
+}
+
+fn download_badge(entries: &[super::simple_handler::DownloadEntry]) -> (String, u32) {
     let active_count = entries.iter().filter(|e| e.in_progress).count();
-    let (label, color) = if active_count > 0 {
+    if active_count > 0 {
         if let Some(first) = entries.iter().find(|e| e.in_progress)
             && first.percent >= 0
             && active_count == 1
@@ -3129,9 +3157,26 @@ pub fn refresh_download_badges() {
         } else {
             (format!("↓ {active_count}"), theme::palette().accent)
         }
+    } else if entries.iter().any(|e| !e.complete && !e.canceled) {
+        ("↓ !".to_owned(), theme::palette().danger)
+    } else if entries.iter().any(|e| e.canceled) {
+        ("↓ ×".to_owned(), theme::palette().warning)
     } else {
         ("↓ ✓".to_owned(), theme::palette().success)
-    };
+    }
+}
+
+pub fn refresh_download_badges() {
+    let entries = super::simple_handler::download_entries();
+    let visible = !entries.is_empty();
+    let active_count = entries.iter().filter(|e| e.in_progress).count();
+    let (label, color) = download_badge(&entries);
+    let completed = entries.iter().filter(|e| e.complete).count();
+    let canceled = entries.iter().filter(|e| e.canceled).count();
+    let failed = entries.iter().filter(|e| !e.in_progress && !e.complete && !e.canceled).count();
+    let summary = CefString::from(format!(
+        "Downloads: {active_count} aktiv, {completed} fertig, {canceled} abgebrochen, {failed} fehlgeschlagen"
+    ).as_str());
     let buttons: Vec<LabelButton> = WINDOWS.with_borrow(|all| {
         all.values()
             .map(|ui| ui.toolbar.downloads.clone())
@@ -3144,14 +3189,8 @@ pub fn refresh_download_badges() {
                 button.set_text(Some(&CefString::from(label.as_str())));
             }
             button.set_enabled_text_colors(color);
-            button.set_tooltip_text(Some(&CefString::from(
-                format!(
-                    "Downloads ({} aktiv, {} gesamt)",
-                    active_count,
-                    entries.len()
-                )
-                .as_str(),
-            )));
+            button.set_tooltip_text(Some(&summary));
+            button.set_accessible_name(Some(&summary));
         }
         if visible != was_visible {
             button.set_visible(visible as i32);

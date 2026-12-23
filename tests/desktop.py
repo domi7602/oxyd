@@ -296,6 +296,11 @@ def _ws_send_frame(sock: socket.socket, opcode: int, payload: bytes) -> None:
 
 
 def cdp_eval(ws_url: str, expr: str, timeout: float = 5.0):
+    result = cdp_request(ws_url, 'Runtime.evaluate', {'expression': expr, 'returnByValue': True}, timeout)
+    return result.get('result', {}).get('value')
+
+
+def cdp_request(ws_url: str, method: str, params: dict, timeout: float = 5.0):
     """Minimaler CDP-Client (stdlib only), um auch interne UI-Overlays abzufragen."""
     parsed = urllib.parse.urlparse(ws_url)
     host = parsed.hostname or '127.0.0.1'
@@ -337,8 +342,8 @@ def cdp_eval(ws_url: str, expr: str, timeout: float = 5.0):
         req_id = 1
         req = json.dumps({
             'id': req_id,
-            'method': 'Runtime.evaluate',
-            'params': {'expression': expr, 'returnByValue': True},
+            'method': method,
+            'params': params,
         }).encode('utf-8')
         _ws_send_frame(sock, 0x1, req)
 
@@ -373,7 +378,7 @@ def cdp_eval(ws_url: str, expr: str, timeout: float = 5.0):
                     result = data.get('result', {})
                     if 'exceptionDetails' in result:
                         raise RuntimeError(f'JS-Ausnahme: {result["exceptionDetails"]}')
-                    return result.get('result', {}).get('value')
+                    return result
     finally:
         try:
             sock.close()
@@ -422,7 +427,7 @@ def wait_until(desc: str, fn, timeout: float = 12.0):
 
 
 class Browser:
-    def __init__(self, env: dict, label: str):
+    def __init__(self, env: dict, label: str, *, extra_args=()):
         self.env = dict(env)
         self.label = label
         self.port = free_port()
@@ -431,8 +436,9 @@ class Browser:
         self.log = open(self.log_path, 'wb')
         self.proc = None
         try:
+            self.launch_time = time.perf_counter()
             self.proc = subprocess.Popen(
-                [str(BUNDLE / 'oxyd.exe')],
+                [str(BUNDLE / 'oxyd.exe'), *extra_args],
                 env=self.env,
                 cwd=str(BUNDLE),
                 stdout=self.log,
@@ -523,6 +529,93 @@ def leftover_test_processes(bundle_exe: Path, started_after: float) -> list[str]
     )
     assert proc.returncode == 0, f'Prozessabfrage fehlgeschlagen: {proc.stderr.strip()}'
     return [line.strip() for line in proc.stdout.splitlines() if line.strip()]
+
+
+def check_library(tmp: Path, logs: list[Path]):
+    """CDP-Klicks nur im Testfenster, kein globales SendInput."""
+    env = prepare_env(Path(tmp))
+    env.update(OXYD_PROFILE='librarytest', USERPROFILE=str(tmp))
+    browser = Browser(env, 'library')
+    logs.append(browser.log_path)
+
+    def tab(title):
+        return wait_until(title, lambda: next((p for p in user_tabs(browser.port)
+                                              if p['title'] == title), None))
+
+    def click(ws, selector):
+        rect = wait_until(selector, lambda: cdp_eval(ws, f"""(() => {{
+            const node = document.querySelector({json.dumps(selector)});
+            if (!node?.offsetWidth) return null;
+            node.scrollIntoView({{block: 'center', behavior: 'instant'}});
+            return node.getBoundingClientRect().toJSON();
+        }})()"""))
+        for event in ('mousePressed', 'mouseReleased'):
+            cdp_request(ws, 'Input.dispatchMouseEvent', dict(
+                type=event, button='left', clickCount=1,
+                x=rect['x'] + rect['width']/2, y=rect['y'] + rect['height']/2))
+
+    try:
+        browser.wait_ready()
+        home = tab('Oxyd')
+        click(home['webSocketDebuggerUrl'], '[data-page=settings]')
+        manager = tab('Einstellungen')
+        ws = manager['webSocketDebuggerUrl']
+        for page, title in [('workspaces', 'Arbeitsbereiche'), ('research', 'Recherche'),
+                            ('tor-internals', 'Tor-Internals'), ('mods', 'Mods')]:
+            click(ws, f'nav [data-page={page}]')
+            assert tab(title)['id'] == manager['id'], f'Neuer Tab bei {title}'
+        assert {p['id'] for p in user_tabs(browser.port)} == {home['id'], manager['id']}
+        image = '[data-bg-mode=image]'
+        assert cdp_eval(ws, f"document.querySelector('{image}').disabled")
+        path = str(Path(env['LOCALAPPDATA']) / 'Oxyd' / 'mods')
+        wait_until('Hinweis zum Mods-Ordner', lambda: path in cdp_eval(
+            ws, "el('image-panel').offsetWidth ? el('image-panel').innerText : ''"))
+        mod = Path(path) / 'testbild'
+        mod.mkdir(parents=True)
+        icon = Path(__file__).resolve().parents[1] / 'oxyd/resources/icons/home.png'
+        (mod / 'bild.png').write_bytes(icon.read_bytes())
+        wallpaper = {mode: {'image': 'bild.png'} for mode in ('light', 'dark')}
+        (mod / 'manifest.json').write_text(json.dumps({
+            'name': 'Testbild', 'mod': {'payload': {'wallpaper': wallpaper}},
+        }), encoding='utf-8')
+        click(ws, '#mods-refresh')
+        wait_until('Bild verfügbar', lambda: cdp_eval(ws, f"!document.querySelector('{image}').disabled"))
+        click(ws, image)
+        wait_until('Bild gewählt', lambda: cdp_eval(ws, "state.mods.state.background_image_mod === 'testbild'"))
+        cdp_eval(ws, "window.previousTile = document.querySelector('#image-grid button'); true")
+        click(ws, '#image-grid button')
+        wait_until('Bildauswahl neu aufgebaut', lambda: cdp_eval(ws, '!window.previousTile.isConnected'))
+        assert cdp_eval(ws, "document.activeElement.matches('#image-grid button')"), 'Bildfokus verloren'
+        click(ws, '[data-page=home]')
+        background = "getComputedStyle(document.body).backgroundImage.includes('data:image/png')"
+        wait_until('Bild auf Startseite sichtbar', lambda: cdp_eval(ws, background))
+        click(ws, '#gear')
+        ws = tab('Mods')['webSocketDebuggerUrl']
+        replacement = mod.rename(mod.with_name('ersatz'))
+        click(ws, '#mods-refresh')
+        wait_until('Ersatzbild verfügbar', lambda: cdp_eval(ws, "state.mods.wallpaper_presets[0]?.id === 'ersatz'"))
+        selected = f"document.querySelector('{image}').getAttribute('aria-pressed')"
+        assert cdp_eval(ws, selected) == 'false', 'Entferntes Bild als ausgewählt markiert'
+        click(ws, image)
+        wait_until('Ersatzbild gewählt', lambda: cdp_eval(ws, "state.mods.state.background_image_mod === 'ersatz'"))
+        (replacement / 'bild.png').unlink()
+        click(ws, '#mods-refresh')
+        wait_until('Keine Bilder mehr', lambda: cdp_eval(ws, f"document.querySelector('{image}').disabled"))
+        assert cdp_eval(ws, selected) == 'false'
+        (replacement / 'bild.png').write_bytes(icon.read_bytes())
+        click(ws, '#mods-refresh')
+        wait_until('Bild wieder verfügbar', lambda: cdp_eval(ws, selected) == 'true')
+        click(ws, 'nav [data-page=settings]')
+        tab('Einstellungen')
+        click(ws, '#blank')
+        wait_until('Leere Startseite gespeichert', lambda: cdp_eval(ws, 'state?.blank'))
+        click(ws, '[data-page=home]')
+        wait_until('Leere Startseite ohne Zahnrad', lambda: cdp_eval(ws,
+            "document.documentElement.classList.contains('blank') && !document.querySelector('#gear').offsetWidth"))
+        assert not cdp_eval(ws, background)
+        print('OK: Verwaltung in einem Tab, Mods-Leerhinweis und leere Startseite')
+    finally:
+        browser.close_clean()
 
 
 def main():
@@ -726,6 +819,8 @@ def main():
             browser2.close_clean()
             assert browser2.proc.poll() is not None, 'Browser-Prozess beendete sich nicht sauber'
             wait_until('Journal nach sauberem Schliessen geloescht', lambda: not journal.exists())
+
+            check_library(tmp / 'library', logs)
 
             # Keine Restprozesse dieses Testlaufs mehr aktiv.
             wait_until(

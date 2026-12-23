@@ -36,52 +36,74 @@ try {
     $env:CEF_PATH = $cefRoot
     Write-Host "CEF_PATH=$cefRoot"
 
+    # Cargo ignoriert SemVer-Buildmetadaten. Beide Bindings und die Runtime
+    # müssen trotzdem exakt zur Vorgabe in oxyd/Cargo.toml passen.
+    $manifest = Get-Content -Raw 'oxyd\Cargo.toml'
+    if ($manifest -cnotmatch '(?m)^\s*cef\s*=\s*\{\s*version\s*=\s*"=?([0-9.]+\+([0-9]+\.[0-9]+\.[0-9]+))"') {
+        throw 'CEF-Version in oxyd/Cargo.toml nicht gefunden.'
+    }
+    $binding = $Matches[1]
+    $cefVer = $Matches[2]
+    $lock = Get-Content -Raw 'Cargo.lock'
+    foreach ($crate in 'cef', 'cef-dll-sys') {
+        $versions = [regex]::Matches($lock, "(?m)^name = `"$crate`"\r?\nversion = `"([^`"]+)`"")
+        if ($versions.Count -ne 1 -or $versions[0].Groups[1].Value -cne $binding) {
+            throw "CEF-Version: Cargo.lock muss $crate $binding eindeutig festlegen."
+        }
+    }
+
+    function Assert-CefVersion([string]$Path) {
+        $actual = (Get-Item -LiteralPath $Path).VersionInfo.ProductVersion
+        if (-not $actual -or ($actual -split '\+', 2)[0] -cne $cefVer) {
+            throw "CEF-Version in ${Path}: '$actual', erwartet $cefVer."
+        }
+        Write-Host "CEF-Version OK: $actual ($Path)"
+    }
+
+    # Dasselbe versionierte Layout wie cef-dll-sys. Keine rekursive Auswahl
+    # einer beliebigen DLL aus einer alten oder parallelen Installation.
+    $cefReleaseDir = Join-Path $cefRoot "$cefVer\cef_windows_x86_64"
+    $lib = Join-Path $cefReleaseDir 'libcef.dll'
+    $coldCache = -not (Test-Path -LiteralPath $lib -PathType Leaf)
+    $pending = Join-Path $cefRoot "$cefVer.pending"
+    if (Test-Path -LiteralPath $pending) {
+        throw "CEF-Prüfung ausstehend für $cefVer. Falls kein Build läuft, zuerst den Cacheordner '$cefRoot\$cefVer' umbenennen, dann '$pending' entfernen und neu bauen."
+    }
+    if (-not $coldCache) {
+        Assert-CefVersion $lib
+    } elseif ($SkipCefDownload -or $SkipBuild) {
+        throw "CEF-Version $cefVer fehlt: $lib. Zum Herunterladen ohne -SkipBuild und -SkipCefDownload bauen."
+    } elseif (Test-Path -LiteralPath $cefReleaseDir) {
+        throw "Unvollständiger CEF-Cache: $cefReleaseDir. Ordner prüfen und vor dem Neubau umbenennen."
+    } else {
+        [IO.File]::Open($pending, [IO.FileMode]::CreateNew).Dispose()
+    }
+
     if (-not $SkipBuild) {
-        Write-Host "Baue oxyd..."
-        cargo build --release -p oxyd
+        # Bei leerem Cache lädt cef-dll-sys das geprüfte Archiv selbst.
+        cargo build --locked --release -p oxyd
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-
-        Write-Host "Baue oxyd-cli..."
-        cargo build --release -p oxyd-cli
+        cargo build --locked --release -p oxyd-cli
         if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
     }
-
-    $lib = Get-ChildItem -Path $cefRoot -Recurse -Filter "libcef.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
-    if (-not $lib) {
-        if ($SkipCefDownload) {
-            throw "libcef.dll nicht unter .cef gefunden (und -SkipCefDownload gesetzt)."
+    Assert-CefVersion $lib
+    if ($coldCache) {
+        # cef-dll-sys prüft die HTTP-Länge. Zusätzlich die Größe und SHA-1
+        # des tatsächlich verwendeten Archivs mit dem Buildindex abgleichen.
+        $index = Invoke-RestMethod -Uri 'https://cef-builds.spotifycdn.com/index.json' -TimeoutSec 60
+        $entry = $index.windows64.versions | Where-Object cef_version -Like "$cefVer+*" | Select-Object -First 1
+        $file = $entry.files | Where-Object type -EQ 'minimal' | Select-Object -First 1
+        $metadata = Get-Content -Raw -LiteralPath (Join-Path $cefReleaseDir 'archive.json') | ConvertFrom-Json
+        if (-not $file.size -or -not $file.sha1 -or $metadata.name -cne $file.name -or
+            [IO.Path]::GetFileName($file.name) -cne $file.name) {
+            throw "Kein passendes CEF-Archiv im Buildindex für $cefVer"
         }
-        $toml = Get-Content "oxyd\Cargo.toml" -Raw
-        if ($toml -match 'cef\s*=\s*\{\s*version\s*=\s*"[^"]+\+([0-9]+\.[0-9]+\.[0-9]+)"') {
-            $cefVer = $Matches[1]
-        } else {
-            throw "CEF-Version in oxyd/Cargo.toml nicht gefunden."
+        $archive = Get-Item -LiteralPath (Join-Path $cefRoot "$cefVer\$($file.name)")
+        if ($archive.Length -ne [long]$file.size -or (Get-FileHash -LiteralPath $archive.FullName -Algorithm SHA1).Hash -ne $file.sha1) {
+            throw 'Größe oder SHA-1 des CEF-Archivs stimmt nicht mit dem Buildindex überein.'
         }
-        Write-Host "Lade CEF $cefVer (exakt) fuer windows64 vom Spotify-CDN..."
-        $index = Invoke-RestMethod -Uri "https://cef-builds.spotifycdn.com/index.json"
-        $entry = $index.windows64.versions | Where-Object { $_.cef_version -like "$cefVer+*" } | Select-Object -First 1
-        if (-not $entry) { throw "Kein exakter windows64-Build fuer CEF $cefVer gefunden." }
-        $file = $entry.files | Where-Object { $_.type -eq "minimal" } | Select-Object -First 1
-        if (-not $file) { throw "Kein minimal-Archiv fuer $($entry.cef_version) gefunden." }
-        $url = "https://cef-builds.spotifycdn.com/$($file.name)"
-        $archive = Join-Path $cefRoot $file.name
-        Write-Host "Download: $url"
-        curl.exe -fsSL -o $archive $url
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        $actualSize = (Get-Item $archive).Length
-        $actualSha1 = (Get-FileHash $archive -Algorithm SHA1).Hash.ToLowerInvariant()
-        if ($file.sha1 -and ($actualSha1 -ne $file.sha1.ToLowerInvariant() -or ($file.size -and $actualSize -ne [long]$file.size))) {
-            Remove-Item $archive -Force -ErrorAction SilentlyContinue
-            throw "SHA-1-/Groessenpruefung des CEF-Archivs fehlgeschlagen."
-        }
-        tar.exe -xf $archive -C $cefRoot
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        Remove-Item $archive -Force
-        $lib = Get-ChildItem -Path $cefRoot -Recurse -Filter "libcef.dll" | Select-Object -First 1
-        if (-not $lib) { throw "libcef.dll nach dem Entpacken nicht gefunden." }
+        Remove-Item -LiteralPath $pending
     }
-
-    $cefReleaseDir = $lib.DirectoryName
     Write-Host "CEF-Bundle-Quelle: $cefReleaseDir"
 
     Write-Host "Erstelle Bundle unter target\bundle\..."
@@ -92,6 +114,8 @@ try {
     if (Test-Path $resDir) {
         Copy-Item -Path "$resDir\*" -Destination "target\bundle\" -Recurse -Force
     }
+
+    Assert-CefVersion 'target\bundle\libcef.dll'
 
     # Sandbox-Betrieb (CEF M138+): bootstrap.exe laeuft als oxyd.exe und laedt oxyd.dll.
     # Browser und alle Kindprozesse nutzen oxyd.exe (kein browser_subprocess_path).
@@ -121,16 +145,57 @@ try {
         $smokePort = $listener.LocalEndpoint.Port
         $listener.Stop()
         $cli = "target\bundle\oxyd-cli.exe"
-        & $cli --port $smokePort up --url about:blank --bundle "$PWD\target\bundle"
-        if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+        # Auch CLI-Cache, Filter und Downloads vom echten Benutzerprofil trennen.
+        $root = Join-Path ([IO.Path]::GetTempPath()) ("oxyd-smoke-" + [guid]::NewGuid())
+        $saved = @{}
+        New-Item -ItemType Directory -Path $root | Out-Null
         try {
-            & $cli --port $smokePort status
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $state = & $cli --port $smokePort eval "document.readyState"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            Write-Host "readyState=$state"
+            $overrides = @{
+                USERPROFILE = Join-Path $root 'profile'
+                APPDATA = Join-Path $root 'roaming'
+                LOCALAPPDATA = Join-Path $root 'local'
+                TEMP = Join-Path $root 'temp'
+                TMP = Join-Path $root 'temp'
+                TMPDIR = Join-Path $root 'temp'
+                OXYD_NO_ADBLOCK = '1'  # Keine Filterdownloads; tests/security.py prüft den Blocker.
+                OXYD_TOR_NO_DOWNLOAD = '1'
+            }
+            foreach ($name in $overrides.Keys) {
+                $saved[$name] = [Environment]::GetEnvironmentVariable($name)
+                [Environment]::SetEnvironmentVariable($name, $overrides[$name])
+            }
+            foreach ($dir in $env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA, $env:TEMP) {
+                [IO.Directory]::CreateDirectory($dir) | Out-Null
+            }
+
+            # Ein benanntes Testprofil verhindert die Übernahme eines belegten Ports.
+            & $cli --port $smokePort up --profile smoke --url about:blank --bundle "$PWD\target\bundle"
+            if ($LASTEXITCODE -ne 0) { throw "Smoke-Test: Start fehlgeschlagen ($LASTEXITCODE)" }
+            try {
+                & $cli --port $smokePort status
+                if ($LASTEXITCODE -ne 0) { throw "Smoke-Test: Status fehlgeschlagen ($LASTEXITCODE)" }
+                $state = & $cli --port $smokePort eval "document.readyState"
+                if ($LASTEXITCODE -ne 0 -or $state -ne 'complete') {
+                    throw "Smoke-Test: unerwarteter readyState=$state ($LASTEXITCODE)"
+                }
+                if (-not (Test-Path -LiteralPath "$root\local\Oxyd\cache") -or
+                    (Test-Path -LiteralPath "$root\local\Oxyd\filters")) {
+                    throw "Smoke-Test: isolierter Cache fehlt oder Filterverzeichnis wurde angelegt"
+                }
+                Write-Host "readyState=$state"
+            } finally {
+                & $cli --port $smokePort down
+                if ($LASTEXITCODE -ne 0) { throw "Smoke-Test: Stop fehlgeschlagen ($LASTEXITCODE)" }
+            }
         } finally {
-            & $cli --port $smokePort down
+            foreach ($name in $saved.Keys) {
+                if ($null -eq $saved[$name]) {
+                    Remove-Item -LiteralPath "Env:$name" -ErrorAction SilentlyContinue
+                } else {
+                    [Environment]::SetEnvironmentVariable($name, $saved[$name])
+                }
+            }
+            Remove-Item -LiteralPath $root -Recurse -Force
         }
     }
 } finally {

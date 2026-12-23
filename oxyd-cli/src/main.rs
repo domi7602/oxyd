@@ -539,6 +539,32 @@ fn headless_control_socket() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
+// Der Steuerkanal bestätigt nur „ok“, keine Target-ID. Pro Instanz darf
+// deshalb nur ein CLI-Prozess gleichzeitig die Tab-Liste vergleichen.
+fn lock_new_tab() -> Result<std::fs::File, String> {
+    let path = daemon_dir().join("new-tab.lock");
+    let file = std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|e| format!("Tab-Sperre {} öffnen: {e}", path.display()))?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(file),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err("Zeitüberschreitung beim Warten auf die Tab-Sperre".into());
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(e) => return Err(format!("Tab-Sperre {}: {e}", path.display())),
+        }
+    }
+}
+
 fn new_tab_via_control(port: u16, socket: &Path) -> Result<Value, String> {
     let before: HashSet<String> = page_targets(port)?
         .into_iter()
@@ -987,6 +1013,7 @@ fn cmd_new(args: Vec<String>, port: u16) -> Result<(), String> {
     // Fallback ist CEFs /json/new (z. B. bei manuell gestartetem Browser).
     let control = headless_control_socket();
     let managed = control.is_some();
+    let tab_lock = control.as_ref().map(|_| lock_new_tab()).transpose()?;
     let target: Value = if let Some(socket) = control {
         new_tab_via_control(port, &socket)?
     } else {
@@ -1003,6 +1030,7 @@ fn cmd_new(args: Vec<String>, port: u16) -> Result<(), String> {
         .to_string();
 
     save_state_page(&id);
+    drop(tab_lock); // Die Navigation selbst darf parallel laufen.
     eprintln!("neuer Tab: {id}");
 
     match Cdp::connect(&target) {

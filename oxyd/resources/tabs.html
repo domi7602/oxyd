@@ -135,11 +135,12 @@
     if (entering) row.classList.add('enter');
     const open = row.querySelector('.open');
     open.setAttribute('aria-selected', tab.active);
-    open.title = tab.title
-      + (tab.pinned ? ' · Angepinnt' : '')
-      + (tab.sleeping ? ' · Pausiert' : '')
-      + (tab.muted ? ' · Stummgeschaltet' : '');
-    if (tab.sleeping) open.setAttribute('aria-description', 'Pausiert');
+    const status = [tab.pinned && 'Angepinnt', tab.sleeping ? 'Pausiert' : tab.loading && 'Lädt',
+                    tab.muted && 'Stummgeschaltet'].filter(Boolean).join(' · ');
+    const text = tab.title || 'Oxyd';
+    open.title = status ? `${text} · ${status}` : text;
+    open.setAttribute('aria-label', text);
+    if (status) open.setAttribute('aria-description', status);
     else open.removeAttribute('aria-description');
     const icon = row.querySelector('.symbol');
     const state = tab.sleeping ? 'sleeping'
@@ -169,7 +170,6 @@
       }
     }
     const label = row.querySelector('.label');
-    const text = tab.title || 'Oxyd';
     if (label.textContent !== text) label.textContent = text;
     const mute = row.querySelector('.mute');
     mute.innerHTML = tab.muted ? SVG.muted : SVG.sound;

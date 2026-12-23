@@ -41,6 +41,11 @@
   h2 { font-size:16px; line-height:1.35; letter-spacing:-.015em; margin:22px 0 10px; font-weight:630 }
   #settings h2 { display:flex; align-items:center; gap:8px }
   #settings h2 svg { color:var(--muted) }
+  #settings-filter { width:100%; margin-top:14px; padding:11px 14px; border:1px solid var(--line);
+    border-radius:12px; font:inherit; color:inherit; background:var(--surface); caret-color:var(--accent) }
+  #settings-result:empty { display:none }
+  #settings-result { margin-top:12px }
+  #mods-list article.active { border-color:var(--accent); background:var(--tint) }
   p, small { color:var(--muted); margin:5px 0 0 }
   small { display:block; font-size:13px; font-weight:400; margin-top:2px }
   section, article { background:var(--surface); border-radius:16px; border:1px solid var(--line);
@@ -97,7 +102,9 @@
   .bg-tile { position:relative; height:96px; border-radius:12px; border:2px solid var(--line); padding:10px;
     display:flex; align-items:flex-end; justify-content:flex-start; color:#fff; font-weight:600; font-size:13px;
     text-shadow:0 1px 3px #000a; cursor:pointer; overflow:hidden; background:var(--surface) }
-  .bg-tile:hover { border-color:var(--accent) }
+  .bg-tile:not(:disabled):hover { border-color:var(--accent) }
+  .bg-tile:disabled { cursor:not-allowed; opacity:.65 }
+  #image-grid p { grid-column:1/-1; margin:0; overflow-wrap:anywhere }
   .bg-tile[aria-pressed=true] { border-color:var(--accent); box-shadow:0 0 0 2px color-mix(in srgb,var(--accent) 45%,transparent) }
   .bg-tile[aria-pressed=true]::after { content:"✓"; position:absolute; top:8px; right:8px; width:22px; height:22px;
     border-radius:50%; background:var(--accent); color:var(--on-accent); display:grid; place-items:center;
@@ -119,11 +126,13 @@
     h1 { font-size:28px }
     .row, label, article { padding:13px 15px }
   }
-  @media (max-width:620px) {
+  @media (max-width:740px) {
     body { padding:16px }
     nav { gap:2px; margin-bottom:18px }
-    nav button { flex:1; flex-direction:column; font-size:12px; padding:8px 2px; overflow-wrap:anywhere }
-    #brand { flex:0 0 100%; flex-direction:row; margin-bottom:8px }
+    nav button { flex:1 0 max-content; justify-content:center; font-size:12px; padding:8px 6px }
+    #brand { justify-content:flex-start; margin:0 }
+  }
+  @media (max-width:620px) {
     .actions button:last-child { margin-left:0 }
   }
   @media (max-height:300px) { nav { position:static } }
@@ -149,10 +158,12 @@
   <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m5 0h8M3 18h10m5 0h3"/><circle cx="10.5" cy="6" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></svg>Einstellungen</button>
 </nav>
 <main>
-  <h1></h1>
+  <h1 tabindex="-1"></h1>
   <p id="description"></p>
   <p role="status" id="notice"></p>
   <div id="settings" hidden>
+    <input id="settings-filter" type="search" placeholder="Einstellungen durchsuchen …" aria-label="Einstellungen durchsuchen" autocomplete="off">
+    <p id="settings-result" role="status"></p>
     <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2h-4v-8H9v8H5a2 2 0 0 1-2-2Z"/></svg>Startseite und Suche</h2>
     <section>
       <label><span>Suchmaschine<small>Für die Startseite und die Adressleiste</small></span>
@@ -263,6 +274,32 @@
     return node;
   };
   let state;
+  const filter = el('settings-filter');
+  function filterSettings() {
+    const query = filter.value.trim().toLowerCase();
+    let matches = 0;
+    for (const section of document.querySelectorAll('#settings section')) {
+      const heading = section.previousElementSibling;
+      const start = matches;
+      for (const row of section.children) {
+        const allowed = state.persistent || !row.closest('[data-profile]');
+        const label = row.querySelector('span');
+        const content = [heading.textContent, ...Array.from(label.childNodes, node => node.textContent)].join(' ');
+        row.hidden = !allowed || !content.toLowerCase().includes(query);
+        if (!row.hidden) matches++;
+      }
+      section.hidden = heading.hidden = start === matches;
+    }
+    el('settings-result').textContent = !query ? '' : matches ? `${matches} Treffer` : 'Keine passenden Einstellungen gefunden.';
+  }
+  filter.oninput = filterSettings;
+  filter.onkeydown = event => {
+    if (event.key === 'Escape' && filter.value) {
+      event.preventDefault();
+      filter.value = '';
+      filterSettings();
+    }
+  };
   function send(op, data = {}) {
     location.href = `oxyd-ui:${state.key}/${op}?${new URLSearchParams(data)}`;
   }
@@ -392,26 +429,42 @@
     const bgGrad = s.background_gradient || '';
     const bgImageMod = s.background_image_mod || '';
     const wpPresets = mods.wallpaper_presets || [];
-    el('description').textContent = 'Startseiten-Hintergrund direkt wählen oder Opera-GX-kompatible manifest.json-Mods verwalten.';
+    const selectedImage = wpPresets.find(w => w.id === bgImageMod);
+    const missingImage = bgMode === 'image' && !selectedImage;
+    const image = selectedImage || wpPresets[0];
+    el('description').textContent = state.blank
+      ? 'Für einen sichtbaren Hintergrund deaktiviere „Leere Startseite“ in den Einstellungen.'
+      : 'Startseiten-Hintergrund direkt wählen oder Opera-GX-kompatible manifest.json-Mods verwalten.';
     for (const tile of document.querySelectorAll('#bg-modes .bg-tile')) {
       const m = tile.dataset.bgMode;
-      tile.setAttribute('aria-pressed', String(m === bgMode));
+      tile.setAttribute('aria-pressed', String(m === bgMode && !missingImage));
       if (m === 'solid') tile.style.background = bgColor;
       if (m === 'gradient' && bgGrad) tile.style.background = bgGrad;
-      if (m === 'image' && wpPresets.length) {
-        const current = wpPresets.find(w => w.id === bgImageMod) || wpPresets[0];
-        tile.style.background = `${current.color || '#101a2d'} url(${current.image}) center/cover no-repeat`;
+      if (m === 'image') {
+        tile.disabled = !image;
+        tile.style.background = image && !missingImage
+          ? `${image.color || '#101a2d'} url(${image.image}) center/cover no-repeat`
+          : 'linear-gradient(135deg,#1d2433 0%,#3a4860 100%)';
       }
       tile.onclick = () => {
         if (m === 'default') send('bg', {mode:'default'});
-        else if (m === 'image' && wpPresets.length) send('bg', {mode:'image', value:bgImageMod || wpPresets[0].id});
+        else if (m === 'image' && image) send('bg', {mode:'image', value:image.id});
         else if (m === 'solid') send('bg', {mode:'solid', value:bgColor});
         else if (m === 'gradient') send('bg', {mode:'gradient', value:bgGrad || ((mods.gradient_presets || [])[0]?.css || '')});
       };
     }
-    el('image-panel').hidden = bgMode !== 'image';
+    el('image-panel').hidden = !!image && bgMode !== 'image';
+    const focusedPreset = document.activeElement?.dataset.preset;
+    function appendPreset(grid, button, key) {
+      button.dataset.preset = `${grid.id}:${key}`;
+      grid.append(button);
+      if (focusedPreset === button.dataset.preset) button.focus({preventScroll:true});
+    }
     const imageGrid = el('image-grid');
     imageGrid.replaceChildren();
+    if (missingImage && image) {
+      imageGrid.append(text('p', 'Das gewählte Bild ist nicht mehr verfügbar. Wähle ein anderes Hintergrundbild.'));
+    }
     for (const w of wpPresets) {
       const b = document.createElement('button');
       b.type = 'button';
@@ -420,10 +473,12 @@
       b.setAttribute('aria-pressed', String(w.id === bgImageMod));
       b.style.background = `${w.color || '#101a2d'} url(${w.image}) center/cover no-repeat`;
       b.onclick = () => send('bg', {mode:'image', value:w.id});
-      imageGrid.append(b);
+      appendPreset(imageGrid, b, w.id);
     }
     if (!wpPresets.length) {
-      imageGrid.append(text('p', 'Keine Hintergrundbilder in ~/.local/share/oxyd/mods gefunden.'));
+      imageGrid.append(text('p', mods.dir
+        ? `Keine Hintergrundbilder gefunden. Lege einen Mod mit Hintergrundbild in diesem Ordner ab: ${mods.dir}`
+        : 'Keine Hintergrundbilder verfügbar.'));
     }
     el('solid-panel').hidden = bgMode !== 'solid';
     el('gradient-panel').hidden = bgMode !== 'gradient';
@@ -438,7 +493,7 @@
       b.setAttribute('aria-pressed', String(p.color.toLowerCase() === bgColor.toLowerCase()));
       b.style.background = p.color;
       b.onclick = () => send('bg', {mode:'solid', value:p.color});
-      solidGrid.append(b);
+      appendPreset(solidGrid, b, p.color);
     }
     const picker = el('solid-picker');
     picker.value = /^#[0-9a-f]{6}$/i.test(bgColor) ? bgColor : '#000000';
@@ -455,7 +510,7 @@
       b.setAttribute('aria-pressed', String(g.css === bgGrad));
       b.style.background = g.css;
       b.onclick = () => send('bg', {mode:'gradient', value:g.css});
-      gradGrid.append(b);
+      appendPreset(gradGrid, b, g.css);
     }
 
     el('mods-dir').textContent = mods.dir ? `Ordner: ${mods.dir}` : '';
@@ -469,9 +524,13 @@
     tWp.onchange = () => send('toggle', {key:'enable_wallpaper', value:tWp.checked});
     tCss.onchange = () => send('toggle', {key:'enable_page_styles', value:tCss.checked});
     const list = el('mods-list');
+    const focusedMod = list.contains(document.activeElement)
+      ? document.activeElement.closest('article')?.dataset.modId : null;
     list.replaceChildren();
     for (const item of mods.items || []) {
       const card = document.createElement('article');
+      card.dataset.modId = item.id;
+      card.classList.toggle('active', !!item.active);
       const badges = [
         item.has_theme ? 'Theme' : '',
         item.has_wallpaper ? 'Wallpaper' : '',
@@ -489,6 +548,7 @@
           : button('Aktivieren', () => send('activate', {id: item.id}))
       ));
       list.append(card);
+      if (card.dataset.modId === focusedMod) card.querySelector('button').focus({preventScroll:true});
     }
     if (!list.childElementCount) {
       list.append(emptyState('Noch keine Mods gefunden. Erstelle einen Beispiel-Mod oder lege einen Ordner mit manifest.json ab.'));
@@ -507,6 +567,7 @@
     send('save', {name:el('name').value.trim()});
   };
   window.renderOxyd = data => {
+    const pageChanged = !state || state.page !== data.page;
     state = data;
     document.documentElement.className = state.theme + (state.cool ? ' cool' : '');
     if (state.mod_theme) {
@@ -534,10 +595,12 @@
     else if (state.page === 'tor-internals') renderTor();
     else {
       el('description').textContent = state.persistent ? 'Einstellungen für dieses Profil' : 'Einstellungen für diese Sitzung';
-      for (const input of document.querySelectorAll('input[type=checkbox]')) {
+      for (const input of document.querySelectorAll('#settings input[type=checkbox]')) {
         input.checked = state[input.id];
         input.onchange = () => send('set', {key:input.id, value:input.checked});
       }
+      if (pageChanged) filter.value = '';
+      filterSettings();
       const search = el('search');
       if (!search.options.length) {
         for (const engine of state.search_engines || []) {
@@ -552,6 +615,7 @@
       el('tod').value = state.tod || 'auto';
       el('tod').onchange = () => send('set', {key:'tod',value:el('tod').value});
     }
+    if (pageChanged) document.querySelector('h1').focus({preventScroll:true});
   };
 </script>
 </html>

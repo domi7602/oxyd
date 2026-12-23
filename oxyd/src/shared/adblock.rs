@@ -145,7 +145,7 @@ fn state() -> &'static Mutex<State> {
     STATE.get_or_init(|| {
         Mutex::new(State {
             engine: None,
-            allowed: read_allowlist(),
+            allowed: read_allowlist().unwrap_or_default(),
         })
     })
 }
@@ -160,34 +160,63 @@ pub fn data_dir() -> Option<PathBuf> {
     super::data_dir().map(|dir| dir.join("filters"))
 }
 
-fn read_allowlist() -> Vec<String> {
-    data_dir()
-        .map(|dir| dir.join("allow.txt"))
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .map(|text| {
-            text.lines()
-                .map(str::trim)
-                .filter(|line| !line.is_empty() && !line.starts_with('#'))
-                .map(|line| line.trim_start_matches('.').to_ascii_lowercase())
-                .collect()
-        })
-        .unwrap_or_default()
+fn allowlist_dir() -> std::io::Result<PathBuf> {
+    data_dir().ok_or_else(|| std::io::Error::other("Kein Filterverzeichnis"))
 }
 
-fn write_allowlist(hosts: &[String]) {
-    let Some(dir) = data_dir() else { return };
-    if std::fs::create_dir_all(&dir).is_err() {
-        return;
+fn read_allowlist() -> std::io::Result<Vec<String>> {
+    let text = match std::fs::read_to_string(allowlist_dir()?.join("allow.txt")) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    Ok(text
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .map(|line| line.trim_start_matches('.').to_ascii_lowercase())
+        .collect())
+}
+
+fn persist_exception(host: &str, allowed: bool) -> std::io::Result<Vec<String>> {
+    let dir = allowlist_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    // Lock a stable sidecar, not allow.txt: atomic_write replaces that file.
+    let lock = open_lock(&dir.join("allow.lock"))?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+    loop {
+        match lock.try_lock() {
+            Ok(()) => break,
+            Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(e) => return Err(e.into()),
+        }
     }
-    let mut text = String::from("# Seiten ohne Werbeblocker\n");
-    for host in hosts {
-        text.push_str(host);
-        text.push('\n');
+    let mut hosts = read_allowlist()?;
+    // A stale menu must not remove a wider exception added by another profile.
+    if !allowed {
+        let local = state().lock().expect("adblock state");
+        let site = host.trim_start_matches("www.");
+        if hosts.iter().any(|entry| {
+            entry != site && host_matches(site, entry) && !local.allowed.contains(entry)
+        }) {
+            return Err(std::io::Error::other(
+                "Übergeordnete Ausnahme wurde in einem anderen Profil geändert",
+            ));
+        }
     }
-    let tmp = dir.join("allow.tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(tmp, dir.join("allow.txt"));
+    // Another profile may already have applied the same menu action.
+    if allowed_by(&hosts, host) != allowed {
+        toggle_allowed(&mut hosts, host);
+        let mut text = String::from("# Seiten ohne Werbeblocker\n");
+        for entry in &hosts {
+            text.push_str(entry);
+            text.push('\n');
+        }
+        super::atomic_write(&dir.join("allow.txt"), text.as_bytes())?;
     }
+    Ok(hosts)
 }
 
 pub fn host_of(url: &str) -> Option<String> {
@@ -226,23 +255,27 @@ pub fn site_allowed(host: &str) -> bool {
     allowed_by(&state.allowed, host)
 }
 
-fn toggle_site_with(host: &str, private: bool, write: impl FnOnce(&[String])) -> bool {
-    let (allowed, hosts) = {
+fn toggle_site_with(
+    host: &str,
+    private: bool,
+    persist: impl FnOnce(bool) -> std::io::Result<Vec<String>>,
+) -> std::io::Result<bool> {
+    if private {
         let mut state = state().lock().expect("adblock state");
-        let allowed = toggle_allowed(&mut state.allowed, host);
-        (allowed, state.allowed.clone())
-    };
-    // Private exceptions live only in this process. Never write a private
-    // browsing destination into the shared, persistent allowlist.
-    if !private {
-        write(&hosts);
+        return Ok(toggle_allowed(&mut state.allowed, host));
     }
-    allowed
+    // Menu actions run on the UI thread. Keep the network engine unlocked during I/O.
+    let allowed = !site_allowed(host);
+    let hosts = persist(allowed)?;
+    state().lock().expect("adblock state").allowed = hosts;
+    Ok(allowed)
 }
 
 /// Toggle the current site. Returns the new state: true = allowed (off).
-pub fn toggle_site(host: &str) -> bool {
-    toggle_site_with(host, super::session::private(), write_allowlist)
+pub fn toggle_site(host: &str) -> std::io::Result<bool> {
+    toggle_site_with(host, super::session::private(), |allowed| {
+        persist_exception(host, allowed)
+    })
 }
 
 pub fn blocked_count() -> u64 {
@@ -406,13 +439,17 @@ struct DownloadLock {
     _file: std::fs::File,
 }
 
-fn download_lock(path: &Path) -> std::io::Result<DownloadLock> {
-    let file = std::fs::OpenOptions::new()
+fn open_lock(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(path)?;
+        .open(path)
+}
+
+fn download_lock(path: &Path) -> std::io::Result<DownloadLock> {
+    let file = open_lock(path)?;
     file.lock()?;
     Ok(DownloadLock { _file: file })
 }
@@ -1349,23 +1386,89 @@ mod tests {
     }
 
     #[test]
+    fn allowlist_preserves_other_process_changes() {
+        // Each child has its own OnceLock, but both use the same test directory.
+        let spawn = |root: &Path, profile: &str| {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .arg("allowlist_preserves_other_process_changes")
+                .env("LOCALAPPDATA", root)
+                .env("OXYD_PROFILE", profile)
+                .env_remove("OXYD_SESSION_DIR")
+                .env("OXYD_TEST_ALLOWLIST_ROOT", root)
+                .status()
+                .unwrap();
+            assert!(status.success(), "profile {profile}: {status}");
+        };
+        if let Some(root) = std::env::var_os("OXYD_TEST_ALLOWLIST_ROOT") {
+            let root = Path::new(&root);
+            assert_eq!(data_dir().unwrap(), root.join("Oxyd/filters"));
+            if std::env::var("OXYD_PROFILE").unwrap() == "first" {
+                assert!(toggle_site("first.example").unwrap());
+            } else {
+                assert!(!site_allowed("first.example"));
+                spawn(root, "first");
+                assert!(toggle_site("second.example").unwrap());
+                assert!(site_allowed("first.example"));
+                let saved = read_allowlist().unwrap();
+                assert!(allowed_by(&saved, "first.example"), "{saved:?}");
+                assert!(allowed_by(&saved, "second.example"), "{saved:?}");
+
+                // Simulate another profile removing one entry and adding a third.
+                persist_exception("first.example", false).unwrap();
+                persist_exception("third.example", true).unwrap();
+                assert!(toggle_site("www.third.example").unwrap());
+                assert!(!site_allowed("first.example"));
+                assert_eq!(
+                    read_allowlist().unwrap(),
+                    ["second.example", "third.example"]
+                );
+
+                let dir = data_dir().unwrap();
+                let lock = download_lock(&dir.join("allow.lock")).unwrap();
+                assert!(toggle_site("second.example").is_err());
+                drop(lock);
+                assert!(site_allowed("second.example"));
+                assert_eq!(
+                    read_allowlist().unwrap(),
+                    ["second.example", "third.example"]
+                );
+
+                assert!(toggle_site("sub.parent.example").unwrap());
+                let other = persist_exception("parent.example", true).unwrap();
+                assert!(toggle_site("sub.parent.example").is_err());
+                assert_eq!(read_allowlist().unwrap(), other);
+
+                let path = dir.join("allow.txt");
+                std::fs::write(&path, [0xff]).unwrap();
+                assert!(toggle_site("second.example").is_err());
+                assert!(site_allowed("second.example"));
+                assert_eq!(std::fs::read(path).unwrap(), [0xff]);
+            }
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("oxyd-allow-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        spawn(&root, "second");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn private_toggles_never_call_the_persistent_writer() {
         let _guard = ALLOWLIST_LOCK.lock().unwrap();
         state().lock().unwrap().allowed.clear();
-        let mut persisted = Vec::new();
-        assert!(toggle_site_with("www.example.com", false, |hosts| {
-            persisted = hosts.to_vec();
-        }));
-        assert_eq!(persisted, ["example.com"]);
+        assert!(
+            toggle_site_with("www.example.com", false, |allowed| {
+                assert!(allowed);
+                Ok(vec!["example.com".to_owned()])
+            })
+            .unwrap()
+        );
         assert!(site_allowed("sub.example.com"));
 
-        assert!(!toggle_site_with("sub.example.com", true, |_| {
-            panic!("private Ausnahme wurde persistent gespeichert")
-        }));
+        let never_write = |_| panic!("private Ausnahme wurde persistent gespeichert");
+        assert!(!toggle_site_with("sub.example.com", true, never_write).unwrap());
         assert!(!site_allowed("sub.example.com"));
-        assert!(toggle_site_with("private.example", true, |_| {
-            panic!("private Ausnahme wurde persistent gespeichert")
-        }));
+        assert!(toggle_site_with("private.example", true, never_write).unwrap());
         assert!(site_allowed("private.example"));
         state().lock().unwrap().allowed.clear();
     }
