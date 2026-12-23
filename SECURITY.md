@@ -107,15 +107,43 @@ Windows-Benutzer auf dem Rechner Code ausführt.
   über den Proxy auf, unterbindet nicht-proxierte WebRTC-UDP-Pfade, deaktiviert
   QUIC, WebGL, Canvas-Auslesen, DNS-Prefetch und Komponenten-Updates und setzt
   die Zeitzone auf UTC. Schlägt die WebRTC-Einschränkung fehl, beendet Oxyd
-  den Start.
+  den Start. Bricht `tor.exe` ab, setzt der Supervisor `status.closed` (Oxyd
+  verwirft dann HTTP(S)-/WS(S)-Zugriffe in `on_before_browse` und
+  `resource_request_handler` mit Cancel) und hält den alten SOCKS-Port bis zum
+  Sitzungsende selbst belegt (soweit frei bzw. sobald frei geworden), damit kein
+  anderer lokaler Prozess ihn übernehmen kann (Schutz gegen SOCKS-Port-Rebinding).
 - Der eingebaute Werbeblocker ist im Tor-Modus aus, um zusätzliche
   Erkennungsflächen zu vermeiden. Private Seiten-Ausnahmen werden nicht in
   `allow.txt` gespeichert.
 - `.onion`-Adressen werden außerhalb des Tor-Modus blockiert (`tests/sessions.py`).
+- **`tor.exe`-Bezug unter Windows:** Vorhandene `tor.exe` wird im Runtime-Ordner
+  (`%LOCALAPPDATA%\Oxyd\runtime` bzw. `OXYD_TOR_RUNTIME`) oder im `PATH` gesucht;
+  fehlt sie dort, lädt Oxyd beim Tor-Start automatisch das offizielle Tor Expert
+  Bundle 16.0.4 von `dist.torproject.org` (HTTPS) und prüft es vor dem Entpacken
+  gegen einen fest im Code gepinnten SHA-256-Hash (gegen die GPG-signierte
+  Hashliste von Tor Project verifiziert; Signaturschlüssel-Fingerprint
+  `EF6E286DDA85EA2A4BA7DE684E2C6E8793298290`). Der Hash-Schutz verhindert eine
+  veränderte Tor-Binary selbst bei kompromittiertem Download-Server; wer keinen
+  automatischen Download wünscht, setzt `OXYD_TOR_NO_DOWNLOAD=1` und legt
+  `tor.exe` selbst in den Runtime-Ordner oder in den `PATH`. Die SHA-256-Prüfung erfolgt beim
+  Download; eine erneute Authenticode-Prüfung bei jedem Start vorhandener
+  Dateien führt Oxyd nicht durch (Schreibrechte auf den Runtime-Ordner liegen
+  wie bei Oxyds eigenen Binaries im lokalen Same-User-Bedrohungsmodell).
+- **Live auf Windows 11 verifiziert (`tests/tor_live.py`, zweiphasig):** Echtes
+  `tor.exe` (`0.4.9.18`) verband sich mit dem Tor-Netz (Bootstrap 100 %,
+  `IsTor: true` auf `check.torproject.org/api/ip`), `.onion`-Seiten luden mit
+  HTTP 200 (Tor Project und DuckDuckGo) und `tor newnym` über Cookie-Auth
+  funktionierte. **Phase 1** prüfte das echte Beenden aller laufenden
+  `tor.exe`-Prozesse durch `down`. **Phase 2** killte `tor.exe` hart und prüfte:
+  Oxyd setzt `status.closed`, bricht frische Navigationen selbst sofort mit
+  `net::ERR_ABORTED` ab (statt nur auf Proxy-Timeout zu warten) **und der
+  Supervisor-Prozess belegt den alten SOCKS-Port selbst exklusiv**, sodass kein
+  fremder Prozess ihn übernehmen kann (Port-Rebinding; 2-s-Dauerprobe auf Fremd-
+  `bind` grün). Nach `down` sind alle `tor.exe`-Prozesse der Sitzung beendet und der geblockte
+  Port wieder freigegeben.
 - **Grenze:** Oxyd ist kein Tor Browser und bietet keinen vollständigen
-  Fingerprint-Schutz. Unter Windows muss `tor.exe` separat bereitgestellt
-  werden (`%LOCALAPPDATA%\Oxyd\runtime` bzw. `OXYD_TOR_RUNTIME` oder `PATH`);
-  der Tor-Modus ist dort weiterhin Beta.
+  Fingerprint-Schutz (siehe README/Threat-Model: WebGL/Canvas/TZ-Sperren sind
+  Best-Effort-Härtung, kein Ersatz für Tor-Browser). Der Tor-Modus ist Beta.
 
 ### Editor
 

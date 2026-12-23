@@ -57,21 +57,34 @@ pub fn tor() -> bool {
     private() && env::var_os("OXYD_TOR_PORT").is_some()
 }
 
-pub(super) struct Session(PathBuf, Option<Child>, Option<std::thread::JoinHandle<()>>);
+pub(super) struct Session(
+    PathBuf,
+    Option<Child>,
+    Option<std::thread::JoinHandle<()>>,
+    Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+);
 impl Session {
     pub(super) fn cef_path(&self) -> PathBuf {
         self.0.join("cef")
     }
-}
-impl Drop for Session {
-    fn drop(&mut self) {
+
+    fn stop_tor_child(&mut self) {
         if let Some(child) = &mut self.1 {
             let _ = child.kill();
             let _ = child.wait();
         }
+        self.1 = None;
+        if let Some(stop) = &self.3 {
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         if let Some(reader) = self.2.take() {
             let _ = reader.join();
         }
+    }
+}
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.stop_tor_child();
         // On a browser crash CEF helpers may still be flushing their cache.
         for delay in [100, 150, 300, 600] {
             std::thread::sleep(Duration::from_millis(delay));
@@ -118,6 +131,23 @@ fn write_status(path: &Path, text: &str) {
 }
 
 fn start_tor(session: &mut Session) -> io::Result<u16> {
+    match start_tor_inner(session) {
+        Ok(port) => Ok(port),
+        Err(e) => {
+            // Erst Kind/Reader beenden und joinen, sonst wuerde der Reader den
+            // Fehlerstatus am Ende noch mit "Tor · getrennt - gesperrt" ueberschreiben.
+            session.stop_tor_child();
+            let text = format!("Tor · Start fehlgeschlagen: {e}");
+            write_status(&session.0.join("status"), &text);
+            if let Some(path) = env::var_os("OXYD_TOR_STATUS").map(PathBuf::from) {
+                write_status(&path, &text);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn start_tor_inner(session: &mut Session) -> io::Result<u16> {
     let dir = &session.0;
     let config = dir.join("torrc");
     let control_port_file = dir.join("control_port");
@@ -136,10 +166,13 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
         super::tor::resolve_transport(&runtime, env::var("OXYD_TOR_TRANSPORT").ok().as_deref())?;
     write_status(&dir.join("transport"), transport.label);
     let status_prefix = transport.status_prefix;
+    // In torrc-Strings mit "..." werden Backslashes als Escape gelesen; '/' mit
+    // Anfuehrungszeichen ist unter Windows sicher (auch bei Leerzeichen im Pfad).
+    let torrc_path = |p: &Path| format!("\"{}\"", p.to_string_lossy().replace('\\', "/"));
     let mut settings = format!(
         "SocksPort auto\nControlPort auto\nControlPortWriteToFile {}\nCookieAuthentication 1\nCookieAuthFile {}\nLog notice stdout\nSafeLogging 1\nClientOnly 1\n",
-        control_port_file.display(),
-        cookie_file.display(),
+        torrc_path(&control_port_file),
+        torrc_path(&cookie_file),
     );
     settings.push_str(&transport.torrc_snippet);
     fs::write(&config, settings)?;
@@ -159,7 +192,10 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
     let output = child.stdout.take().unwrap();
     session.1 = Some(child);
     let (tx, rx) = std::sync::mpsc::channel();
+    let stop_guard = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    session.3 = Some(stop_guard.clone());
     session.2 = Some(std::thread::spawn(move || {
+        let mut seen_socks_port: Option<u16> = None;
         let update = |text: &str| {
             let label = if let Some(prefix) = status_prefix {
                 text.replacen("Tor ·", prefix, 1)
@@ -198,6 +234,7 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
                 line.split_once("Opened Socks listener connection (ready) on 127.0.0.1:")
                 && let Ok(port) = addr.trim().parse::<u16>()
             {
+                seen_socks_port = Some(port);
                 let _ = tx.send(port);
             }
             if let Some((_, progress)) = line.split_once("Bootstrapped ")
@@ -216,11 +253,65 @@ fn start_tor(session: &mut Session) -> io::Result<u16> {
         if dirty {
             flush_logs(&recent_logs);
         }
+        // Guard zuerst binden (vor status.closed, damit beim Sichtbarwerden von
+        // status.closed der Port schon belegt ist); max. kurzer Vorlauf, falls ein
+        // Fremder ihn besetzt haelt, dann status.closed trotzdem sofort schreiben.
+        let guard = bind_guard_listener(seen_socks_port, 25, &stop_guard);
         let _ = fs::write(status.with_extension("closed"), []);
         update("Tor · getrennt – gesperrt");
+        hold_guard_until_stopped(guard, seen_socks_port, &stop_guard);
     }));
     rx.recv_timeout(Duration::from_secs(8))
         .map_err(|_| io::Error::other("Kein Tor-SOCKS-Port verfügbar"))
+}
+
+fn bind_guard_listener(
+    port: Option<u16>,
+    tries: usize,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<std::net::TcpListener> {
+    use std::sync::atomic::Ordering;
+    let port = port?;
+    for _ in 0..tries {
+        if stop.load(Ordering::Relaxed) {
+            return None;
+        }
+        match std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)) {
+            Ok(l) => {
+                let _ = l.set_nonblocking(true);
+                return Some(l);
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+    None
+}
+
+/// Nach dem Tod von tor.exe haelt der Supervisor den alten SOCKS-Port bis zum
+/// Sitzungsende belegt (falls zunaechst fremd belegt, weiterversucht). Sonst
+/// koennte ein fremder lokaler Prozess den Port uebernehmen (Port-Rebinding),
+/// bevor Chromiums Network-Service alle noch parallel gestarteten Connect-Jobs
+/// abgebrochen hat (live beobachtet: mehrere SOCKS-Sockets schlagen auch bei
+/// ERR_ABORTED in derselben Millisekunde noch an).
+fn hold_guard_until_stopped(
+    mut listener: Option<std::net::TcpListener>,
+    port: Option<u16>,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    use std::sync::atomic::Ordering;
+    while !stop.load(Ordering::Relaxed) {
+        if let Some(l) = &listener {
+            while let Ok((stream, _)) = l.accept() {
+                drop(stream);
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        } else if port.is_some() {
+            listener = bind_guard_listener(port, 1, stop);
+            std::thread::sleep(Duration::from_millis(60));
+        } else {
+            break;
+        }
+    }
 }
 
 fn tor_control() -> io::Result<super::tor::TorControl> {
@@ -316,7 +407,7 @@ pub(super) fn temporary() -> io::Result<Session> {
             .as_nanos()
     ));
     fs::DirBuilder::new().create(&dir)?;
-    Ok(Session(dir, None, None))
+    Ok(Session(dir, None, None, None))
 }
 
 pub fn restrict_webrtc() -> bool {
@@ -434,31 +525,60 @@ pub fn open(use_tor: bool, url: Option<&str>) {
                 return;
             }
         };
+        let status_file = use_tor.then(|| {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            env::temp_dir().join(format!("oxyd-tor-status-{}-{stamp}.log", std::process::id()))
+        });
         let mut cmd = super::command(exe);
         cmd.arg(if use_tor { "--tor" } else { "--private" })
             .env_remove("OXYD_AGENT_PORT")
             .env_remove("OXYD_SESSION_DIR")
             .env_remove("OXYD_TOR_PORT")
             .env_remove("OXYD_TOR_STATUS");
+        if let Some(path) = &status_file {
+            let _ = fs::remove_file(path);
+            cmd.env("OXYD_TOR_STATUS", path);
+        }
         if let Some(url) = target {
             cmd.arg(format!("--url={url}"));
         }
-        match cmd.status() {
+        let result = cmd.status();
+        let detail = status_file
+            .as_ref()
+            .and_then(|p| fs::read_to_string(p).ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        if let Some(p) = &status_file {
+            let _ = fs::remove_file(p);
+            let _ = fs::remove_file(p.with_extension("session"));
+        }
+        match result {
             Ok(status) if status.success() => {}
             Ok(status) => {
                 let message = if use_tor {
-                    format!(
-                        "Tor-Sitzung konnte nicht gestartet werden (Status {status}). Tor-Installation prüfen."
-                    )
+                    match detail {
+                        Some(detail) => format!(
+                            "Tor-Sitzung konnte nicht gestartet werden (Status {status}):\n{detail}"
+                        ),
+                        None => format!(
+                            "Tor-Sitzung konnte nicht gestartet werden (Status {status}). Tor-Installation prüfen."
+                        ),
+                    }
                 } else {
                     format!("Private Sitzung konnte nicht gestartet werden (Status {status}).")
                 };
                 crate::shared::dialog::alert_error("Oxyd", &message);
             }
             Err(error) => {
+                let extra = detail
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
                 crate::shared::dialog::alert_error(
                     "Oxyd",
-                    &format!("Private Sitzung konnte nicht gestartet werden: {error}"),
+                    &format!("Private Sitzung konnte nicht gestartet werden: {error}{extra}"),
                 );
             }
         }

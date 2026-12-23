@@ -39,8 +39,9 @@ nur noch Windows-Pakete enthalten):
 > unser Rust-Code liegt in `oxyd.dll`; Renderer laufen mit Untrusted- oder
 > Low-Integrität und ohne `--no-sandbox` (Details in [`SECURITY.md`](SECURITY.md)). Lokal auf
 > einem Windows-11-PC geprüft sind Release-Build, Unit-Tests, `oxyd-cli`-Smoke-Test,
-> Offline-Integrationstests inkl. Sandbox-Prüfung und Desktop-Fensterstart mit
-> Sandbox. Der Tor-Modus mit `tor.exe` ist noch nicht live auf Windows getestet.
+> Offline-Integrationstests inkl. Sandbox- und Fenster-UI-Prüfung sowie
+> Desktop-Fensterstart. Der **Tor-Modus** wurde auf Windows 11 live mit echtem
+> `tor.exe` getestet (siehe unten; weiterhin als Beta ohne Tor-Browser-Fingerprints).
 
 Die Konfigurations- und Zustandsdateien liegen unter `%APPDATA%\Oxyd`
 (Verlauf, Lesezeichen, Einstellungen, Bibliothek), CEF-Profile, Filter und Mods
@@ -195,16 +196,38 @@ oxyd-cli down --port 9224
 oxyd-cli down --port 9223
 ```
 
-**Tor unter Windows (Beta):** Oxyd sucht `tor.exe` zuerst im Runtime-Ordner
-(`%LOCALAPPDATA%\Oxyd\runtime` oder `OXYD_TOR_RUNTIME`) und dann im `PATH`; einen
-automatischen Download gibt es unter Windows nicht. `tor.exe` startet ohne
-Konsolenfenster, mit eigenem Datenverzeichnis und dynamischem Loopback-SOCKS5-Port.
-Liegen `snowflake-client.exe` oder `lyrebird.exe` im Runtime-Ordner, nutzt Oxyd
-die passende Brückenkonfiguration (`OXYD_TOR_TRANSPORT=direct` erzwingt direkte
-Tor-Verbindung ohne Brücke). Tor-Status, Bootstrap-Prozent und Logdatei liegen im
-Sitzungsordner. `tor info` und `tor newnym` sprechen direkt über Tor Control
-(Loopback-TCP mit Cookie-Auth); beides sowie `tor.exe` selbst sind unter Windows
-noch nicht live gegen ein echtes Tor-Netz getestet.
+**Tor unter Windows (Beta, live auf Windows 11 getestet):** Oxyd sucht `tor.exe`
+zuerst im Runtime-Ordner (`%LOCALAPPDATA%\Oxyd\runtime` oder `OXYD_TOR_RUNTIME`)
+und dann im `PATH`. Ist dort keines vorhanden, lädt Oxyd beim ersten Tor-Start
+automatisch das offizielle **Tor Expert Bundle 16.0.4** von `dist.torproject.org`
+und prüft vor dem Entpacken den fest eingebauten **SHA-256-Hash**
+(`OXYD_TOR_NO_DOWNLOAD=1` verbietet den automatischen Download und verlangt eine
+manuelle Platzierung im Runtime-Ordner oder im `PATH`). `tor.exe` startet ohne Konsolenfenster, mit eigenem
+Sitzungs-Datenverzeichnis und dynamischem Loopback-SOCKS5-Port.
+
+Standardmäßig verbindet sich Oxyd ohne Brücke direkt zum Tor-Netz
+(`OXYD_TOR_TRANSPORT=direct`). Im Bundle liegen `lyrebird.exe` und `pt_config.json`
+unter `pluggable_transports/`; `OXYD_TOR_TRANSPORT=snowflake`, `obfs4` oder `meek`
+aktiviert die passende Brückenkonfiguration. Tor-Status, Bootstrap-Prozent und
+Logdatei liegen im Sitzungsordner. `tor info` und `tor newnym` sprechen direkt
+über Tor Control (Loopback-TCP mit Cookie-Auth).
+
+**Live geprüft unter Windows 11** (Opt-in-Test `python tests/tor_live.py` nach
+`scripts\build-win.ps1`; nutzt echtes Internet/Tor und ist deshalb **nicht** Teil
+der Offline-CI): On-Demand-Download mit SHA-256-Prüfung, Bootstrap bis 100 %,
+`tor info` und `tor newnym` per Cookie-Auth, `check.torproject.org/api/ip` mit
+`IsTor: true`, `.onion`-Seiten mit HTTP 200 (Tor Project und DuckDuckGo; einzelne
+`.onion`-Dienste können zeitweise ausfallen oder langsam antworten) sowie echtes
+Beenden aller laufenden `tor.exe`-Prozesse durch `down` (Phase 1). **Phase 2**
+killt `tor.exe` hart und prüft, dass Oxyd Navigationen selbst sofort mit
+`net::ERR_ABORTED` abbricht **und der alte SOCKS-Port durch den Supervisor so
+lange belegt bleibt (soweit frei bzw. sobald frei geworden), bis `down` ihn
+wieder freigibt – ein fremder Prozess kann den Port dann nicht übernehmen
+(Schutz gegen SOCKS-Port-Rebinding)**. Beim ersten
+Start ohne vorhandenes `tor.exe` dauert der Laufzeit-Download je nach Leitung
+einige Sekunden, bevor das Fenster erscheint (`oxyd-cli up --tor` wartet auf den
+Tor-Laufzeitaufbau und gibt im Fehlerfall den Tor-Status aus). Nicht live
+getestet sind die Brückenmodi (`snowflake`/`obfs4`/`meek`).
 
 CEF nutzt im Tor-Modus SOCKS5 ohne direkten Fallback, Proxy-DNS und keine QUIC,
 und schränkt WebRTC ein. Bei beendetem Tor-Prozess ist die Sitzung gesperrt.

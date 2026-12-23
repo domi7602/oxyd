@@ -2,6 +2,47 @@
 
 ## Unveröffentlicht
 
+### Browser und Tor
+
+- **Tor-Modus unter Windows live getestet und Laufzeit-Bezug ergänzt:** Fehlt
+  `tor.exe` im Runtime-Ordner (`OXYD_TOR_RUNTIME` bzw. `%LOCALAPPDATA%\Oxyd\runtime`)
+  oder im `PATH`, lädt Oxyd beim Tor-Start automatisch das offizielle Tor Expert
+  Bundle **16.0.4** (`dist.torproject.org`) mit fest gepinntem SHA-256-Hash
+  (gegen die GPG-signierte Hashliste von Tor Project verifiziert), entpackt es
+  über Staging ohne bestehende Nutzerordner zu löschen und startet `tor.exe`
+  ohne Konsolenfenster. Abschaltbar per `OXYD_TOR_NO_DOWNLOAD=1`. Pfade in der
+  `torrc` (`ControlPortWriteToFile`, `CookieAuthFile`) werden gequotet und mit
+  `/` geschrieben, damit Backslash-Escapes und Leerzeichen keine Probleme machen.
+- **Schutz gegen SOCKS-Port-Rebinding nach Tod von `tor.exe`:** Der neue
+  Port-Rebinding-Live-Test zeigte, dass CEFs Abbruch-Callbacks Navigationen zwar
+  sofort mit `net::ERR_ABORTED` stoppen, Chromiums Network-Service beim Start
+  einer Anfrage aber trotzdem noch parallel einige SOCKS-Sockets zum Proxy-Port
+  öffnet. Nach Ende von `tor.exe` belegt deshalb der Supervisor-Prozess den
+  alten SOCKS-Port selbst und hält ihn bis zum Sitzungsende (`Session::drop`)
+  blockiert: Kein fremder lokaler Prozess kann den Port übernehmen, eingehende
+  Restsockets werden sofort geschlossen, und beim Beenden wird der Port wieder
+  sauber freigegeben.
+- `oxyd-cli up --tor` bricht nicht mehr nach starr 20 s ab, wenn Oxyd vor dem
+  Browserstart noch die Tor-Laufzeit herunterlädt: Der Download schreibt alle
+  3 s den geladenen MB-Fortschritt in `tor-status`; solange sich der Status
+  bewegt (ab 20 s mit 120-s-Ruhegrenze, Obergrenze 15 Minuten), wartet die CLI
+  weiter und gibt im Fehlerfall den Tor-Status mit aus. Ebenso schreibt
+  `start_tor` Fehlerursachen nach Beenden des Reader-Threads in die
+  Statusdatei, und der GUI-Startfehlerdialog zeigt den konkreten Grund statt nur
+  „Tor-Installation prüfen“. Die Dateiweise Installation der Tor-Laufzeit in
+  bereits vorhandene Ordner schreibt pro Datei atomar (Temp-Datei + Rename,
+  `tor.exe` zuletzt) und lässt parallele Erststarts nicht halb kopierte
+  Binaries lesen.
+- **Live-Beweis auf Windows 11 (`tests/tor_live.py`, Opt-in mit externem Netz,
+  zweiphasig):** Phase 1: `tor.exe` 0.4.9.18 bootstrapped bis 100 %, `tor info`
+  und `tor newnym` über Loopback-TCP mit Cookie-Auth, `check.torproject.org/api/ip`
+  mit `IsTor: true`, `.onion`-Seiten mit HTTP 200 und echtes Beenden aller
+  laufenden Sitzungs-`tor.exe`-Prozesse durch `down`. Phase 2 (frische Sitzung auf
+  vorhandener Runtime): nach hartem Kill von `tor.exe` schlägt Fremd-Binden des
+  alten SOCKS-Ports durchgehend fehl und `goto` wird sofort mit
+  `net::ERR_ABORTED` aus Oxyds Sperre abgelehnt; nach `down` ist auch der
+  Guard-Port wieder frei. Brückenmodi sind nicht live getestet.
+
 ### Tests
 
 - **Neu: `tests/desktop.py` für die native Windows-Fenster-UI** (offline, nur

@@ -88,18 +88,36 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
 
 ## 4 · Tor-Modus unter Windows
 
-**Status: Code vorbereitet (Beta), Live-Test ausstehend.**
+**Status: live auf Windows 11 mit echtem `tor.exe` verifiziert (Beta).**
 
-- `tor.exe` aus `%LOCALAPPDATA%\Oxyd\runtime` bzw. `OXYD_TOR_RUNTIME` oder
-  `PATH`, ohne Konsolenfenster; SOCKS5-Erzwingung und Fingerprint-Einschränkungen
-  wie bisher. `tor info`/`tor newnym` laufen inzwischen direkt über Tor Control
-  (Loopback-TCP mit Cookie-Auth) statt über einen Unix-Socket.
+- Umgesetzt:
+  - `tor.exe` aus `%LOCALAPPDATA%\Oxyd\runtime` bzw. `OXYD_TOR_RUNTIME` oder
+    `PATH`, ohne Konsolenfenster; SOCKS5-Erzwingung und Fingerprint-Einschränkungen.
+    Fehlt `tor.exe`, lädt Oxyd beim Tor-Start automatisch das offizielle Tor
+    Expert Bundle **16.0.4** von `dist.torproject.org` mit fest gepinntem
+    **SHA-256-Hash** (abgeschaltet via `OXYD_TOR_NO_DOWNLOAD=1`) und entpackt
+    `tor.exe`, `data/` und `pluggable_transports/` in die Runtime.
+  - `tor info`/`tor newnym` laufen direkt über Tor Control (Loopback-TCP mit
+    Cookie-Auth); `torrc`-Pfade werden unter Windows gequotet und mit `/` notiert.
+  - **Live-Test `tests/tor_live.py`** (Opt-in, mit externem Netz, lokal unter
+    Windows 11 grün): Phase 1 mit frischem On-Demand-Download in leerem
+    Runtime-Verzeichnis, Bootstrap 100 % (`tor.exe` 0.4.9.18), `tor info` und
+    `tor newnym` per Cookie-Auth, `check.torproject.org/api/ip` mit
+    `IsTor: true`, `.onion`-HTTP-200 (Tor Project und DuckDuckGo) und echtem
+    Beenden aller laufenden `tor.exe` durch `down`. Phase 2 killt `tor.exe` hart
+    und prüft Fail-closed über `status.closed` (`net::ERR_ABORTED` aus Oxyds
+    Sperre) sowie Schutz gegen SOCKS-Port-Rebinding (Supervisor hält den alten
+    Port exklusiv bis zum Sitzungsende, Fremd-Bind schlägt fehl; danach Port
+    wieder frei).
+  - `oxyd-cli up --tor` wartet auf den laufzeitabhängigen Download im Supervisor
+    (`tor-status` mit MB-Fortschritt alle 3 s, Ruhegrenze 120 s, Obergrenze
+    15 Minuten) statt nach 20 s abzubrechen,
+    und meldet im Fehlerfall den Tor-Status bzw. konkreten Startfehler (auch im
+    GUI-Dialog beim Fensterstart).
 - Offen:
-  - `tor.exe` für Windows beziehen (offizielles Tor Expert Bundle mit SHA-256-
-    Prüfung im Installer oder dokumentierte manuelle Platzierung; oder On-demand-
-    Download analog zum früheren Linux-Pfad mit gepinntem Hash) und einen
-    **echten Live-Test** unter Windows durchführen (`check.torproject.org/api/ip`
-    mit `IsTor: true` und eine `.onion`-Seite).
+  - Brückenmodi (`snowflake`, `obfs4`, `meek` über `lyrebird.exe` aus dem Bundle)
+    sind implementiert und Unit-getestet, aber noch nicht live gegen zensierte
+    Netzpfade getestet.
   - Optional lokales SOCKS5-Test-Fixture als Rust-Binary für Proxy-/Fail-closed-
     Tests ohne externen Tor-Zugang (portabel aus dem früheren `sessions.py`).
 

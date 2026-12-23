@@ -1,13 +1,26 @@
-//! Tor-Laufzeitprüfung (Windows) und Tor Control Protocol (Cookie-Auth über
+//! Tor-Laufzeitbereitstellung und Tor Control Protocol (Cookie-Auth über
 //! Loopback-TCP, `SIGNAL NEWNYM`, `GETINFO`). `tor.exe` wird aus dem
-//! Runtime-Ordner oder dem `PATH` geladen, nicht automatisch heruntergeladen.
+//! Runtime-Ordner oder dem `PATH` geladen; fehlt er dort, lädt Oxyd auf Wunsch
+//! (Standard, abschaltbar per `OXYD_TOR_NO_DOWNLOAD=1`) das offizielle
+//! Tor Expert Bundle mit gepinntem SHA-256-Hash nach.
 
+use sha2::{Digest, Sha256};
 use std::env;
-use std::fs;
-use std::io::{self, BufRead, BufReader, Write};
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::time::Duration;
+
+const TOR_BUNDLE_VERSION: &str = "16.0.4";
+const TOR_BUNDLE_URL: &str =
+    "https://dist.torproject.org/torbrowser/16.0.4/tor-expert-bundle-windows-x86_64-16.0.4.tar.gz";
+/// Aus der GPG-signierten `sha256sums-signed-build.txt` von Tor 16.0.4
+/// (Tor Browser Developers, Fingerprint EF6E286DDA85EA2A4BA7DE684E2C6E8793298290;
+/// zusaetzlich gegen die direkte `.asc`-Signatur des Archivs verifiziert).
+const TOR_BUNDLE_SHA256: &str =
+    "a604c095282582fb7a466a47c945715f0ea148cbe8bbfe71a070970c702dbbd9";
 
 /// Aufgelöste Transport-/Bridge-Konfiguration für die `torrc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -163,16 +176,253 @@ pub fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// Prüft, dass `tor.exe` im Runtime-Ordner oder im `PATH` vorhanden ist.
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex_encode(&hasher.finalize()))
+}
+
+fn hidden_command(program: &str) -> Command {
+    let mut cmd = super::command(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+fn install_atomic_files(src: &Path, dst: &Path) -> io::Result<()> {
+    fs::create_dir_all(dst)?;
+    // tor.exe zuletzt schreiben, damit is_file() nie eine halbfertige EXE meldet.
+    let mut entries: Vec<_> = fs::read_dir(src)?.collect::<Result<_, _>>()?;
+    entries.sort_by_key(|e| e.file_name() == "tor.exe");
+    for entry in entries {
+        let file_type = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            install_atomic_files(&entry.path(), &target)?;
+        } else if file_type.is_file() {
+            let tmp_name = format!(
+                ".oxyd-tmp-{}-{}.part",
+                std::process::id(),
+                target
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or_default()
+            );
+            let tmp_path = dst.join(tmp_name);
+            fs::copy(entry.path(), &tmp_path)?;
+            let mut renamed = false;
+            for _ in 0..20 {
+                match fs::rename(&tmp_path, &target) {
+                    Ok(()) => {
+                        renamed = true;
+                        break;
+                    }
+                    Err(_) => std::thread::sleep(Duration::from_millis(50)),
+                }
+            }
+            if !renamed {
+                let _ = fs::remove_file(&tmp_path);
+                if !target.is_file() {
+                    return Err(io::Error::other(format!(
+                        "Konnte {} nicht in die Tor-Runtime verschieben",
+                        target.display()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn download_tor_bundle(runtime: &Path, status: &impl Fn(&str)) -> io::Result<()> {
+    let parent = runtime
+        .parent()
+        .ok_or_else(|| io::Error::other("Ungültiger Tor-Runtime-Pfad"))?;
+    fs::create_dir_all(parent)?;
+
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage = parent.join(format!(".tor-download-{}-{stamp}", std::process::id()));
+    fs::create_dir_all(&stage)?;
+
+    struct Cleanup(PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(stage.clone());
+
+    let archive = stage.join("tor-expert-bundle.tar.gz");
+    status(&format!("Tor · Laufzeit {TOR_BUNDLE_VERSION} wird geladen (0 MB)…"));
+    let mut child = hidden_command("curl.exe")
+        .args([
+            "-fSL",
+            "--silent",
+            "--show-error",
+            "--retry",
+            "2",
+            "--max-time",
+            "180",
+            "--connect-timeout",
+            "20",
+            "-o",
+        ])
+        .arg(&archive)
+        .arg(TOR_BUNDLE_URL)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| io::Error::other(format!("curl.exe fehlt oder fehlgeschlagen: {e}")))?;
+    // Waehrend curl laeuft Status mit Fortschritt fortschreiben (Heartbeat fuer
+    // `oxyd-cli up --tor`, damit langsamen Leitungen nicht der Stecker gezogen wird).
+    let mut last_report = std::time::Instant::now() - Duration::from_secs(10);
+    let mut last_mb: u64 = u64::MAX;
+    let curl_status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if last_report.elapsed() >= Duration::from_secs(3) {
+                    last_report = std::time::Instant::now();
+                    let mb = fs::metadata(&archive).map(|m| m.len()).unwrap_or(0) / (1024 * 1024);
+                    if mb != last_mb {
+                        last_mb = mb;
+                        status(&format!(
+                            "Tor · Laufzeit {TOR_BUNDLE_VERSION} wird geladen ({mb} MB)…"
+                        ));
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(150));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(io::Error::other(format!("curl.exe Laufzeitfehler: {e}")));
+            }
+        }
+    };
+    if !curl_status.success() {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            let _ = pipe.read_to_string(&mut stderr);
+        }
+        return Err(io::Error::other(format!(
+            "Download des Tor Expert Bundle fehlgeschlagen: {}",
+            stderr.trim()
+        )));
+    }
+
+    status("Tor · Prüfsumme wird verifiziert…");
+    let digest = sha256_file(&archive)?;
+    if digest != TOR_BUNDLE_SHA256 {
+        return Err(io::Error::other(format!(
+            "SHA-256-Abweichung beim Tor-Bundle (erwartet {TOR_BUNDLE_SHA256}, erhalten {digest})"
+        )));
+    }
+
+    status("Tor · Laufzeit wird entpackt…");
+    let extracted = stage.join("extracted");
+    fs::create_dir_all(&extracted)?;
+    let tar_output = hidden_command("tar.exe")
+        .arg("-xzf")
+        .arg(&archive)
+        .arg("-C")
+        .arg(&extracted)
+        .output()
+        .map_err(|e| io::Error::other(format!("tar.exe fehlt oder fehlgeschlagen: {e}")))?;
+    if !tar_output.status.success() {
+        return Err(io::Error::other(format!(
+            "Entpacken des Tor-Bundles fehlgeschlagen: {}",
+            String::from_utf8_lossy(&tar_output.stderr).trim()
+        )));
+    }
+
+    // Im Archiv liegt alles unter tor/ (inkl. pluggable_transports/), GeoIP unter data/.
+    let tor_src = extracted.join("tor");
+    if !tor_src.join("tor.exe").is_file() {
+        return Err(io::Error::other("tor.exe fehlt im heruntergeladenen Archiv"));
+    }
+    let target_stage = stage.join("runtime");
+    copy_dir_recursive(&tor_src, &target_stage)?;
+
+    let data_src = extracted.join("data");
+    if data_src.is_dir() {
+        let data_dst = target_stage.join("data");
+        fs::create_dir_all(&data_dst)?;
+        for name in ["geoip", "geoip6"] {
+            let src = data_src.join(name);
+            if src.is_file() {
+                fs::copy(&src, data_dst.join(name))?;
+            }
+        }
+    }
+
+    // Bestehenden Runtime-Ordner nicht pauschal loeschen (kann OXYD_TOR_RUNTIME des
+    // Nutzers sein): nur atomar umbenennen, wenn er noch nicht existiert, sonst pro
+    // Datei atomar (Temp + Rename, tor.exe zuletzt) hineinschreiben.
+    if !runtime.exists() {
+        match fs::rename(&target_stage, runtime) {
+            Ok(()) => {}
+            Err(_) => {
+                // Parallel installiert: kein Blind-Copy-Fehler verschlucken; nur wenn
+                // der Parallelprozess bereits eine vollstaendige tor.exe ablegte, ok.
+                install_atomic_files(&target_stage, runtime)?;
+            }
+        }
+    } else {
+        install_atomic_files(&target_stage, runtime)?;
+    }
+
+    if !runtime.join("tor.exe").is_file() {
+        return Err(io::Error::other("Tor-Laufzeit nach Installation nicht vorhanden"));
+    }
+    status("Tor · Laufzeit bereit");
+    Ok(())
+}
+
+/// Stellt sicher, dass `tor.exe` im Runtime-Ordner oder im `PATH` vorhanden ist,
+/// sonst lädt es das offizielle Tor Expert Bundle mit SHA-256-Prüfung nach.
 pub fn ensure_runtime(runtime: &Path, status: &impl Fn(&str)) -> io::Result<()> {
     if runtime.join("tor.exe").is_file() || system_tor_available() {
         return Ok(());
     }
-    let _ = status;
-    Err(io::Error::new(
-        io::ErrorKind::NotFound,
-        "tor.exe nicht gefunden: bitte in den Runtime-Ordner (OXYD_TOR_RUNTIME bzw. %LOCALAPPDATA%\\Oxyd\\runtime) oder in den PATH legen",
-    ))
+    if env::var("OXYD_TOR_NO_DOWNLOAD").as_deref() == Ok("1") {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "tor.exe nicht gefunden und OXYD_TOR_NO_DOWNLOAD=1 ist gesetzt",
+        ));
+    }
+    download_tor_bundle(runtime, status)
 }
 
 /// Parst den Inhalt einer `ControlPortWriteToFile`-Datei (z. B. `PORT=127.0.0.1:41234`).
@@ -336,6 +586,19 @@ mod tests {
     #[test]
     fn hex_encodes_bytes() {
         assert_eq!(hex_encode(&[0x00, 0x0a, 0xff]), "000aff");
+    }
+
+    #[test]
+    fn sha256_file_hashes_known_content() {
+        let dir = std::env::temp_dir().join(format!("oxyd-sha-test-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("sample.bin");
+        fs::write(&file, b"abc").unwrap();
+        assert_eq!(
+            sha256_file(&file).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

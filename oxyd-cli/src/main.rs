@@ -2031,9 +2031,34 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         return Err(format!("Browser-Identität: {error}"));
     }
 
-    // Auf CDP warten.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while Instant::now() < deadline && !cdp_ready(port) && process_alive(pid) {
+    // Auf CDP warten. Im Tor-Modus laeuft vor dem Browserstart ggf. noch der
+    // On-Demand-Download der Tor-Laufzeit (Start in supervise() vor Browser-Spawn):
+    // solange sich der Tor-Status bewegt, laenger warten (max. 6 min).
+    let tor_status_path = tor_status.clone();
+    let wait_start = Instant::now();
+    let mut last_tor_status = String::new();
+    let mut last_tor_change = Instant::now();
+    loop {
+        if cdp_ready(port) || !process_alive(pid) {
+            break;
+        }
+        if !tor {
+            if wait_start.elapsed() >= Duration::from_secs(20) {
+                break;
+            }
+        } else {
+            let cur = std::fs::read_to_string(&tor_status_path).unwrap_or_default();
+            if cur != last_tor_status {
+                last_tor_status = cur;
+                last_tor_change = Instant::now();
+            }
+            if wait_start.elapsed() >= Duration::from_secs(900)
+                || (wait_start.elapsed() >= Duration::from_secs(20)
+                    && last_tor_change.elapsed() >= Duration::from_secs(120))
+            {
+                break;
+            }
+        }
         std::thread::sleep(Duration::from_millis(150));
     }
     if !cdp_ready(port) {
@@ -2056,10 +2081,21 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
             .into_iter()
             .rev()
             .collect();
+        let tor_detail = if tor {
+            let text = std::fs::read_to_string(&tor_status_path).unwrap_or_default();
+            if text.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\nTor-Status: {}", text.trim())
+            }
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "Browser/CDP nicht erreichbar -- Log {}:\n{}",
+            "Browser/CDP nicht erreichbar -- Log {}:\n{}{}",
             logfile.display(),
-            tail.join("\n")
+            tail.join("\n"),
+            tor_detail
         ));
     }
 

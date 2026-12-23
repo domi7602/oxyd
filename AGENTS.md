@@ -73,6 +73,23 @@ python tests/sessions.py
 python tests/desktop.py
 ```
 
+Live-Test für den Tor-Modus (**Opt-in, mit externem Tor-/Internet-Zugriff, NICHT
+Teil der Offline-Suite**):
+
+```powershell
+$env:PYTHONIOENCODING = "utf-8"
+python tests/tor_live.py
+```
+
+Bei `--tor` lädt `tor::ensure_runtime` fehlendes `tor.exe` automatisch als
+SHA-256-geprüftes offizielles Tor Expert Bundle in den Runtime-Ordner
+(`OXYD_TOR_RUNTIME` bzw. `%LOCALAPPDATA%\Oxyd\runtime`) nach – offline Tests
+sollen `--tor` nicht ohne gesetztes `OXYD_TOR_NO_DOWNLOAD=1` starten. Der
+Supervisor (`supervise()` -> `start_tor`) läuft im übergeordneten Prozess und
+belegt nach dem Tod von `tor.exe` den alten SOCKS-Port selbst bis zum Sitzungsende
+(`block_socks_port_until_stopped`, gestoppt über das Flag in `Session::drop` –
+Port-Rebinding-Schutz). Dieses Feld und sein `Drop`-Verhalten nicht entfernen.
+
 `tests/desktop.py` startet das echte sichtbare Desktopfenster (nicht headless)
 und sendet Win32-`SendInput`-Tastatureingaben (`Strg+L/T/Tab/W/D`, `Strg+Shift+T`).
 Der Test prüft vor jedem `SendInput`-Batch das Vordergrundfenster (fail-closed),

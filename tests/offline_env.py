@@ -45,6 +45,8 @@ def prepare_env(base: Path) -> dict:
         'OXYD_SESSION_DIR',
         'OXYD_TOR_PORT',
         'OXYD_TOR_STATUS',
+        'OXYD_TOR_NO_DOWNLOAD',
+        'OXYD_TOR_TRANSPORT',
         'OXYD_PROFILE',
         'OXYD_HEADLESS',
         'OXYD_VIEWPORT',
