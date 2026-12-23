@@ -207,16 +207,36 @@ manuelle Platzierung im Runtime-Ordner oder im `PATH`). `tor.exe` startet ohne K
 Sitzungs-Datenverzeichnis und dynamischem Loopback-SOCKS5-Port.
 
 Standardmäßig verbindet sich Oxyd ohne Brücke direkt zum Tor-Netz
-(`OXYD_TOR_TRANSPORT=direct`). Im Bundle liegen `lyrebird.exe` und `pt_config.json`
-unter `pluggable_transports/`; `OXYD_TOR_TRANSPORT=snowflake`, `obfs4` oder `meek`
-aktiviert die passende Brückenkonfiguration. Tor-Status, Bootstrap-Prozent und
-Logdatei liegen im Sitzungsordner. `tor info` und `tor newnym` sprechen direkt
-über Tor Control (Loopback-TCP mit Cookie-Auth).
+(`OXYD_TOR_TRANSPORT=direct`). `OXYD_TOR_TRANSPORT` akzeptiert **`snowflake`**,
+**`obfs4`**, **`meek`** (bzw. `meek_lite`), **`webtunnel`** und **`conjure`**:
+Oxyd liest die passende `ClientTransportPlugin … exec …`-Definition samt Binary
+und Argumenten (z. B. `-registerURL …` für `conjure-client.exe`) aus
+`pluggable_transports/pt_config.json` des Bundles (`lyrebird.exe` bzw.
+`conjure-client.exe`). Tor-Status, Bootstrap-Prozent und Logdatei liegen im
+Sitzungsordner. `tor info` und `tor newnym` sprechen direkt über Tor Control
+(Loopback-TCP mit Cookie-Auth).
+
+**Eigene Bridges per `OXYD_TOR_BRIDGES`:** Über diese Variable kannst du eigene
+Bridge-Zeilen setzen (getrennt durch Zeilenumbruch oder `;`, mit oder ohne
+`Bridge `-Präfix, z. B. aus `bridges.torproject.org`). Sie haben Vorrang vor den
+Bridges aus `pt_config.json` bzw. den eingebauten Default-Bridges. Oxyd prüft
+jede Zeile strikt: Der Bridge-Typ muss zum gewählten `OXYD_TOR_TRANSPORT` passen
+und das Ziel die Form `Adresse:Port` haben, Steuerzeichen sind verboten (Schutz
+gegen `torrc`-Injection); Oxyd schreibt den Transportnamen und die Leerzeichen
+kanonisiert (Tor matcht case-sensitiv). Unpassende Zeilen führen sofort zum
+Startfehler mit klarer Meldung statt still ignoriert zu werden. Zusätzlich ist
+`OXYD_TOR_BRIDGES` zusammen mit `OXYD_TOR_TRANSPORT=direct` (oder leer) verboten
+– Oxyd verbindet sich niemals still direkt ohne Bridge, wenn Bridges gesetzt
+wurden. Ohne `OXYD_TOR_BRIDGES` nutzt `webtunnel`
+zwei offizielle BridgeDB-Default-Bridges (aus Tor Projects
+`/moat/circumvention/defaults`), und `conjure` die offizielle Referenz-Bridge aus
+dem Conjure-Client (`client/torrc`).
 
 **Live geprüft unter Windows 11** (Opt-in-Test `python tests/tor_live.py` nach
 `scripts\build-win.ps1`; nutzt echtes Internet/Tor und ist deshalb **nicht** Teil
 der Offline-CI. Für Brückenmodi zusätzlich
-`python tests/tor_live.py --transport obfs4,snowflake,meek`): On-Demand-Download mit SHA-256-Prüfung, Bootstrap bis 100 %,
+`python tests/tor_live.py --transport obfs4,snowflake,meek,webtunnel`, für eine
+eigene Brücke `--transport webtunnel --bridges "<Bridge-Zeile>"`): On-Demand-Download mit SHA-256-Prüfung, Bootstrap bis 100 %,
 `tor info` und `tor newnym` per Cookie-Auth, `check.torproject.org/api/ip` mit
 `IsTor: true`, `.onion`-Seiten mit HTTP 200 (Tor Project und DuckDuckGo; einzelne
 `.onion`-Dienste können zeitweise ausfallen oder langsam antworten) sowie echtes
@@ -230,16 +250,31 @@ Start ohne vorhandenes `tor.exe` dauert der Laufzeit-Download je nach Leitung
 einige Sekunden, bevor das Fenster erscheint (`oxyd-cli up --tor` wartet auf den
 Tor-Laufzeitaufbau und gibt im Fehlerfall den Tor-Status aus).
 
-**Brückenmodi ebenfalls live geprüft** (`--transport obfs4,snowflake,meek`; Bridges
-aus der offiziellen `pluggable_transports/pt_config.json` des Bundle 16.0.4 über
-`lyrebird.exe`): Alle drei Modi bootstrapped auf **100 %** mit `IsTor: true`,
-luden `.onion`-Seiten mit HTTP 200 (bei `obfs4` und `snowflake` Tor Project und
-DuckDuckGo, bei `meek`/`meek_lite` DuckDuckGo), starteten nachweislich die eigene
-`lyrebird.exe` aus der Runtime und beendeten nach `down` sowohl `tor.exe` als
-auch `lyrebird.exe` ohne Waisenprozesse. Gemessene Bootstrap-Dauern im Lauf:
-`obfs4` ~16 s, `snowflake` ~24 s, `meek` ~65 s (einzelne Brücken können langsamer
-antworten oder durch Proben durchrotieren). Getestet aus einem unzensierten
-Netz – der Einsatz unter aktiver Netzsperre/DPI wurde nicht simuliert.
+**Brückenmodi ebenfalls live geprüft** (`obfs4`, `snowflake`, `meek` und neu
+**`webtunnel`** über die Bundle-eigene `lyrebird.exe`): Alle vier erreichten
+Bootstrap **100 %** mit `IsTor: true`, luden `.onion`-Seiten mit HTTP 200, starteten
+nachweislich die eigene `lyrebird.exe` aus der Runtime und beendeten nach `down`
+sowohl `tor.exe` als auch `lyrebird.exe` ohne Waisenprozesse. Bei `webtunnel`
+luden Tor Project und DuckDuckGo `.onion` mit HTTP 200; gemessene Bootstrap-Dauern
+in den Läufen: `webtunnel` ~8–12 s, `obfs4` ~12 s, `snowflake` ~20 s, `meek` ~54 s
+(einzelne Brücken können langsamer antworten oder durch Proben durchrotieren).
+`OXYD_TOR_BRIDGES` mit eigenen Bridge-Zeilen wurde ebenfalls live durch Oxyd
+geprüft. Getestet aus einem unzensierten Netz – der Einsatz unter aktiver
+Netzsperre/DPI wurde nicht simuliert.
+
+**`conjure` ist verdrahtet, aber die externe Station derzeit überlastet:**
+`OXYD_TOR_TRANSPORT=conjure` nutzt die `conjure-client.exe` des Bundles mit den
+`-registerURL`-Argumenten aus `pt_config.json`, startet die Binary nachweislich
+als eigenen Prozess, zeigt `Tor · Conjure ·` im Status und erreicht im Live-Test
+**`Connected to a relay`** (Verbindung über den Pluggable Transport zur Bridge).
+Danach meldet die Conjure-Station jedoch durchgehend
+`retrying conjure registration, station is under high load` – ein bereits in
+der Bundle-eigenen `README.CONJURE.md` beschriebenes Kapazitätsproblem der
+Station, kein Konfigurationsfehler. Ein Bootstrap 100 % wurde deshalb für
+`conjure` noch nicht beobachtet; `down` beendet `tor.exe` und
+`conjure-client.exe` sauber ohne Waisenprozesse. Wer eine eigene funktionierende
+Conjure-Bridge hat, kann sie per `OXYD_TOR_BRIDGES` setzen und prüfen
+(`python tests/tor_live.py --transport conjure --bridges "..."`).
 
 **Tor-Netzverhalten auch komplett offline in der CI getestet** (`python
 tests/tor_offline.py`, benötigt kein Internet und kein echtes `tor.exe`): Die

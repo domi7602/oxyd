@@ -136,11 +136,38 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
   WebRTC ohne `srflx`, `tor info`/`tor newnym` und Fail-closed nach Kill
   (`status.closed`, `net::ERR_ABORTED` für HTTP/HTTPS, gesperrte `fetch`/WebSockets,
   Guard-Port bis `down` und danach wieder frei).
+- **Zusätzliche Bundle-Transporte und eigene Bridges:**
+  - `resolve_transport` (`tor.rs`) liest `ClientTransportPlugin` und `exec`
+    (inkl. Binary und Argumenten wie `-registerURL` für `conjure-client.exe`)
+    jetzt generisch aus `pluggableTransports` in `pt_config.json`. Neben
+    `direct`, `snowflake`, `obfs4` und `meek`/`meek_lite` sind damit auch
+    **`webtunnel`** und **`conjure`** über `OXYD_TOR_TRANSPORT` wählbar.
+    Pfade mit Leerzeichen funktionieren jetzt ebenfalls (die `exec`-Pfadangabe
+    wird wie im Bundle ungequotet mit `/` geschrieben; Tor auf Windows schneidet
+    gequotete `exec`-Pfade am Leerzeichen ab, ungequotet startet Windows die
+    richtige Binary – live mit `lyrebird.exe` und `conjure-client.exe` geprüft).
+  - Neue Variable **`OXYD_TOR_BRIDGES`** übergibt eigene Bridge-Zeilen (durch
+    `\n` oder `;` getrennt, mit oder ohne `Bridge `-Präfix), mit strenger
+    Prüfung auf passenden Bridge-Typ, Zielangabe und keine Steuerzeichen.
+  - **`webtunnel` live auf Windows 11 durch Oxyd grün getestet**
+    (`python tests/tor_live.py --transport webtunnel`): Nutzt die offiziellen
+    BridgeDB-Default-Bridges aus Tor Projects `/moat/circumvention/defaults`,
+    erreicht Bootstrap 100 % in ~8–12 s, `IsTor: true`, Tor Project und
+    DuckDuckGo `.onion` mit HTTP 200 und beendet `lyrebird.exe`/`tor.exe` ohne
+    Waisen. `OXYD_TOR_BRIDGES` wurde live ebenfalls durch Oxyd bestätigt.
+  - **`conjure` verdrahtet, Live-Bootstrap derzeit an Stationsüberlastung:**
+    Oxyd startet `conjure-client.exe` korrekt (Status-Prefix `Tor · Conjure ·`,
+    eigenes Binary aus der Runtime aktiv) und Tor erreicht `Connected to a
+    relay`. Die Conjure-Station antwortet jedoch im Testzeitraum durchgehend
+    mit `station is under high load` (in `README.CONJURE.md` bekanntes
+    Kapazitätsproblem), sodass kein Bootstrap 100 % erreicht wurde. Nach
+    `down` bleiben weder `tor.exe` noch `conjure-client.exe` als Waisen zurück.
 - Offen:
-  - Prüfung des Brückenmodus unter simulierter/echter DPI-Zensur (getestet wurde
-    aus einem unzensierten Netz, Brücken-Adressen waren dort direkt erreichbar)
-    sowie ergänzende Bundle-Transporte wie `webtunnel`/`conjure`, die derzeit
-    nicht in `OXYD_TOR_TRANSPORT` verdrahtet sind.
+  - Prüfung der Brückenmodi unter simulierter/echter DPI-Zensur (getestet wurde
+    aus einem unzensierten Netz, Brücken-Adressen waren dort direkt erreichbar).
+  - Erneuter Live-Volltest von `conjure` (Bootstrap 100 % + `IsTor` + `.onion`),
+    sobald die Conjure-Station nicht mehr mit `high load` antwortet, bzw. mit
+    eigener funktionierender Conjure-Bridge per `OXYD_TOR_BRIDGES`.
 
 ## 5 · Release und Qualität
 

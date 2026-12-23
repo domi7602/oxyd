@@ -18,7 +18,15 @@ Phase 2 (frische Sitzung auf bereits vorhandener Runtime, kein zweiter Download)
 Aufruf (nach `scripts/build-win.ps1`):
     $env:PYTHONIOENCODING = "utf-8"
     python tests/tor_live.py                             # Standard (direct), voller 2-Phasen-Test
-    python tests/tor_live.py --transport obfs4,snowflake,meek   # Live-Test der Brueckenmodi
+    python tests/tor_live.py --transport obfs4,snowflake,meek,webtunnel   # Live-Test der Brueckenmodi
+    python tests/tor_live.py --transport webtunnel --bridges "webtunnel ..."  # Eigene Bruecke pruefen
+
+Hinweis zu `conjure` (--transport conjure): Der Modus ist verdrahtet (startet
+`conjure-client.exe` und verbindet zur Bridge), aber die Conjure-Station meldet
+aktuell regelmaessig `station is under high load` (laut Bundle-README.CONJURE.md
+bekannt). Dann schlaegt der 100%-Bootstrap-Check mit Exit-Code 1 fehl und gibt
+die letzten tor.log-Zeilen aus; alle tor.exe-/conjure-client.exe-Prozesse werden
+auch dann sauber beendet.
 """
 import argparse
 from contextlib import ExitStack
@@ -91,12 +99,18 @@ def daemon_dir_for(env: dict, port: str) -> Path:
 
 def show_logs(env: dict, port: str) -> None:
     daemon_dir = daemon_dir_for(env, port)
-    for name in ('session.log', 'browser.log', 'tor-status'):
-        p = daemon_dir / name
+    candidates = [daemon_dir / name for name in ('session.log', 'browser.log', 'tor-status')]
+    session_file = daemon_dir / 'tor-status.session'
+    if session_file.exists():
+        try:
+            candidates.append(Path(session_file.read_text(encoding='utf-8').strip()) / 'tor.log')
+        except OSError:
+            pass
+    for p in candidates:
         if p.exists():
             try:
                 lines = p.read_text(encoding='utf-8', errors='replace').splitlines()
-                print(f'--- {name} (letzte 40 Zeilen) ---\n' + '\n'.join(lines[-40:]), file=sys.stderr)
+                print(f'--- {p.name} (letzte 40 Zeilen) ---\n' + '\n'.join(lines[-40:]), file=sys.stderr)
             except OSError:
                 pass
 
@@ -341,23 +355,37 @@ def processes_named(name: str, executable_path: Path | None = None) -> list[int]
     ]
 
 
-BRIDGE_MODES = ('direct', 'obfs4', 'snowflake', 'meek', 'meek_lite')
+BRIDGE_MODES = ('direct', 'obfs4', 'snowflake', 'meek', 'meek_lite', 'webtunnel', 'conjure')
 MODE_EXPECT = {
     'direct': ('direct', None),
     'obfs4': ('obfs4', 'Tor · obfs4 ·'),
     'snowflake': ('snowflake', 'Tor · Snowflake ·'),
     'meek': ('meek_lite', 'Tor · meek ·'),
     'meek_lite': ('meek_lite', 'Tor · meek ·'),
+    'webtunnel': ('webtunnel', 'Tor · WebTunnel ·'),
+    'conjure': ('conjure', 'Tor · Conjure ·'),
+}
+# Pluggable-Transport-Binary im Unterordner pluggable_transports/ (aus Bundle 16.0.4).
+MODE_PT_BINARY = {
+    'direct': None,
+    'obfs4': 'lyrebird.exe',
+    'snowflake': 'lyrebird.exe',
+    'meek': 'lyrebird.exe',
+    'meek_lite': 'lyrebird.exe',
+    'webtunnel': 'lyrebird.exe',
+    'conjure': 'conjure-client.exe',
 }
 
 
-def run_bridge_transport(base_tmp: Path, runtime: Path, mode: str) -> None:
+def run_bridge_transport(base_tmp: Path, runtime: Path, mode: str, custom_bridges: str | None = None) -> None:
     expected_label, expected_prefix = MODE_EXPECT[mode]
     work_dir = base_tmp / f'bridge-{mode.replace("_", "-")}-{int(time.time() * 1000)}'
     work_dir.mkdir(parents=True, exist_ok=True)
     env_base = prepare_env(work_dir)
     env_base['OXYD_TOR_RUNTIME'] = str(runtime)
     env_base['OXYD_TOR_TRANSPORT'] = mode
+    if custom_bridges:
+        env_base['OXYD_TOR_BRIDGES'] = custom_bridges
     port = free_port()
     env = env_base
     session_dir: Path | None = None
@@ -380,7 +408,20 @@ def run_bridge_transport(base_tmp: Path, runtime: Path, mode: str) -> None:
                 raise RuntimeError(f'Bruecken-Sitzung abgebrochen: {status}')
             time.sleep(2)
         else:
-            raise RuntimeError(f'Timeout beim Bootstrap im Modus {mode}, letzter Status: {last}')
+            tail_hint = ''
+            try:
+                sf = daemon_dir_for(env, port) / 'tor-status.session'
+                if sf.exists():
+                    sd = Path(sf.read_text(encoding='utf-8').strip())
+                    tlog = sd / 'tor.log'
+                    if tlog.exists():
+                        tail = tlog.read_text(encoding='utf-8', errors='replace').splitlines()[-6:]
+                        tail_hint = '\nLetzte tor.log-Zeilen:\n' + '\n'.join(tail)
+            except Exception:
+                pass
+            raise RuntimeError(
+                f'Timeout beim Bootstrap im Modus {mode}, letzter Status: {last}{tail_hint}'
+            )
 
         elapsed_boot = time.monotonic() - t0
         session_file = daemon_dir_for(env, port) / 'tor-status.session'
@@ -391,17 +432,41 @@ def run_bridge_transport(base_tmp: Path, runtime: Path, mode: str) -> None:
         )
         if expected_prefix:
             assert last.startswith(expected_prefix), f'Status-Prefix passt nicht: {last!r}'
+        if custom_bridges:
+            # Spiegelt Oxyds clean_bridge_body: Kommentare/Leerzeilen ignorieren,
+            # 'Bridge '-Praefix case-insensitiv loesen, Whitespace normalisieren und
+            # Transportnamen kanonisch (expected_label) schreiben.
+            torrc_lines = (session_dir / 'torrc').read_text(encoding='utf-8', errors='replace').splitlines()
+            expected_bridges = []
+            for part in custom_bridges.replace(';', '\n').splitlines():
+                stripped = part.strip()
+                if not stripped or stripped.startswith('#'):
+                    continue
+                m = re.match(r'(?i)^bridge\s+', stripped)
+                if m:
+                    stripped = stripped[m.end():]
+                tokens = stripped.split()
+                if tokens and tokens[0].lower() == expected_label.lower():
+                    tokens[0] = expected_label
+                    expected_bridges.append('Bridge ' + ' '.join(tokens))
+            assert expected_bridges, 'custom_bridges enthielt keine auswertbaren Bridge-Zeilen'
+            for exp in expected_bridges:
+                assert exp in torrc_lines, (
+                    f'Erwartete Bridge-Zeile fehlt exakt in torrc: {exp!r}\n'
+                    f'Vorhandene Bridge-Zeilen: {[l for l in torrc_lines if l.startswith("Bridge ")]}'
+                )
         print(f'OK [{mode}]: Bootstrap 100% nach {elapsed_boot:.0f}s (transport={label_file}, Status "{last}")', flush=True)
 
         info = json.loads(run_cli(env, port, 'tor', 'info'))
         assert info.get('bootstrap_percent') == 100, f'tor info bootstrap_percent: {info}'
 
-        if mode != 'direct':
-            lyrebird_exe = runtime / 'pluggable_transports' / 'lyrebird.exe'
-            assert lyrebird_exe.is_file(), f'lyrebird.exe fehlt in Runtime: {lyrebird_exe}'
-            lyre_pids = processes_named('lyrebird.exe', lyrebird_exe)
-            assert lyre_pids, f'Keine eigene lyrebird.exe ({lyrebird_exe}) als Pluggable Transport aktiv'
-            print(f'OK [{mode}]: Eigener lyrebird.exe-Pluggable-Transport laeuft (PID(s) {lyre_pids})', flush=True)
+        pt_name = MODE_PT_BINARY[mode]
+        if pt_name is not None:
+            pt_exe = runtime / 'pluggable_transports' / pt_name
+            assert pt_exe.is_file(), f'{pt_name} fehlt in Runtime: {pt_exe}'
+            pt_pids = processes_named(pt_name, pt_exe)
+            assert pt_pids, f'Keine eigene {pt_name} ({pt_exe}) als Pluggable Transport aktiv'
+            print(f'OK [{mode}]: Eigener {pt_name}-Pluggable-Transport laeuft (PID(s) {pt_pids})', flush=True)
 
         assert check_is_tor(env, port), f'IsTor ist im Modus {mode} nicht true'
         print(f'OK [{mode}]: check.torproject.org/api/ip meldet IsTor=true (Exit-IP nicht ausgegeben)', flush=True)
@@ -432,16 +497,17 @@ def run_bridge_transport(base_tmp: Path, runtime: Path, mode: str) -> None:
 
         safe_down_and_verify(env, port, session_dir)
         session_dir = None  # bereits erfolgreich geprueft
-        if mode != 'direct':
-            lyrebird_exe = runtime / 'pluggable_transports' / 'lyrebird.exe'
+        # Nach down duerfen weder lyrebird.exe- noch conjure-client.exe-Prozesse
+        # dieser Runtime verwaist zurueckbleiben.
+        for pt_name in ('lyrebird.exe', 'conjure-client.exe'):
+            pt_exe = runtime / 'pluggable_transports' / pt_name
             deadline = time.monotonic() + 15
             while time.monotonic() < deadline:
-                remaining = processes_named('lyrebird.exe', lyrebird_exe)
-                if not remaining:
+                if not processes_named(pt_name, pt_exe):
                     break
                 time.sleep(0.5)
-            remaining = processes_named('lyrebird.exe', lyrebird_exe)
-            assert not remaining, f'lyrebird.exe-Waisenprozesse nach down: {remaining}'
+            remaining = processes_named(pt_name, pt_exe)
+            assert not remaining, f'{pt_name}-Waisenprozesse nach down: {remaining}'
         print(f'OK [{mode}]: down beendet tor.exe und Pluggable-Transport-Prozesse sauber', flush=True)
     except Exception as exc:
         print(f'FEHLER im Bruecken-Test ({mode}): {exc}', file=sys.stderr)
@@ -454,13 +520,14 @@ def run_bridge_transport(base_tmp: Path, runtime: Path, mode: str) -> None:
         except Exception:
             session_dir = None
         cleanup_port(env, port, session_dir)
-        # Ggf. von dieser Runtime gestartete lyrebird-Waisen best-effort beenden.
-        try:
-            lyrebird_exe = runtime / 'pluggable_transports' / 'lyrebird.exe'
-            for pid in processes_named('lyrebird.exe', lyrebird_exe):
-                subprocess.run(['taskkill.exe', '/F', '/PID', str(pid)], capture_output=True, timeout=15)
-        except Exception:
-            pass
+        # Ggf. von dieser Runtime gestartete PT-Waisen best-effort beenden.
+        for pt_name in ('lyrebird.exe', 'conjure-client.exe'):
+            try:
+                pt_exe = runtime / 'pluggable_transports' / pt_name
+                for pid in processes_named(pt_name, pt_exe):
+                    subprocess.run(['taskkill.exe', '/F', '/PID', str(pid)], capture_output=True, timeout=15)
+            except Exception:
+                pass
         raise
 
 
@@ -468,11 +535,24 @@ def main() -> int:
     parser = argparse.ArgumentParser(description='Opt-in Live-Test des Oxyd Tor-Modus unter Windows.')
     parser.add_argument(
         '--transport',
-        help='Kommagetrennte Tor-Transportmodi (direct, obfs4, snowflake, meek). '
+        help='Kommagetrennte Tor-Transportmodi (direct, obfs4, snowflake, meek, webtunnel, conjure). '
              'Ohne Angabe laeuft der volle Standard-Test inkl. Fail-closed-Phase (direct).',
         default=None,
     )
+    parser.add_argument(
+        '--bridges',
+        help='Optionale eigene Bridge-Zeilen fuer OXYD_TOR_BRIDGES (durch ; oder Newline getrennt), '
+             'nur zusammen mit --transport nutzen. Muessen zum Transportmodus passen und gelten '
+             'fuer alle in --transport genannten Modi (am besten genau einen Modus angeben).',
+        default=None,
+    )
     args = parser.parse_args()
+    if args.bridges and not args.transport:
+        print('--bridges erfordert --transport.', file=sys.stderr)
+        return 2
+    if args.bridges and 'direct' in [m.strip().lower() for m in args.transport.split(',') if m.strip()]:
+        print('--bridges kann nicht zusammen mit --transport direct verwendet werden.', file=sys.stderr)
+        return 2
 
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
@@ -495,7 +575,7 @@ def main() -> int:
         results: dict[str, bool] = {}
         for mode in modes:
             try:
-                run_bridge_transport(tmp, shared_runtime, mode)
+                run_bridge_transport(tmp, shared_runtime, mode, custom_bridges=args.bridges)
                 results[mode] = True
             except Exception:
                 results[mode] = False

@@ -79,8 +79,8 @@ Teil der Offline-Suite**):
 
 ```powershell
 $env:PYTHONIOENCODING = "utf-8"
-python tests/tor_live.py                                  # Standard direct (2 Phasen)
-python tests/tor_live.py --transport obfs4,snowflake,meek  # Brueckenmodi live
+python tests/tor_live.py                                            # Standard direct (2 Phasen)
+python tests/tor_live.py --transport obfs4,snowflake,meek,webtunnel  # Brueckenmodi live
 ```
 
 Bei `--tor` lädt `tor::ensure_runtime` fehlendes `tor.exe` automatisch als

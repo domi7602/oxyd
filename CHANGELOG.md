@@ -4,6 +4,32 @@
 
 ### Browser und Tor
 
+- **Neue Tor-Transportmodi `webtunnel` und `conjure`, eigene Bridges per
+  `OXYD_TOR_BRIDGES`:** `resolve_transport` liest `ClientTransportPlugin`/`exec`
+  (Binary und Argumente wie `-registerURL`) jetzt generisch aus
+  `pluggableTransports` in `pt_config.json` und unterstützt neben `direct`,
+  `snowflake`, `obfs4` und `meek`/`meek_lite` auch `webtunnel` und `conjure`.
+  Mit **`OXYD_TOR_BRIDGES`** lassen sich eigene Bridge-Zeilen übergeben
+  (getrennt durch `\n` oder `;`, mit oder ohne `Bridge `); jede Zeile wird auf
+  den passenden Bridge-Typ, ein `Adresse:Port`-Ziel und das Fehlen von
+  Steuerzeichen geprüft und kanonisch normalisiert (Schutz gegen
+  `torrc`-Injection; unpassende Zeilen brechen den Start sofort mit klarem Grund
+  ab, auch im Snowflake-Fallback). Zusammen mit `OXYD_TOR_TRANSPORT=direct` oder
+  leerem `OXYD_TOR_TRANSPORT` wird `OXYD_TOR_BRIDGES` mit Fehler abgelehnt, damit
+  Oxyd nicht unbemerkt ohne Bridge direkt ins Netz geht. Ohne `OXYD_TOR_BRIDGES` nutzt `webtunnel` offizielle
+  BridgeDB-Default-Bridges aus Tor Projects `/moat/circumvention/defaults` und
+  `conjure` die offizielle Referenz-Bridge aus `client/torrc`. Die frühere
+  Sperre gegen Leerzeichen in PT-Binärpfaden entfällt: `exec`-Pfade werden wie
+  im Bundle ungequotet mit `/` geschrieben (Tor auf Windows löst ungequotete
+  `exec`-Pfade mit Leerzeichen korrekt auf, gequotete dagegen nicht – live
+  verifiziert). **Live unter Windows 11 geprüft:** `webtunnel` bootstrapped
+  durch Oxyd in ~8–12 s auf 100 %, meldet `IsTor: true`, lädt Tor Project und
+  DuckDuckGo `.onion` mit HTTP 200 und beendet `lyrebird.exe` ohne Waisen; auch
+  `OXYD_TOR_BRIDGES` und die Regressionen `obfs4`/`snowflake`/`meek` liefen grün
+  durch. Für `conjure` startet und verbindet Oxyd `conjure-client.exe`
+  nachweislich bis `Connected to a relay` und beendet es bei `down` ohne
+  Waisen; ein Bootstrap 100 % wurde noch nicht beobachtet, weil die externe
+  Conjure-Station im Test durchgehend `station is under high load` meldete.
 - **Tor-Modus unter Windows live getestet und Laufzeit-Bezug ergänzt:** Fehlt
   `tor.exe` im Runtime-Ordner (`OXYD_TOR_RUNTIME` bzw. `%LOCALAPPDATA%\Oxyd\runtime`)
   oder im `PATH`, lädt Oxyd beim Tor-Start automatisch das offizielle Tor Expert

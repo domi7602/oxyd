@@ -147,6 +147,15 @@ Windows-Benutzer auf dem Rechner Code ausführt.
   erreichen Bootstrap 100 % mit `IsTor: true` und laden `.onion`-Seiten mit HTTP
   200. Nach `down` bleiben weder `tor.exe` noch `lyrebird.exe`-Prozesse der
   Runtime zurück (Waisen-Check explizit mitgeprüft).
+- **Weitere Transporte und eigene Bridges (`webtunnel`, `conjure`, `OXYD_TOR_BRIDGES`):**
+  `webtunnel` ist live durch Oxyd auf Windows 11 grün getestet (100 %, `IsTor:
+  true`, `.onion` HTTP 200, keine Waisen). `conjure` nutzt die Bundle-eigene
+  `conjure-client.exe` (verbindet sich bis `Connected to a relay`, externe
+  Station meldete im Test `station is under high load`, nach `down` keine
+  Waisen). `OXYD_TOR_BRIDGES` validiert jede Bridge-Zeile streng gegen den
+  gewählten Transport (Typ und Zielangabe, Verbot von Steuerzeichen -> kein
+  Einschleusen fremder `torrc`-Direktiven; falsche Einträge führen zum sofortigen
+  Startfehler statt still ignoriert zu werden).
 - **SOCKS5- und Fail-closed-Erzwingung lokal offline geprüft (im CI-Workflow
   aufgenommen)** (`tests/tor_offline.py` mit `oxyd-tor-fixture` als lokaler
   `tor.exe`, `OXYD_TOR_NO_DOWNLOAD=1`): SOCKS5-Zwang inklusive `ATYP=DOMAINNAME`
