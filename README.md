@@ -101,6 +101,7 @@ python tests/research.py --runs 5   # komplette Recherche inkl. Belegen (evidenc
 python tests/extract.py             # extract --json, Viewport, Screenshots, Tab-Auswahl
 python tests/security.py            # Windows-Sandbox-Integrität, CDP-/CSRF-/oxyd-ui-Schutz und Werbeblocker
 python tests/sessions.py            # Profiltrennung, Temporär/Privat, .onion-Sperre, PID-Schutz
+python tests/tor_offline.py         # Tor-SOCKS5/DNS/Loopback/Fail-closed über lokales Fixture (kein Netz)
 python tests/desktop.py             # echtes Fenster: Tastenkürzel, Lesezeichen, Sitzungswiederherstellung
 ```
 
@@ -109,7 +110,7 @@ echte Tastatureingaben (`SendInput`). Lokal während des Laufs (~1 Minute) nicht
 an Maus oder Tastatur fassen.
 
 Die Push-CI auf GitHub Actions läuft ebenfalls auf `windows-latest` und führt
-Build, Bundle, Unit-/Engine-Tests, Clippy und diese fünf Python-Tests aus.
+Build, Bundle, Unit-/Engine-Tests, Clippy und diese sechs Python-Tests aus.
 
 ## Profile und Sitzungen
 
@@ -239,6 +240,21 @@ auch `lyrebird.exe` ohne Waisenprozesse. Gemessene Bootstrap-Dauern im Lauf:
 `obfs4` ~16 s, `snowflake` ~24 s, `meek` ~65 s (einzelne Brücken können langsamer
 antworten oder durch Proben durchrotieren). Getestet aus einem unzensierten
 Netz – der Einsatz unter aktiver Netzsperre/DPI wurde nicht simuliert.
+
+**Tor-Netzverhalten auch komplett offline in der CI getestet** (`python
+tests/tor_offline.py`, benötigt kein Internet und kein echtes `tor.exe`): Die
+kleine Test-Binary `oxyd-tor-fixture` (gebaut durch `cargo build --release -p
+oxyd-cli`, nicht Teil des Release-Bundles) liegt im Test als `tor.exe` in einer
+isolierten `OXYD_TOR_RUNTIME` (mit `OXYD_TOR_NO_DOWNLOAD=1`) und spricht echtes
+SOCKS5 und Tor-Control-Protokoll auf Loopback, beantwortet HTTP aber selbst
+(statt ausgehende Verbindungen zu öffnen). Damit prüft der Test über Oxyds
+normalen Produktivpfad: SOCKS5-Erzwingung für `.onion` und nicht auflösbare
+Domains (`ATYP=DOMAINNAME`/Proxy-DNS), HTTPS auf Port 443, Loopback-Bypass-Schutz
+(`<-loopback>` gegen einen lokalen Köder-HTTP-Server, der nie direkt kontaktiert
+werden darf), `ERR_SOCKS_CONNECTION_FAILED` ohne Direkt-Fallback, WebRTC ohne
+`srflx`-Leaks, Cookie-Auth sowie Fail-closed nach hartem Kill (`status.closed`,
+`net::ERR_ABORTED` für HTTP/HTTPS, blockierte `fetch`/WebSockets, belegter
+Guard-Port bis `down`).
 
 CEF nutzt im Tor-Modus SOCKS5 ohne direkten Fallback, Proxy-DNS und keine QUIC,
 und schränkt WebRTC ein. Bei beendetem Tor-Prozess ist die Sitzung gesperrt.

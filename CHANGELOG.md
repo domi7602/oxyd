@@ -53,6 +53,20 @@
 
 ### Tests
 
+- **Neu: `tests/tor_offline.py` mit lokalem SOCKS5-/Control-Fixture (offline,
+  lokal unter Windows 11 grün und in `ci.yml` aufgenommen):** Die neue Rust-Test-Binary `oxyd-tor-fixture` (`oxyd-cli`,
+  nicht im Release-Bundle enthalten) wird im Test als `tor.exe` in einer
+  isolierten `OXYD_TOR_RUNTIME` mit `OXYD_TOR_NO_DOWNLOAD=1` gestartet. Sie
+  implementiert SOCKS5 (`CONNECT`) und Tor Control mit Cookie-Auth und
+  beantwortet HTTP selbst statt ausgehende Verbindungen aufzubauen. Der Test
+  prüft ohne externes Netz SOCKS5-/Proxy-DNS-Erzwingung (`ATYP=DOMAINNAME` für
+  `.onion` und `.invalid`, HTTPS auf Port 443), Loopback-Bypass-Schutz
+  (`<-loopback>` gegen einen lokalen Köder-Server), keinen Direkt-Fallback bei
+  Proxy-Fehlern (`ERR_SOCKS_CONNECTION_FAILED`), WebRTC ohne `srflx`, Cookie-Auth
+  und `tor info`/`tor newnym` sowie Fail-closed nach hartem Kill der
+  Fixture-`tor.exe` (`status.closed`, Port-Rebinding-Guard, `net::ERR_ABORTED`
+  für HTTP/HTTPS, blockierte `fetch`/`WebSocket`-Aufrufe und Freigabe des
+  Guard-Ports nach `down`).
 - **Neu: `tests/desktop.py` für die native Windows-Fenster-UI** (offline, nur
   Python-Stdlib, läuft lokal und in der Windows-CI): Öffnet das echte sichtbare
   Desktopfenster mit isoliertem Profil und sendet Win32-`SendInput`-Tasten

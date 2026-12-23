@@ -26,8 +26,10 @@ sicherer.
   PowerShell-Pipe-Hänger mehr).
 
 **Abnahme (automatisiert auf `windows-latest` in der CI):**
-`tests/research.py`, `tests/extract.py`, `tests/security.py` und
-`tests/sessions.py` laufen offline auf lokalen HTTP-Servern. Unit-Tests
+`tests/research.py`, `tests/extract.py`, `tests/security.py`,
+`tests/sessions.py`, `tests/tor_offline.py` und `tests/desktop.py` laufen
+offline (lokale HTTP-Server bzw. lokales Tor-Fixture, keine externen
+Netzwerkzugriffe). Unit-Tests
 (`--lib`, `--test engine`, `oxyd-cli`) und Clippy mit `-D warnings` sind grün.
 
 ## 2 · Sicherheitsniveau für den Alltag
@@ -121,22 +123,33 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
   ~24 s, `meek` ~65 s), meldeten `IsTor: true`, luden `.onion`-Seiten mit HTTP
   200, hatten die richtige `transport`-Konfiguration und Status-Prefixes und
   hinterließen nach `down` weder `tor.exe`- noch `lyrebird.exe`-Waisenprozesse.
+- **Lokales SOCKS5-/Control-Test-Fixture für Offline- und CI-Tests umgesetzt**
+  (`oxyd-tor-fixture` in `oxyd-cli/src/bin/tor_fixture.rs` und
+  `tests/tor_offline.py`): Die Fixture-Binary liegt im Test als `tor.exe` in
+  einer isolierten `OXYD_TOR_RUNTIME` (mit `OXYD_TOR_NO_DOWNLOAD=1`), spricht
+  SOCKS5 (`CONNECT`) und Tor Control mit Cookie-Auth und beantwortet HTTP selbst,
+  ohne ausgehende Verbindungen zu öffnen. Lokal unter Windows 11 offline grün
+  durchgelaufen (im CI-Workflow `ci.yml` aufgenommen):
+  SOCKS5-Erzwingung für `.onion`, `.invalid`-Domain (Proxy-DNS via
+  `ATYP=DOMAINNAME`), HTTPS auf 443 und Loopback (`<-loopback>`, Köder-Server
+  sieht 0 direkte Verbindungen), `ERR_SOCKS_CONNECTION_FAILED` ohne Fallback,
+  WebRTC ohne `srflx`, `tor info`/`tor newnym` und Fail-closed nach Kill
+  (`status.closed`, `net::ERR_ABORTED` für HTTP/HTTPS, gesperrte `fetch`/WebSockets,
+  Guard-Port bis `down` und danach wieder frei).
 - Offen:
   - Prüfung des Brückenmodus unter simulierter/echter DPI-Zensur (getestet wurde
     aus einem unzensierten Netz, Brücken-Adressen waren dort direkt erreichbar)
     sowie ergänzende Bundle-Transporte wie `webtunnel`/`conjure`, die derzeit
     nicht in `OXYD_TOR_TRANSPORT` verdrahtet sind.
-  - Optional lokales SOCKS5-Test-Fixture als Rust-Binary für Proxy-/Fail-closed-
-    Tests ohne externen Tor-Zugang (portabel aus dem früheren `sessions.py`).
 
 ## 5 · Release und Qualität
 
 **Status: Windows-CI aktiv, Release-Workflow Windows-only.**
 
 - `.github/workflows/ci.yml` baut unter `windows-latest` Release und Bundle,
-  führt Unit-/Engine-Tests, Clippy und alle fünf Offline-Python-Tests (inkl.
-  `tests/desktop.py` mit sichtbarem Fenster) aus und prüft `cargo audit` auf
-  Windows.
+  führt Unit-/Engine-Tests, Clippy und alle sechs Offline-Python-Tests (inkl.
+  `tests/tor_offline.py` und `tests/desktop.py` mit sichtbarem Fenster) aus und
+  prüft `cargo audit` auf Windows.
 - `.github/workflows/release.yml` baut ohne Linux-Vorjob Installer
   (`win64_setup.exe`), Portable (`win64_portable.zip`) und `SHA256SUMS` und legt
   das GitHub-Release direkt selbst an (oder aktualisiert es).

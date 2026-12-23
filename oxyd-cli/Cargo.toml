@@ -4,6 +4,15 @@ edition = "2024"
 publish = false
 description = "CDP-Kommandozeile fuer den oxyd-Browser (Agenten-Steuerung)"
 
+[[bin]]
+name = "oxyd-cli"
+path = "src/main.rs"
+
+# Nur fuer Offline-Tests (tests/tor_offline.py); wird nicht ins Bundle kopiert.
+[[bin]]
+name = "oxyd-tor-fixture"
+path = "src/bin/tor_fixture.rs"
+
 [dependencies]
 serde_json = "1"
 base64 = "0.23"

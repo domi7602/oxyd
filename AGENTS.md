@@ -70,6 +70,7 @@ python tests/research.py --runs 5
 python tests/extract.py
 python tests/security.py
 python tests/sessions.py
+python tests/tor_offline.py
 python tests/desktop.py
 ```
 
@@ -85,10 +86,15 @@ python tests/tor_live.py --transport obfs4,snowflake,meek  # Brueckenmodi live
 Bei `--tor` lädt `tor::ensure_runtime` fehlendes `tor.exe` automatisch als
 SHA-256-geprüftes offizielles Tor Expert Bundle in den Runtime-Ordner
 (`OXYD_TOR_RUNTIME` bzw. `%LOCALAPPDATA%\Oxyd\runtime`) nach – offline Tests
-sollen `--tor` nicht ohne gesetztes `OXYD_TOR_NO_DOWNLOAD=1` starten. Der
+sollen `--tor` nicht ohne gesetztes `OXYD_TOR_NO_DOWNLOAD=1` starten.
+`tests/tor_offline.py` setzt deshalb die lokale Rust-Fixture-Binary
+`oxyd-tor-fixture` (gebaut via `cargo build --release -p oxyd-cli`, liegt in
+`target\release`, wird nicht ins Bundle kopiert) als `tor.exe` in eine isolierte
+`OXYD_TOR_RUNTIME` und testet SOCKS5-/Proxy-DNS/Loopback-Schutz und Fail-closed
+komplett ohne externes Netz. Der
 Supervisor (`supervise()` -> `start_tor`) läuft im übergeordneten Prozess und
 belegt nach dem Tod von `tor.exe` den alten SOCKS-Port selbst bis zum Sitzungsende
-(`block_socks_port_until_stopped`, gestoppt über das Flag in `Session::drop` –
+(`hold_guard_until_stopped`, gestoppt über das Flag in `Session::drop` –
 Port-Rebinding-Schutz). Dieses Feld und sein `Drop`-Verhalten nicht entfernen.
 
 `tests/desktop.py` startet das echte sichtbare Desktopfenster (nicht headless)

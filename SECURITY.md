@@ -147,6 +147,17 @@ Windows-Benutzer auf dem Rechner Code ausführt.
   erreichen Bootstrap 100 % mit `IsTor: true` und laden `.onion`-Seiten mit HTTP
   200. Nach `down` bleiben weder `tor.exe` noch `lyrebird.exe`-Prozesse der
   Runtime zurück (Waisen-Check explizit mitgeprüft).
+- **SOCKS5- und Fail-closed-Erzwingung lokal offline geprüft (im CI-Workflow
+  aufgenommen)** (`tests/tor_offline.py` mit `oxyd-tor-fixture` als lokaler
+  `tor.exe`, `OXYD_TOR_NO_DOWNLOAD=1`): SOCKS5-Zwang inklusive `ATYP=DOMAINNAME`
+  (kein lokales DNS) und HTTPS auf Port 443, Loopback-Bypass-Schutz
+  (`<-loopback>` – ein lokaler Köder-HTTP-Server wird nie direkt erreicht),
+  kein Direkt-Fallback bei Proxy-Fehlern, Cookie-Auth am Control-Port sowie nach
+  hartem Kill der Fixture-`tor.exe` der Fail-closed-Lockdown (`status.closed`,
+  `net::ERR_ABORTED` für HTTP/HTTPS, fehlschlagende `fetch`- und sofort
+  geschlossene `WebSocket`-Aufrufe ohne eine einzige Verbindung am lokalen
+  Köder-Server, und Port-Rebinding-Guard bis `down`). Lokal unter Windows 11
+  grün durchgelaufen; in `ci.yml` nach `tests/sessions.py` aufgenommen.
 - **Grenze:** Oxyd ist kein Tor Browser und bietet keinen vollständigen
   Fingerprint-Schutz (siehe README/Threat-Model: WebGL/Canvas/TZ-Sperren sind
   Best-Effort-Härtung, kein Ersatz für Tor-Browser). Der Tor-Modus ist Beta.
