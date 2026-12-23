@@ -12,24 +12,30 @@ CMake und Ninja. `scripts\build-win.ps1` findet CMake/Ninja über `vswhere` und
 lädt CEF (exakte Version aus `oxyd/Cargo.toml`, SHA-1- und Größenprüfung gegen
 den Spotify-Buildindex) nach `.cef\`, falls noch nicht vorhanden.
 
-Einfacher Release-Build ohne Bundle:
+Einfacher Release-Build ohne Bundle (baut `oxyd.dll` und `oxyd-cli.exe`):
 
 ```powershell
 cargo build --release -p oxyd
 cargo build --release -p oxyd-cli
 ```
 
-Komplett (CEF, Release-Build, Bundle nach `target\bundle\`, SHA-256-Prüfung der
-drei EXE-Dateien und optionaler Headless-Smoke-Test auf freiem CDP-Port):
+Wichtig: Im Bundle ist `oxyd.exe` **CEFs `bootstrap.exe`** (aus `.cef` kopiert),
+und unser Rust-Clientcode steckt in **`oxyd.dll`** (`[lib]` mit `cdylib`). Es gibt
+kein `src/main.rs` und kein `oxyd_helper.exe` mehr.
+
+Komplett (CEF, Release-Build, Bundle nach `target\bundle\`, SHA-256-Prüfung von
+`oxyd.exe`, `oxyd.dll` und `oxyd-cli.exe` und optionaler Headless-Smoke-Test auf
+freiem CDP-Port):
 
 ```powershell
 .\scripts\build-win.ps1 -SmokeTest
 ```
 
-Nach dem Bauen oder Kopieren nach `target\bundle\` sicherstellen, dass
-`oxyd.exe`, `oxyd_helper.exe` und `oxyd-cli.exe` in `target\release\` und
-`target\bundle\` per `Get-FileHash -Algorithm SHA256` übereinstimmen (das macht
-`build-win.ps1` selbst).
+Nach dem Bauen oder Kopieren nach `target\bundle\` prüfen (`build-win.ps1`
+macht das per SHA-256 selbst):
+- `oxyd.dll` in `target\release` == `target\bundle\oxyd.dll`
+- `oxyd-cli.exe` in `target\release` == `target\bundle\oxyd-cli.exe`
+- `.cef\...\bootstrap.exe` == `target\bundle\oxyd.exe`
 
 ## Tests und Clippy unter Windows
 
@@ -48,7 +54,7 @@ $env:Path = "$($cefDll.DirectoryName);$PWD\target\debug;$env:Path"
 $env:CARGO_INCREMENTAL = "0"
 $env:RUST_MIN_STACK = "33554432"
 
-cargo test -p oxyd --bin oxyd
+cargo test -p oxyd --lib
 cargo test -p oxyd --test engine
 cargo test -p oxyd-cli
 cargo clippy -p oxyd --all-targets -- -D warnings
@@ -68,9 +74,19 @@ python tests/sessions.py
 
 ## Sicherheit und Laufzeit beachten
 
-- Die CEF-Renderer-Sandbox ist unter Windows derzeit **deaktiviert**
-  (`no_sandbox = 1`), siehe `SECURITY.md`. Das nicht in Tests oder Doku als
-  aktive Sandbox behaupten.
+- Die CEF-Renderer-Sandbox ist unter Windows **aktiv**: `bootstrap.exe` (als
+  `oxyd.exe`) erzeugt `sandbox_info` und ruft `RunWinMain` in `oxyd.dll` auf;
+  `shared::run_main` reicht `sandbox_info` an `execute_process` und `initialize`
+  weiter und setzt `no_sandbox` nur dann auf `1`, wenn `sandbox_info` null ist.
+  - `CefExecuteProcess` muss VOR `as_cmd_line()` laufen (sonst Crash in
+    `command_line_create`), aber NACH `load_cef()`/`api_hash` (sonst
+    `CefApp_... invalid version -1`).
+  - `browser_subprocess_path` niemals setzen (auf Windows mit Sandbox unzulässig).
+  - `tests/security.py` erzwingt auf Windows, dass kein Prozess `--no-sandbox`
+    hat und Renderer auf Integritätsstufe Untrusted/Low laufen.
+  - CEFs `bootstrap.exe` setzt vor `RunWinMain` das Arbeitsverzeichnis auf den
+    Programmordner. Deshalb löst `positional_url` lokale Dateien nur mit
+    absolutem Pfad auf (kein Auflösen relativer Pfade im Bundle-Verzeichnis).
 - CDP läuft unter Windows auf Loopback-TCP `127.0.0.1:<port>` und nur, wenn ein
   Agent-Port gesetzt ist. `oxyd-cli up` startet immer headless (OSR) auf einem
   eigenen `--port` (Default 9222); CLI-Daemon-Daten liegen unter

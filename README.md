@@ -32,14 +32,15 @@ nur noch Windows-Pakete enthalten):
 - **`oxyd_<version>_win64_portable.zip`** – einfach entpacken und `oxyd.exe`
   starten.
 
-> **Hinweis (Beta, SmartScreen und Sandbox):** Die Windows-Pakete sind noch
-> nicht code-signiert; beim ersten Start kann **Windows SmartScreen** erscheinen
-> (*„Weitere Informationen“* → *„Trotzdem ausführen“*). Die CEF-Renderer-Sandbox
-> ist unter Windows derzeit deaktiviert (Details und Bedrohungsmodell in
-> [`SECURITY.md`](SECURITY.md)). Lokal auf einem Windows-11-PC geprüft sind
-> Release-Build, Unit-Tests, `oxyd-cli`-Smoke-Test, Offline-Integrationstests
-> und Start sowie sauberes Beenden des Desktop-Fensters. Der Tor-Modus mit
-> `tor.exe` ist noch nicht live auf Windows getestet.
+> **Hinweis (Beta & SmartScreen):** Die Windows-Pakete sind noch nicht
+> code-signiert; beim ersten Start kann **Windows SmartScreen** erscheinen
+> (*„Weitere Informationen“* → *„Trotzdem ausführen“*). Die **CEF-Renderer-Sandbox
+> ist unter Windows aktiv**: `oxyd.exe` ist CEFs `bootstrap.exe` (Sandbox-Broker),
+> unser Rust-Code liegt in `oxyd.dll`; Renderer laufen mit Untrusted- oder
+> Low-Integrität und ohne `--no-sandbox` (Details in [`SECURITY.md`](SECURITY.md)). Lokal auf
+> einem Windows-11-PC geprüft sind Release-Build, Unit-Tests, `oxyd-cli`-Smoke-Test,
+> Offline-Integrationstests inkl. Sandbox-Prüfung und Desktop-Fensterstart mit
+> Sandbox. Der Tor-Modus mit `tor.exe` ist noch nicht live auf Windows getestet.
 
 Die Konfigurations- und Zustandsdateien liegen unter `%APPDATA%\Oxyd`
 (Verlauf, Lesezeichen, Einstellungen, Bibliothek), CEF-Profile, Filter und Mods
@@ -52,17 +53,21 @@ Voraussetzungen: **Windows 10/11 x64**, Rust (`rustup`, MSVC-Toolchain) und
 CMake und Ninja über `vswhere`, lädt CEF exakt in der gepinnten Version vom
 Spotify-CDN (SHA-1- und Größenprüfung gegen den offiziellen Buildindex) nach
 `.cef\`, baut, legt das Bundle in `target\bundle\` ab und gleicht die
-SHA-256-Hashes der gebauten und gebündelten EXE-Dateien ab:
+SHA-256-Hashes der gebauten und gebündelten Dateien (`oxyd.exe`, `oxyd.dll`, `oxyd-cli.exe`) ab:
 
 ```powershell
 .\scripts\build-win.ps1 -SmokeTest
 ```
 
-Danach startet `.\target\bundle\oxyd.exe` die eigene Oberfläche.
+Danach startet `.\target\bundle\oxyd.exe` die eigene Oberfläche (mit Sandbox).
+Im Bundle liegt `oxyd.exe` als bytegleiche Kopie von CEFs `bootstrap.exe`,
+`oxyd.dll` enthält den Oxyd-Code (`RunWinMain`), dazu kommt `oxyd-cli.exe`.
 
 `oxyd https://example.com` bzw. `oxyd.exe C:\Pfad\notiz.md` öffnet Adressen in
 Tabs oder lokale `.md`-, `.markdown`- und `.txt`-Dateien direkt im Editor.
-Mehrere Adressen werden als Tabs geöffnet.
+Mehrere Adressen werden als Tabs geöffnet. Lokale Dateien bitte mit **absolutem
+Pfad** übergeben: CEFs `bootstrap.exe` wechselt das Arbeitsverzeichnis vor dem
+Start in den Programmordner, weshalb relative Dateipfade nicht aufgelöst werden.
 
 ### Tests und Clippy unter Windows
 
@@ -79,7 +84,7 @@ $env:Path = "$($cefDll.DirectoryName);$PWD\target\debug;$env:Path"
 $env:CARGO_INCREMENTAL = "0"
 $env:RUST_MIN_STACK = "33554432"
 
-cargo test -p oxyd --bin oxyd
+cargo test -p oxyd --lib
 cargo test -p oxyd --test engine
 cargo test -p oxyd-cli
 cargo clippy -p oxyd --all-targets -- -D warnings
@@ -94,7 +99,7 @@ herunter:
 $env:PYTHONIOENCODING = "utf-8"
 python tests/research.py --runs 5   # komplette Recherche inkl. Belegen (evidence/results)
 python tests/extract.py             # extract --json, Viewport, Screenshots, Tab-Auswahl
-python tests/security.py            # CDP-/CSRF-/oxyd-ui-Schutz und headless Werbeblocker
+python tests/security.py            # Windows-Sandbox-Integrität, CDP-/CSRF-/oxyd-ui-Schutz und Werbeblocker
 python tests/sessions.py            # Profiltrennung, Temporär/Privat, .onion-Sperre, PID-Schutz
 ```
 

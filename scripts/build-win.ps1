@@ -85,7 +85,7 @@ try {
     Write-Host "CEF-Bundle-Quelle: $cefReleaseDir"
 
     Write-Host "Erstelle Bundle unter target\bundle\..."
-    Remove-Item "target\bundle\bootstrap.exe", "target\bundle\bootstrapc.exe" -Force -ErrorAction SilentlyContinue
+    Remove-Item "target\bundle\oxyd_helper.exe" -Force -ErrorAction SilentlyContinue
     Copy-Item -Path "$cefReleaseDir\*" -Destination "target\bundle\" -Recurse -Force `
         -Exclude "include", "cmake", "libcef_dll", "Debug", "tests", "CMakeLists.txt", "archive.json", "*.lib", "*.pdb", "bootstrap.exe", "bootstrapc.exe"
     $resDir = Join-Path (Split-Path $cefReleaseDir -Parent) "Resources"
@@ -93,16 +93,25 @@ try {
         Copy-Item -Path "$resDir\*" -Destination "target\bundle\" -Recurse -Force
     }
 
-    foreach ($bin in @("oxyd.exe", "oxyd_helper.exe", "oxyd-cli.exe")) {
-        $src = Join-Path "target\release" $bin
-        $dst = Join-Path "target\bundle" $bin
-        Copy-Item $src $dst -Force
-        $srcHash = (Get-FileHash $src -Algorithm SHA256).Hash.ToLower()
-        $dstHash = (Get-FileHash $dst -Algorithm SHA256).Hash.ToLower()
+    # Sandbox-Betrieb (CEF M138+): bootstrap.exe laeuft als oxyd.exe und laedt oxyd.dll.
+    # Browser und alle Kindprozesse nutzen oxyd.exe (kein browser_subprocess_path).
+    $bootstrapSrc = Join-Path $cefReleaseDir "bootstrap.exe"
+    if (-not (Test-Path $bootstrapSrc)) {
+        throw "bootstrap.exe nicht im CEF-Archiv gefunden ($bootstrapSrc) - fuer Windows-Sandbox erforderlich."
+    }
+    $pairs = @(
+        @{ Src = $bootstrapSrc; Dst = "target\bundle\oxyd.exe"; Label = "oxyd.exe (CEF bootstrap)" },
+        @{ Src = "target\release\oxyd.dll"; Dst = "target\bundle\oxyd.dll"; Label = "oxyd.dll" },
+        @{ Src = "target\release\oxyd-cli.exe"; Dst = "target\bundle\oxyd-cli.exe"; Label = "oxyd-cli.exe" }
+    )
+    foreach ($p in $pairs) {
+        Copy-Item $p.Src $p.Dst -Force
+        $srcHash = (Get-FileHash $p.Src -Algorithm SHA256).Hash.ToLower()
+        $dstHash = (Get-FileHash $p.Dst -Algorithm SHA256).Hash.ToLower()
         if ($srcHash -ne $dstHash) {
-            throw "Hash-Mismatch fuer $bin ($srcHash != $dstHash)"
+            throw "Hash-Mismatch fuer $($p.Label) ($srcHash != $dstHash)"
         }
-        Write-Host "OK: $bin ($srcHash)"
+        Write-Host "OK: $($p.Label) ($srcHash)"
     }
 
     if ($SmokeTest) {

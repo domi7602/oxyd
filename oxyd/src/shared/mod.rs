@@ -112,21 +112,16 @@ pub fn positional_url(value: &str) -> Option<String> {
         return None;
     }
     let path = std::path::PathBuf::from(value);
-    // On Windows, `url::Url::parse` treats a drive letter (`C:\...`) as a URL scheme.
-    if !path.is_absolute()
-        && let Ok(url) = url::Url::parse(value)
-    {
-        return matches!(url.scheme(), "http" | "https" | "file" | "about")
-            .then(|| url.to_string());
-    }
-    if !path.is_absolute() && !path.exists() {
+    if !path.is_absolute() {
+        if let Ok(url) = url::Url::parse(value) {
+            return matches!(url.scheme(), "http" | "https" | "file" | "about")
+                .then(|| url.to_string());
+        }
+        // Relative Dateipfade nicht gegen das CWD aufloesen: CEFs bootstrap.exe
+        // setzt das Arbeitsverzeichnis vor RunWinMain auf den Programmordner,
+        // wodurch sonst fremde Dateien aus dem Bundle geoeffnet wuerden.
         return None;
     }
-    let path = if path.is_absolute() {
-        path
-    } else {
-        std::env::current_dir().ok()?.join(path)
-    };
     url::Url::from_file_path(path)
         .ok()
         .map(|url| url.to_string())
@@ -134,7 +129,7 @@ pub fn positional_url(value: &str) -> Option<String> {
 
 /// Headless (windowless OSR) gewuenscht? Per OXYD_HEADLESS=1 oder --headless.
 /// Wird auch vom CLI gesetzt; der Browser Prozess bekommt dann
-/// --ozone-platform=headless und rendert ohne X-Fenster.
+/// `--ozone-platform=headless` und rendert ohne Fenster.
 pub fn headless_requested(cmd_line: &CommandLine) -> bool {
     let from_env = std::env::var("OXYD_HEADLESS")
         .map(|v| !v.is_empty() && v != "0")
@@ -162,29 +157,28 @@ pub fn data_dir() -> Option<std::path::PathBuf> {
         .map(|base| std::path::PathBuf::from(base).join("Oxyd"))
 }
 
-pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine) {
-    let sandbox_info = std::ptr::null_mut();
-    let switch = CefString::from("type");
-    let is_browser_process = cmd_line.has_switch(Some(&switch)) != 1;
-
+pub fn run_main(sandbox_info: *mut u8) -> i32 {
+    // Wie in CEFs cefsimple_win.cc zuerst execute_process mit sandbox_info
+    // aufrufen: Kindprozesse (--type=...) laufen dort und liefern >= 0 zurueck.
+    // api_hash initialisiert den libcef_dll_wrapper VOR execute_process
+    // (sonst schlagen CefApp-Callbacks mit "invalid version -1" fehl).
+    let _library = load_cef();
+    let args = cef::args::Args::new();
     let mut app = simple_app::SimpleApp::new();
-    let ret = execute_process(Some(main_args), Some(&mut app), sandbox_info);
-
-    if is_browser_process {
-        println!("launch browser process");
-        assert_eq!(ret, -1, "cannot execute browser process");
-        if headless_requested(cmd_line) {
-            println!("headless active: windowless OSR");
-        }
-    } else {
-        let process_type = CefString::from(&cmd_line.switch_value(Some(&switch)));
-        println!("launch process {process_type}");
-        assert!(ret >= 0, "cannot execute non-browser process");
-        // non-browser process does not initialize cef
-        return;
+    let ret = execute_process(Some(args.as_main_args()), Some(&mut app), sandbox_info);
+    if ret >= 0 {
+        return ret;
+    }
+    assert_eq!(ret, -1, "cannot execute browser process");
+    let Some(cmd_line) = args.as_cmd_line() else {
+        return 1;
+    };
+    println!("launch browser process");
+    if headless_requested(&cmd_line) {
+        println!("headless active: windowless OSR");
     }
 
-    session::init_profile(cmd_line);
+    session::init_profile(&cmd_line);
 
     // Auch bei leerem cache_path kann CEF Default/ unter root_cache_path
     // anlegen. Ein unbenannter Agent braucht deshalb einen eigenen Cache.
@@ -206,7 +200,8 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine) {
 
     let cache_dir = cache_dir.to_str().expect("Invalid cache path");
     let settings = Settings {
-        no_sandbox: 1,
+        // Sandbox ist nur aktiv, wenn bootstrap.exe sandbox_info geliefert hat.
+        no_sandbox: if sandbox_info.is_null() { 1 } else { 0 },
         root_cache_path: CefString::from(cache_dir),
         cache_path: CefString::from(if session::profile().is_some() {
             cache_dir
@@ -218,22 +213,22 @@ pub fn run_main(main_args: &MainArgs, cmd_line: &CommandLine) {
         // Seiten ohne eigene Hintergrundfarbe rechnen mit einer weißen Fläche.
         // Das Fenster-Theme darf den Kontrast ihres Textes nicht verändern.
         background_color: 0xffff_ffff,
-        windowless_rendering_enabled: headless_requested(cmd_line) as _,
+        windowless_rendering_enabled: headless_requested(&cmd_line) as _,
         ..Default::default()
     };
-    assert_eq!(
-        initialize(
-            Some(main_args),
-            Some(&settings),
-            Some(&mut app),
-            sandbox_info,
-        ),
-        1
-    );
+    if initialize(
+        Some(args.as_main_args()),
+        Some(&settings),
+        Some(&mut app),
+        sandbox_info,
+    ) != 1
+    {
+        return get_exit_code();
+    }
 
     run_message_loop();
-
     shutdown();
+    0
 }
 
 #[cfg(test)]
@@ -330,5 +325,6 @@ mod tests {
         assert_eq!(positional_url("Was ist Oxyd?"), None);
         assert_eq!(positional_url("javascript:alert(1)"), None);
         assert_eq!(positional_url("--headless"), None);
+        assert_eq!(positional_url("Cargo.toml"), None);
     }
 }

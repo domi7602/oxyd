@@ -8,9 +8,8 @@
   (`linux.rs`, `mac/`, `simple_handler/linux.rs`, GTK/gsettings-Theme-Erkennung,
   `zenity`-Dialoge, `xdg-open`), der private Unix-Socket-CDP-Server samt
   `sha1`/`tungstenite`/`base64`-Crate-Abhängigkeiten, die Cargo-Features
-  `sandbox`/`linux-x11`, der ungenutzte `cdylib`-/`RunWinMain`-Pfad (`lib.rs`,
-  `win.rs`), Linux-Build-Skripte, APT/systemd-Updater, `.deb`-Paketierung und
-  die Linux-Jobs in CI und Release sind entfernt.
+  `sandbox`/`linux-x11`, Linux-Build-Skripte, APT/systemd-Updater, `.deb`-
+  Paketierung und die Linux-Jobs in CI und Release sind entfernt.
 - Historische Linux-Releases bleiben unter `v0.1.0` und `v0.2.0` erhalten.
 
 ### Browser und Oberfläche
@@ -27,8 +26,26 @@
 
 ### Sicherheit
 
-- `SECURITY.md` auf Windows aktualisiert (inkl. ehrlicher Darstellung, dass
-  die CEF-Renderer-Sandbox unter Windows derzeit mit `no_sandbox = 1` aus ist).
+- **CEF-Renderer-Sandbox unter Windows aktiviert:** Nach CEF M138+ läuft
+  `bootstrap.exe` als `oxyd.exe` (Sandbox-Broker) und lädt die neue Client-
+  Bibliothek `oxyd.dll` (`cdylib`) mit `RunWinMain` (5-Parameter-Signatur von
+  CEF 158). Browser und alle Kindprozesse starten über `oxyd.exe` (kein
+  `browser_subprocess_path`); `sandbox_info` geht an `CefExecuteProcess` und
+  `CefInitialize`, `no_sandbox` ist `0` (Fallback `1` nur bei null-Zeiger).
+  Das eigenständige `oxyd.exe`-Bin und `oxyd_helper.exe` sind durch dieses Modell
+  entfallen (Unit-Tests laufen über `cargo test -p oxyd --lib`).
+- `tests/security.py` erzwingt jetzt zusätzlich Sandbox-Integrität am laufenden
+  System: kein Prozess mit `--no-sandbox`, alle Renderer mit Token-Integrität
+  `Untrusted` (`S-1-16-0`) oder `Low` (`S-1-16-4096`) (geprüft am Prozessbaum der
+  jeweiligen Testinstanz).
+- **Hinweis zu relativen Dateipfaden beim Direktaufruf:** CEFs `bootstrap.exe`
+  wechselt vor `RunWinMain` das Arbeitsverzeichnis auf den Programmordner.
+  `positional_url` löst lokale Dateipfade deshalb nur noch als absolute Pfade
+  auf, damit keine gleichnamigen Dateien aus dem Programmordner geöffnet werden.
+  (`oxyd.exe` im Bundle trägt außerdem CEFs Bootstrap-Icon und
+  Versionsbeschreibung, da die EXE bytegleich `bootstrap.exe` ist; das
+  Laufzeit-Fenster-Icon kommt weiterhin aus Oxyd.)
+- `SECURITY.md` auf Windows und auf die aktive Sandbox aktualisiert.
 - CDP läuft unter Windows ausschließlich bei explizitem Agent-Port auf
   Loopback-TCP `127.0.0.1:<port>`; Port `0` (auch `"00"`) wird abgelehnt.
 - Interne `oxyd-ui:`-Aktionen bleiben durch zufälligen Prozess-Token, Geste,
@@ -50,11 +67,11 @@
   PowerShell, `reg.exe`) laufen ohne Konsolenfenster.
 - `tor info` und `tor newnym` nutzen jetzt direkt den Loopback-TCP-Client des
   Tor-Control-Protokolls mit Cookie-Auth (statt der früheren Unix-Socket-Bridge).
-- Icon-Ressourcen über `winres` (Multi-Size-Icons) direkt in `oxyd.exe`.
 - `scripts/build-win.ps1` (CEF-Download mit SHA-1- und Größenprüfung und exakt
-  gepinnter Version, Release-Build, Bundle ohne `bootstrap*.exe`, SHA-256-
-  Prüfung und `-SmokeTest` auf einem freien CDP-Port).
-- Bundle enthalten keine ungenutzten `bootstrap.exe`/`bootstrapc.exe` mehr.
+  gepinnter Version, Release-Build von `oxyd.dll` und `oxyd-cli.exe`, Bundle mit
+  `oxyd.exe` = CEFs `bootstrap.exe`, `oxyd.dll` und `oxyd-cli.exe`, SHA-256-
+  Prüfung und `-SmokeTest` auf einem freien CDP-Port). `bootstrapc.exe` wird
+  nicht ins Bundle kopiert, ein separates `oxyd_helper.exe` entfällt.
 
 ### Stabilität und Tests
 

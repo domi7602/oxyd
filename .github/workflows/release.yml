@@ -114,9 +114,21 @@ jobs:
           if (Test-Path $resDir) {
             Copy-Item -Path "$resDir\*" -Destination "stage\" -Recurse -Force
           }
-          Copy-Item "target\release\oxyd.exe" "stage\oxyd.exe" -Force
-          Copy-Item "target\release\oxyd_helper.exe" "stage\oxyd_helper.exe" -Force
+          # Sandbox-Betrieb (CEF M138+): bootstrap.exe als oxyd.exe + oxyd.dll.
+          $bootstrap = Join-Path $cef "bootstrap.exe"
+          if (-not (Test-Path $bootstrap)) { throw "bootstrap.exe nicht im CEF-Paket gefunden" }
+          Copy-Item $bootstrap "stage\oxyd.exe" -Force
+          Copy-Item "target\release\oxyd.dll" "stage\oxyd.dll" -Force
           Copy-Item "target\release\oxyd-cli.exe" "stage\oxyd-cli.exe" -Force
+          foreach ($p in @(
+            @{ A = $bootstrap; B = "stage\oxyd.exe" },
+            @{ A = "target\release\oxyd.dll"; B = "stage\oxyd.dll" },
+            @{ A = "target\release\oxyd-cli.exe"; B = "stage\oxyd-cli.exe" }
+          )) {
+            $ha = (Get-FileHash $p.A -Algorithm SHA256).Hash.ToLower()
+            $hb = (Get-FileHash $p.B -Algorithm SHA256).Hash.ToLower()
+            if ($ha -ne $hb) { throw "Hash-Mismatch beim Bundle-Kopieren: $($p.B)" }
+          }
           Copy-Item "LICENSE" "stage\LICENSE" -Force
 
       - name: Headless-Smoke-Test

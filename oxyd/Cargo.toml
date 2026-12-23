@@ -4,13 +4,8 @@ edition = "2024"
 publish = false
 description = "Ein eigener Chromium-Browser für Windows x64 (Rust, CEF)"
 
-[[bin]]
-name = "oxyd"
-path = "src/main.rs"
-
-[[bin]]
-name = "oxyd_helper"
-path = "src/bin/oxyd_helper.rs"
+[lib]
+crate-type = ["cdylib"]
 
 [dependencies]
 url = "2"

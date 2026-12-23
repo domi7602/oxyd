@@ -60,7 +60,7 @@ jobs:
           $cefDll = Get-ChildItem -Path $env:CEF_PATH -Recurse -Filter "libcef.dll" | Select-Object -First 1
           if (-not $cefDll) { throw "libcef.dll unter CEF_PATH nicht gefunden" }
           $env:Path = "$($cefDll.DirectoryName);$PWD\target\debug;$env:Path"
-          cargo test -p oxyd --bin oxyd
+          cargo test -p oxyd --lib
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo test -p oxyd --test engine
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

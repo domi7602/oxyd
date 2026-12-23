@@ -28,29 +28,33 @@ sicherer.
 **Abnahme (automatisiert auf `windows-latest` in der CI):**
 `tests/research.py`, `tests/extract.py`, `tests/security.py` und
 `tests/sessions.py` laufen offline auf lokalen HTTP-Servern. Unit-Tests
-(`--bin oxyd`, `--test engine`, `oxyd-cli`) und Clippy mit `-D warnings` sind grün.
+(`--lib`, `--test engine`, `oxyd-cli`) und Clippy mit `-D warnings` sind grün.
 
 ## 2 · Sicherheitsniveau für den Alltag
 
-**Status: teilweise offen – wichtigster nächster Schritt.**
+**Status: Sandbox aktiv und getestet; Code-Signing und Updates noch offen.**
 
-- Umgesetzt: Loopback-CDP ist default-aus und schützt nachweislich gegen
-  WebSocket-/CORS-/CSRF-Zugriffe aus Webinhalten; interne `oxyd-ui:`-Aktionen
-  sind per Token, Geste und Absender-URL gesperrt; Zustandsdateien werden
-  atomar geschrieben und größenbegrenzt gelesen.
-- **Offen (kritisch für Alltagsempfehlung):**
-  1. **CEF-Renderer-Sandbox unter Windows aktivieren.** Derzeit läuft Oxyd mit
-     `no_sandbox = 1` (siehe `SECURITY.md`). Ziel: Chromium-Renderer- und
-     Netzwerk-Service-Sandbox mit korrektem Bootstrap (`RunWinMain` oder CEF-
-     Subprocess-Bootstrap ohne Rückbau auf Linux-SUID-Pfade).
-  2. **Code-Signing für Windows-Builds** (Signatur-Zertifikat oder zunächst
-     transparenter Download über Releases mit geprüften `SHA256SUMS`) und
-     `SHA256SUMS`-Download in der README dokumentieren.
-  3. Automatische Windows-Updates (bzw. klarer Installer-Upgrade-Pfad) statt
-     manuellem Austausch der Dateien.
+- Umgesetzt:
+  - **CEF-Renderer-Sandbox unter Windows aktiv:** Nach CEFs Bootstrap-Modell
+    (M138+) ist `oxyd.exe` CEFs `bootstrap.exe` und lädt `oxyd.dll` mit exportiertem
+    `RunWinMain` (5-Parameter-Signatur inkl. `version_info`). Browser und alle
+    Kindprozesse laufen über dasselbe `oxyd.exe` (kein `browser_subprocess_path`),
+    `sandbox_info` wird an `CefExecuteProcess` und `CefInitialize` übergeben,
+    `no_sandbox` ist `0`. Kein Prozess trägt mehr `--no-sandbox`; Renderer laufen
+    auf Integritätsstufe Untrusted (`S-1-16-0`) oder Low (`S-1-16-4096`).
+  - Loopback-CDP ist default-aus und schützt nachweislich gegen WebSocket-/
+    CORS-/CSRF-Zugriffe aus Webinhalten; `oxyd-ui:`-Aktionen sind durch Token,
+    Geste und Absender-URL gesperrt; Zustandsdateien werden atomar geschrieben.
+- **Offen:**
+  1. **Code-Signing für Windows-Builds** (Signatur-Zertifikat; danach müssen
+     `oxyd.exe` und `oxyd.dll` mit demselben Zertifikat signiert sein, weil CEFs
+     Bootstrap sonst die Prüfung verweigert) und `SHA256SUMS`-Verifikation in der
+     README dokumentieren.
+  2. Automatische Windows-Updates (bzw. klarer Installer-Upgrade-Pfad).
 
-**Abnahme:** Sandbox-Status in `oxyd.exe` und seinen CEF-Kindprozessen gemessen
-(kein `--no-sandbox` mehr), bestätigt durch Integrationstest auf Windows.
+**Abnahme:** Erfüllt – `tests/security.py` prüft in CI und lokal `--no-sandbox`-
+Freiheit und die Token-Integrität (`Untrusted`/`Low`) aller Renderer-Prozesse;
+alle vier Python-Suiten und der Desktop-Fensterstart laufen mit Sandbox.
 
 ## 3 · Windows-Desktop-Alltag und UI
 

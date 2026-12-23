@@ -18,7 +18,7 @@ Windows-Benutzer auf dem Rechner Code ausführt.
 
 | Bereich | Vertrauenswürdig? | Grenze |
 |---|---|---|
-| Webseiten (HTTP/HTTPS, Tabs, Pop-ups, iframes) | nein | Same-Origin-Policy, CEF-Netzwerkschicht, interner Navigationsfilter. **Renderer-Sandbox derzeit deaktiviert** (siehe unten). |
+| Webseiten (HTTP/HTTPS, Tabs, Pop-ups, iframes) | nein | Chromium-Sandbox (Untrusted/Low-Integrität für Renderer/GPU), Same-Origin-Policy, CEF-Netzwerkschicht, interner Navigationsfilter |
 | Interne Seiten (`oxyd://…`, Tab-Leiste, Startseite, Editor) | ja | lokal eingebettete `data:`-Seiten, kein Remote-HTML, CSP `default-src 'none'`, Aktions-Token und Geste |
 | Agent-Steuerung (`OXYD_AGENT_PORT`, `--agent-port`) | aus, explizit einzuschalten | Loopback-TCP `127.0.0.1:<port>`; volle Kontrolle für jeden lokalen Prozess |
 | Lokaler Windows-Benutzeraccount / gleichberechtigte Prozesse | nein (außerhalb des Schutzziels) | gleiche Rechte und ACL-Rechte wie Oxyd selbst |
@@ -28,13 +28,30 @@ Windows-Benutzer auf dem Rechner Code ausführt.
 
 ### Prozesse und Renderer-Sandbox
 
-- **Bekannte Sicherheitsgrenze (wichtig):** Oxyd läuft unter Windows derzeit mit
-  deaktivierter CEF-Sandbox (`Settings.no_sandbox = 1`, CEF-Kinder tragen
-  `--no-sandbox`). Es besteht **nicht** der Schutz der Chromium-Renderer-Sandbox
-  gegen Speicherkorruptions-Exploits in Webinhalten. Das entspricht dem
-  Risiko-Niveau eines Chromium-Builds ohne Sandbox und ist eine der offenen
-  Punkte vor einem stabilen Windows-Release. Same-Origin-Policy und die
-  Netzwerk-/Navigationssperren von Oxyd wirken davon unabhängig weiter.
+- **CEF-/Chromium-Sandbox ist auf Windows aktiv:** Oxyd nutzt seit CEF M138 das
+  von CEF vorgegebene `bootstrap.exe`, das bytegleich als `oxyd.exe` im Bundle
+  liegt. `bootstrap.exe` initialisiert die Sandbox-Broker-Dienste, lädt
+  `oxyd.dll` und ruft deren Export `RunWinMain(hInstance, cmdLine, nCmdShow,
+  sandbox_info, version_info)` auf – sowohl im Browserprozess als auch in jedem
+  Kindprozess. Oxyd übergibt `sandbox_info` an `CefExecuteProcess` und
+  `CefInitialize` und setzt `no_sandbox = 0` (`no_sandbox = 1` nur als Fallback,
+  falls ein Drittanbieter-Host `sandbox_info = null` übergeben würde).
+- **`browser_subprocess_path` ist nicht gesetzt:** Browser und alle
+  Kindprozesse nutzen dasselbe `oxyd.exe`, wie CEFs Sandbox-Dokumentation für
+  Windows vorschreibt. Es gibt keinen separaten unsandboxed Helper-Prozess mehr.
+- **Nachweis in CI und lokal (`tests/security.py`):** Der Test prüft an der
+  laufenden Instanz, dass kein `oxyd.exe`-Prozess `--no-sandbox` in seiner
+  Kommandozeile trägt und dass alle Renderer-Prozesse eine Token-Integritäts-SID
+  von `S-1-16-0` (Untrusted) oder `S-1-16-4096` (Low) besitzen (Browserprozess:
+  Medium, GPU: Low, Netzwerk-Service: Medium bzw. Untrusted je nach Policy).
+- **Grenzen dieses Schutzes:** Die Sandbox schützt vor Angriffen aus kompromittierten
+  Renderer-Kindprozessen auf Betriebssystemressourcen. Der Browserprozess selbst
+  (Broker, UI) läuft wie bei Chromium üblich mit Medium-Integrität. Die Dateien
+  `oxyd.exe` und `oxyd.dll` sind **unsigniert**; CEFs Bootstrap akzeptiert
+  beide unsigniert. Ein Angreifer mit Schreibrechten auf den Installationsordner
+  gehört zum lokalen Same-User-Modell außerhalb des Schutzziels. Code-Signing
+  (und dann zwingend gemeinsame Signatur von EXE und DLL, wie CEFs Bootstrap
+  verlangt) ist für die Release-Härtung vorgesehen.
 - Private Fenster und Tor-Sitzungen laufen in eigenen Prozessen mit eigenem
   temporären Profil und eigenem Sitzungsverzeichnis unter `%TEMP%`. Beim
   regulären Ende wird das Verzeichnis entfernt (mehrere Aufräumversuche).
@@ -130,9 +147,10 @@ Windows-Benutzer auf dem Rechner Code ausführt.
 ### Updates und Lieferkette
 
 - Windows-Pakete werden in GitHub Actions gebaut (`release.yml`) und enthalten
-  `oxyd.exe`, `oxyd_helper.exe`, `oxyd-cli.exe` sowie die CEF-Laufzeitdateien
-  (ohne ungenutzte `bootstrap.exe`/`bootstrapc.exe`). Installer und Portable
-  sind aktuell **nicht code-signiert** (SmartScreen-Warnung beim ersten Start).
+  `oxyd.exe` (CEFs `bootstrap.exe`), `oxyd.dll` (Oxyd-Clientbibliothek) und
+  `oxyd-cli.exe` sowie die CEF-Laufzeitdateien (`libcef.dll`, `chrome_elf.dll`
+  usw.). Installer und Portable sind aktuell **nicht code-signiert**
+  (SmartScreen-Warnung beim ersten Start).
 - Beim lokalen Build (`scripts/build-win.ps1`) und im Release-Workflow lädt
   der Build CEF exakt in der Version aus `oxyd/Cargo.toml` per HTTPS vom
   Spotify-CDN und prüft SHA-1 und Größe gegen `index.json`.
@@ -147,9 +165,8 @@ Windows-Benutzer auf dem Rechner Code ausführt.
 
 ## Bekannte Grenzen (Zusammenfassung)
 
-- **Keine Renderer-Sandbox auf Windows** (siehe oben) — die wichtigste offene
-  Härtungsaufgabe.
-- Kein Code-Signing der Windows-Installer; Chromium-Sicherheitslücken bleiben
+- Kein Code-Signing der Windows-Pakete (`bootstrap.exe` und `oxyd.dll` beide
+  unsigniert); Chromium-Sicherheitslücken bleiben
   bis zum nächsten Oxyd-Release im Browser.
 - Gleichberechtigte lokale Prozesse (Schadsoftware im Benutzerkonto,
   manipulierte `PATH`-Einträge) liegen außerhalb des Schutzziels.

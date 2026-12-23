@@ -6,13 +6,98 @@ Prueft gegen eine laufende headless Instanz:
 3. Webseiten koennen interne oxyd-ui:-Seiten nicht per Navigation oeffnen.
 4. Der eingebaute Werbeblocker verhindert Netzwerkabrufe und blendet Elemente aus.
 """
+import ctypes
 from contextlib import ExitStack
+from ctypes import wintypes
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from pathlib import Path
+import subprocess
 import time
 
 from offline_env import BUNDLE, prepare_env, free_port, cli
+
+
+def oxyd_processes() -> list[dict]:
+    """Alle laufenden oxyd.exe-Prozesse mit PID, Parent-PID und Kommandozeile (WMI)."""
+    cmd = (
+        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
+        "Get-CimInstance Win32_Process -Filter \"Name = 'oxyd.exe'\" | "
+        "Select-Object ProcessId,ParentProcessId,CommandLine | ConvertTo-Json -Compress"
+    )
+    out = subprocess.run(
+        ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd],
+        capture_output=True, text=True, encoding='utf-8', check=True, timeout=30,
+    ).stdout.strip()
+    if not out:
+        return []
+    data = json.loads(out)
+    return data if isinstance(data, list) else [data]
+
+
+def instance_tree(root_pid: int, procs: list[dict]) -> list[dict]:
+    """Nur der Prozessbaum der eigenen Browser-Instanz (ignoriert andere Instanzen)."""
+    result = []
+    frontier = {root_pid}
+    seen = set()
+    while frontier:
+        batch = [p for p in procs if int(p['ProcessId']) in frontier and int(p['ProcessId']) not in seen]
+        if not batch:
+            break
+        result.extend(batch)
+        children = {
+            int(p['ProcessId'])
+            for p in procs
+            if int(p.get('ParentProcessId') or 0) in {int(p2['ProcessId']) for p2 in batch}
+        }
+        seen.update(int(p['ProcessId']) for p in batch)
+        frontier = children - seen
+    return result
+
+
+def integrity_sid(pid: int) -> str | None:
+    """Integritaets-SID des Prozess-Tokens (z. B. S-1-16-0=Untrusted, S-1-16-4096=Low)."""
+    advapi32 = ctypes.WinDLL('advapi32', use_last_error=True)
+    kernel32 = ctypes.WinDLL('kernel32', use_last_error=True)
+    advapi32.OpenProcessToken.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    proc = kernel32.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not proc:
+        return None
+    tok = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(proc, 0x0008, ctypes.byref(tok)):  # TOKEN_QUERY
+        kernel32.CloseHandle(proc)
+        return None
+    try:
+        size = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(tok, 25, None, 0, ctypes.byref(size))  # TokenIntegrityLevel = 25
+        if not size.value:
+            return None
+        buf = (ctypes.c_byte * size.value)()
+        if not advapi32.GetTokenInformation(tok, 25, buf, size.value, ctypes.byref(size)):
+            return None
+        sid_ptr = int.from_bytes(bytes(buf)[:ctypes.sizeof(ctypes.c_void_p)], 'little')
+        sstr = ctypes.c_void_p()
+        if not advapi32.ConvertSidToStringSidW(ctypes.c_void_p(sid_ptr), ctypes.byref(sstr)):
+            return None
+        try:
+            return ctypes.wstring_at(sstr.value)
+        finally:
+            kernel32.LocalFree(sstr)
+    finally:
+        kernel32.CloseHandle(tok)
+        kernel32.CloseHandle(proc)
 
 HTML = """<!doctype html>
 <html lang="de"><head><meta charset="utf-8"><title>Sicherheitstest</title></head>
@@ -101,6 +186,39 @@ def main():
         display = eval_js("getComputedStyle(document.querySelector('.ad-slot')).display")
         assert display == 'none', f'Kosmetische Regel nicht aktiv: {display}'
         print('OK: Werbeblocker blockiert Netzwerk und kosmetisches Element (headless)')
+
+        # 4b) Windows-Sandbox: eigene Instanz ohne --no-sandbox, Renderer auf Low/Untrusted.
+        # Nur den Prozessbaum dieser Instanz pruefen (parallel laufende Desktop-Browser
+        # stoeren nicht); kurzlebige Spare-Renderer koennen zwischen WMI und OpenProcess
+        # schon beendet sein und werden per Retry/None-Filter toleriert.
+        local = Path(env['LOCALAPPDATA'])
+        pid_file = local / 'Oxyd' / 'cache' / 'instances' / str(port) / 'daemon' / 'browser.pid'
+        if not pid_file.exists():
+            pid_file = local / 'Oxyd' / 'cache' / 'daemon' / 'browser.pid'
+        root_pid = int(pid_file.read_text(encoding='utf-8').strip())
+        allowed = {'S-1-16-0', 'S-1-16-4096'}  # Untrusted bzw. Low (nie Medium/High)
+        sids: dict[int, str] = {}
+        last_procs: list[dict] = []
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            last_procs = instance_tree(root_pid, oxyd_processes())
+            no_sandbox = [p for p in last_procs if p.get('CommandLine') and '--no-sandbox' in p['CommandLine']]
+            assert not no_sandbox, f'Eigene Prozesse laufen mit --no-sandbox: {no_sandbox}'
+            current: dict[int, str] = {}
+            for p in last_procs:
+                cl = p.get('CommandLine') or ''
+                if '--type=renderer' in cl:
+                    sid = integrity_sid(int(p['ProcessId']))
+                    if sid is not None:
+                        current[int(p['ProcessId'])] = sid
+            if current:
+                sids = current
+                break
+            time.sleep(0.4)
+        assert sids and all(s in allowed for s in sids.values()), (
+            f'Renderer nicht in Sandbox-Integritaet: {sids} (Prozesse: {last_procs})'
+        )
+        print(f'OK: Windows-Sandbox aktiv (kein --no-sandbox, Renderer-Integritaet {sids})')
 
         # 1) WebSocket aus Webinhalt auf CDP darf nicht offen bleiben.
         target_id = page_target_id()
