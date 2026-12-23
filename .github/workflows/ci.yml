@@ -84,6 +84,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/sessions.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/desktop.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   audit:
     name: Abhängigkeiten prüfen (cargo audit)

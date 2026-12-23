@@ -70,7 +70,18 @@ python tests/research.py --runs 5
 python tests/extract.py
 python tests/security.py
 python tests/sessions.py
+python tests/desktop.py
 ```
+
+`tests/desktop.py` startet das echte sichtbare Desktopfenster (nicht headless)
+und sendet Win32-`SendInput`-Tastatureingaben (`Strg+L/T/Tab/W/D`, `Strg+Shift+T`).
+Der Test prüft vor jedem `SendInput`-Batch das Vordergrundfenster (fail-closed),
+aber Prüfung und `SendInput` sind unter Win32 nicht atomar: Deshalb auf lokalen
+Arbeitsrechnern **niemals parallel an Maus/Tastatur arbeiten**, sondern den Test
+in Ruhe durchlaufen lassen. Er schließt seine Prozesse auch im Fehlerfall
+herunter, prüft auf Restprozesse und gibt bei Fehlschlagen die Browser-Logs aus.
+Interne UI-Overlays werden über direkte CDP-WebSockets geprüft (`oxyd-cli --page`
+blendet Overlays bewusst aus).
 
 ## Sicherheit und Laufzeit beachten
 

@@ -2,6 +2,19 @@
 
 ## Unveröffentlicht
 
+### Tests
+
+- **Neu: `tests/desktop.py` für die native Windows-Fenster-UI** (offline, nur
+  Python-Stdlib, läuft lokal und in der Windows-CI): Öffnet das echte sichtbare
+  Desktopfenster mit isoliertem Profil und sendet Win32-`SendInput`-Tasten
+  (`Strg+L/T/Tab/W/D`, `Strg+Shift+T`), inklusive Adressnavigation und Verlauf,
+  Tab-Wechsel der sichtbaren Tabs, Lesezeichen-Datei und Stern-Zustand, Eingabe
+  ohne Pause direkt nach Strg+L (10-ms-`SelectAllAddress`-Schutz) sowie
+  Absturz-Sitzungswiederherstellung nach
+  hartem Kill und Löschung des Journals beim sauberen Beenden. Interne UI-Overlays
+  werden per direktem CDP-WebSocket geprüft (ohne Fremdpakete). Damit ist die
+  zuvor entfallene Desktop-UI-Abdeckung auf Windows wieder automatisiert.
+
 ### Plattform
 
 - **Oxyd ist jetzt Windows-only (Windows x64).** Linux- und macOS-Code
@@ -82,16 +95,18 @@
   die globale Ausnahmeliste geleert haben. Adblock-`file.lock()`-,
   Mod-Symlink- und atomare Schreibtests laufen jetzt nativ auf Windows.
 - CI läuft nur noch auf `windows-latest` (inkl. `cargo audit` auf Windows) und
-  prüft Unit-/Engine-Tests, Clippy und die vier Offline-Python-Tests:
+  prüft Unit-/Engine-Tests, Clippy und die Offline-Python-Tests:
   - `tests/research.py` (20 Durchläufe lokal unter Windows grün getestet,
     5 in der CI) und `tests/extract.py` sind auf Windows portiert (UTF-8).
   - Neu: `tests/security.py` prüft CDP-Zugriffsschutz gegen Webinhalte,
-    CSRF-Tab-Schutz, `oxyd-ui:`-Sperre und Werbeblocker gegen ein Server-Log.
+    CSRF-Tab-Schutz, `oxyd-ui:`-Sperre, Windows-Sandbox-Integrität und den
+    Werbeblocker gegen ein Server-Log.
   - `tests/sessions.py` für Windows neu aufgesetzt: Profil-/Temporär-/Privat-
     Trennung, `.onion`-Sperre außerhalb Tor und PID-Recycling-Schutz.
   - Entfernt: die Linux-only Bash-Tests (`desktop.sh`, `editor.sh`, `adblock.sh`,
-    `security.sh`) sowie nicht mehr passende Linux-Fixtures. Native Windows-
-    Fenster-UI ist dadurch nicht mehr automatisiert abgedeckt (siehe Roadmap).
+    `security.sh`) sowie nicht mehr passende Linux-Fixtures. Die Fenster-
+    Tastenkürzel und Sitzungswiederherstellung deckt seitdem `tests/desktop.py`
+    nativ auf Windows ab (siehe Roadmap).
 - Release-Workflow baut eigenständig Windows-Installer und Portable-ZIP
   ohne `needs: deb` und legt das GitHub-Release selbst an; `SHA256SUMS`
   für die Windows-Artefakte. CEF-Download exakt gepinnt und per SHA-1/Größe

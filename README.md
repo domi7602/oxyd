@@ -92,8 +92,7 @@ cargo clippy -p oxyd-cli --all-targets -- -D warnings
 ```
 
 Die Offline-Integrationstests benötigen kein Internet und keine Linux-Tools –
-sie starten lokale HTTP-Server und fahren die Browser-Daemons sauber wieder
-herunter:
+sie starten lokale HTTP-Server und fahren die Browser sauber wieder herunter:
 
 ```powershell
 $env:PYTHONIOENCODING = "utf-8"
@@ -101,10 +100,15 @@ python tests/research.py --runs 5   # komplette Recherche inkl. Belegen (evidenc
 python tests/extract.py             # extract --json, Viewport, Screenshots, Tab-Auswahl
 python tests/security.py            # Windows-Sandbox-Integrität, CDP-/CSRF-/oxyd-ui-Schutz und Werbeblocker
 python tests/sessions.py            # Profiltrennung, Temporär/Privat, .onion-Sperre, PID-Schutz
+python tests/desktop.py             # echtes Fenster: Tastenkürzel, Lesezeichen, Sitzungswiederherstellung
 ```
 
+`tests/desktop.py` öffnet dafür ein **sichtbares Desktopfenster** und sendet
+echte Tastatureingaben (`SendInput`). Lokal während des Laufs (~1 Minute) nicht
+an Maus oder Tastatur fassen.
+
 Die Push-CI auf GitHub Actions läuft ebenfalls auf `windows-latest` und führt
-Build, Bundle, Unit-/Engine-Tests, Clippy und diese vier Python-Tests aus.
+Build, Bundle, Unit-/Engine-Tests, Clippy und diese fünf Python-Tests aus.
 
 ## Profile und Sitzungen
 

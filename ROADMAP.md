@@ -54,22 +54,35 @@ sicherer.
 
 **Abnahme:** Erfüllt – `tests/security.py` prüft in CI und lokal `--no-sandbox`-
 Freiheit und die Token-Integrität (`Untrusted`/`Low`) aller Renderer-Prozesse;
-alle vier Python-Suiten und der Desktop-Fensterstart laufen mit Sandbox.
+die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
 
 ## 3 · Windows-Desktop-Alltag und UI
 
-**Status: lokal auf Windows 11 angelaufen, CI-UI-Abdeckung offen.**
+**Status: Fenster-UI automatisiert abgedeckt (lokal und CI); Alltags-Erprobung offen.**
 
 - Umgesetzt: PowerShell/`System.Windows.Forms`-Dialoge statt `zenity`, Systemthema
   über die Windows-Registry (`AppsUseLightTheme`), Explorer-Integration für
   Downloads/Ordner, Windows-Pfade (`%APPDATA%`, `%LOCALAPPDATA%`), Laufwerks-
   pfad-Argumente und `scripts\build-win.ps1` inkl. `vswhere`-CMake-Erkennung.
+- **Automatisierte UI-Abdeckung auf Windows umgesetzt (`tests/desktop.py`):**
+  Öffnet das echte sichtbare Desktopfenster (nicht headless) mit isoliertem
+  Profil und lokalen HTTP-Fixtures, sendet Win32-`SendInput`-Tasten und prüft
+  per direkten CDP-WebSockets (auch interne Overlays) sowie an Dateien:
+  - **Strg+L** fokussiert die Adressleiste; getippter URL + Enter navigiert und
+    schreibt den Verlauf; Eingabe ohne Pause direkt nach Strg+L (ein gemeinsamer
+    Input-Batch für Hotkey, URL und Enter) verliert kein erstes Zeichen
+    (`SelectAllAddress`-10-ms-Schutz).
+  - **Strg+T** öffnet einen neuen Tab (interne Overlays zählen nicht als Tabs),
+    **Strg+Tab** wechselt den sichtbaren Tab im Fenster hin und zurück.
+  - **Strg+D** setzt und entfernt Lesezeichen (Datei und `saved`-Zustand des
+    Stern-Buttons); **Strg+W** schließt den Tab, **Strg+Shift+T** öffnet ihn wieder.
+  - **Sitzungswiederherstellung im Fenster:** harter Kill hält das Sitzungsjournal
+    fest (ohne Kindprozess-Reste), Strg+Shift+T nach Neustart stellt Tabs und den
+    vorher aktiven Tab wieder her, sauberes Schließen löscht das Journal und
+    hinterlässt keine Restprozesse.
+  - Läuft in der Windows-CI (offline). Nicht abgedeckt sind native modale Dialoge
+    (z. B. Drucken-Dialog) und echte Maus-Klicks.
 - Offen:
-  - Automatisierte UI-Abdeckung auf Windows (Fenster-Tastenkürzel Strg+T/W/L/Tab,
-    Lesezeichen per Strg+D, Sitzungswiederherstellung im Fenster) – aktuell
-    werden diese Wege lokal manuell oder nur auf früheren Linux-Bash-Tests
-    geprüft. Ziel: kleiner Windows-UI-Automation-Test oder headless-fähige
-    Editor-/Dialogprüfung.
   - Echte Alltags-Erprobung auf Windows 11 über mehrere Tage (Fokus, Multi-
     Monitor/DPI, Drucken, Passwort-/Autofill-Verhalten von CEF).
 
@@ -95,8 +108,9 @@ alle vier Python-Suiten und der Desktop-Fensterstart laufen mit Sandbox.
 **Status: Windows-CI aktiv, Release-Workflow Windows-only.**
 
 - `.github/workflows/ci.yml` baut unter `windows-latest` Release und Bundle,
-  führt Unit-/Engine-Tests, Clippy und alle vier Offline-Python-Tests aus und
-  prüft `cargo audit` auf Windows.
+  führt Unit-/Engine-Tests, Clippy und alle fünf Offline-Python-Tests (inkl.
+  `tests/desktop.py` mit sichtbarem Fenster) aus und prüft `cargo audit` auf
+  Windows.
 - `.github/workflows/release.yml` baut ohne Linux-Vorjob Installer
   (`win64_setup.exe`), Portable (`win64_portable.zip`) und `SHA256SUMS` und legt
   das GitHub-Release direkt selbst an (oder aktualisiert es).
