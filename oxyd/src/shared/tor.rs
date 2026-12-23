@@ -672,6 +672,7 @@ mod tests {
         assert!(obfs4.torrc_snippet.contains("ClientTransportPlugin obfs4 exec"));
         assert!(obfs4.torrc_snippet.contains("Bridge obfs4 1.2.3.4:443"));
 
+        assert_eq!(resolve_transport(&base, Some("meek")).unwrap().label, "meek_lite");
         let meek = resolve_transport(&base, Some("meek_lite")).unwrap();
         assert_eq!(meek.label, "meek_lite");
         assert!(meek.torrc_snippet.contains("Bridge meek_lite 192.0.2.20:80"));

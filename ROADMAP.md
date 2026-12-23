@@ -114,10 +114,18 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
     15 Minuten) statt nach 20 s abzubrechen,
     und meldet im Fehlerfall den Tor-Status bzw. konkreten Startfehler (auch im
     GUI-Dialog beim Fensterstart).
+- **Brückenmodi live auf Windows 11 getestet** (`tests/tor_live.py --transport
+  obfs4,snowflake,meek`): `obfs4`, `snowflake` und `meek` (`meek_lite`) laufen
+  über die Bundle-eigene `lyrebird.exe` mit den Bridges aus `pt_config.json`.
+  Alle drei erreichten im Testlauf Bootstrap 100 % (`obfs4` ~16 s, `snowflake`
+  ~24 s, `meek` ~65 s), meldeten `IsTor: true`, luden `.onion`-Seiten mit HTTP
+  200, hatten die richtige `transport`-Konfiguration und Status-Prefixes und
+  hinterließen nach `down` weder `tor.exe`- noch `lyrebird.exe`-Waisenprozesse.
 - Offen:
-  - Brückenmodi (`snowflake`, `obfs4`, `meek` über `lyrebird.exe` aus dem Bundle)
-    sind implementiert und Unit-getestet, aber noch nicht live gegen zensierte
-    Netzpfade getestet.
+  - Prüfung des Brückenmodus unter simulierter/echter DPI-Zensur (getestet wurde
+    aus einem unzensierten Netz, Brücken-Adressen waren dort direkt erreichbar)
+    sowie ergänzende Bundle-Transporte wie `webtunnel`/`conjure`, die derzeit
+    nicht in `OXYD_TOR_TRANSPORT` verdrahtet sind.
   - Optional lokales SOCKS5-Test-Fixture als Rust-Binary für Proxy-/Fail-closed-
     Tests ohne externen Tor-Zugang (portabel aus dem früheren `sessions.py`).
 

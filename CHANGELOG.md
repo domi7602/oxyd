@@ -41,7 +41,15 @@
   vorhandener Runtime): nach hartem Kill von `tor.exe` schlägt Fremd-Binden des
   alten SOCKS-Ports durchgehend fehl und `goto` wird sofort mit
   `net::ERR_ABORTED` aus Oxyds Sperre abgelehnt; nach `down` ist auch der
-  Guard-Port wieder frei. Brückenmodi sind nicht live getestet.
+  Guard-Port wieder frei.
+- **Brückenmodi `obfs4`, `snowflake` und `meek` (`meek_lite`) live auf Windows 11
+  getestet:** Neuer Aufrufmodus `python tests/tor_live.py --transport
+  obfs4,snowflake,meek` prüft je Modus echte Verbindung über die Bundle-eigene
+  `lyrebird.exe` mit Bridges aus `pt_config.json` (Bootstrap 100 %, `transport`-
+  Datei und Status-Prefix, `tor info`, `IsTor: true`, `.onion` mit HTTP 200) und
+  stellt sicher, dass nach `down` weder `tor.exe` noch `lyrebird.exe` der Runtime
+  verwaist zurückbleibt. Im Testlauf auf Windows 11 grün für alle drei Modi
+  (`obfs4` ~16 s, `snowflake` ~24 s, `meek` ~65 s Bootstrap; `.onion`-HTTP-200).
 
 ### Tests
 

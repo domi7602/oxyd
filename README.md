@@ -214,7 +214,8 @@ Logdatei liegen im Sitzungsordner. `tor info` und `tor newnym` sprechen direkt
 
 **Live geprüft unter Windows 11** (Opt-in-Test `python tests/tor_live.py` nach
 `scripts\build-win.ps1`; nutzt echtes Internet/Tor und ist deshalb **nicht** Teil
-der Offline-CI): On-Demand-Download mit SHA-256-Prüfung, Bootstrap bis 100 %,
+der Offline-CI. Für Brückenmodi zusätzlich
+`python tests/tor_live.py --transport obfs4,snowflake,meek`): On-Demand-Download mit SHA-256-Prüfung, Bootstrap bis 100 %,
 `tor info` und `tor newnym` per Cookie-Auth, `check.torproject.org/api/ip` mit
 `IsTor: true`, `.onion`-Seiten mit HTTP 200 (Tor Project und DuckDuckGo; einzelne
 `.onion`-Dienste können zeitweise ausfallen oder langsam antworten) sowie echtes
@@ -226,8 +227,18 @@ wieder freigibt – ein fremder Prozess kann den Port dann nicht übernehmen
 (Schutz gegen SOCKS-Port-Rebinding)**. Beim ersten
 Start ohne vorhandenes `tor.exe` dauert der Laufzeit-Download je nach Leitung
 einige Sekunden, bevor das Fenster erscheint (`oxyd-cli up --tor` wartet auf den
-Tor-Laufzeitaufbau und gibt im Fehlerfall den Tor-Status aus). Nicht live
-getestet sind die Brückenmodi (`snowflake`/`obfs4`/`meek`).
+Tor-Laufzeitaufbau und gibt im Fehlerfall den Tor-Status aus).
+
+**Brückenmodi ebenfalls live geprüft** (`--transport obfs4,snowflake,meek`; Bridges
+aus der offiziellen `pluggable_transports/pt_config.json` des Bundle 16.0.4 über
+`lyrebird.exe`): Alle drei Modi bootstrapped auf **100 %** mit `IsTor: true`,
+luden `.onion`-Seiten mit HTTP 200 (bei `obfs4` und `snowflake` Tor Project und
+DuckDuckGo, bei `meek`/`meek_lite` DuckDuckGo), starteten nachweislich die eigene
+`lyrebird.exe` aus der Runtime und beendeten nach `down` sowohl `tor.exe` als
+auch `lyrebird.exe` ohne Waisenprozesse. Gemessene Bootstrap-Dauern im Lauf:
+`obfs4` ~16 s, `snowflake` ~24 s, `meek` ~65 s (einzelne Brücken können langsamer
+antworten oder durch Proben durchrotieren). Getestet aus einem unzensierten
+Netz – der Einsatz unter aktiver Netzsperre/DPI wurde nicht simuliert.
 
 CEF nutzt im Tor-Modus SOCKS5 ohne direkten Fallback, Proxy-DNS und keine QUIC,
 und schränkt WebRTC ein. Bei beendetem Tor-Prozess ist die Sitzung gesperrt.

@@ -17,8 +17,10 @@ Phase 2 (frische Sitzung auf bereits vorhandener Runtime, kein zweiter Download)
 
 Aufruf (nach `scripts/build-win.ps1`):
     $env:PYTHONIOENCODING = "utf-8"
-    python tests/tor_live.py
+    python tests/tor_live.py                             # Standard (direct), voller 2-Phasen-Test
+    python tests/tor_live.py --transport obfs4,snowflake,meek   # Live-Test der Brueckenmodi
 """
+import argparse
 from contextlib import ExitStack
 import json
 from pathlib import Path
@@ -314,17 +316,193 @@ def phase2(env_base: dict, runtime: Path) -> None:
         raise
 
 
+def processes_named(name: str, executable_path: Path | None = None) -> list[int]:
+    """Prozesse mit exakt diesem Bildnamen (optional exakt diesem ExecutablePath)."""
+    cmd = (
+        f"try {{ Get-CimInstance Win32_Process -Filter \"Name = '{name}'\" | "
+        "Select-Object ProcessId,ExecutablePath | ConvertTo-Json -Compress } "
+        "catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }; exit 0"
+    )
+    proc = subprocess.run(
+        ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', cmd],
+        capture_output=True, text=True, encoding='utf-8', errors='replace', timeout=30,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f'Prozessabfrage {name} fehlgeschlagen: {proc.stderr.strip()[:200]}')
+    if not proc.stdout.strip():
+        return []
+    data = json.loads(proc.stdout)
+    procs = data if isinstance(data, list) else [data]
+    expected = str(executable_path).lower() if executable_path is not None else None
+    return [
+        int(p['ProcessId'])
+        for p in procs
+        if expected is None or (p.get('ExecutablePath') or '').lower() == expected
+    ]
+
+
+BRIDGE_MODES = ('direct', 'obfs4', 'snowflake', 'meek', 'meek_lite')
+MODE_EXPECT = {
+    'direct': ('direct', None),
+    'obfs4': ('obfs4', 'Tor · obfs4 ·'),
+    'snowflake': ('snowflake', 'Tor · Snowflake ·'),
+    'meek': ('meek_lite', 'Tor · meek ·'),
+    'meek_lite': ('meek_lite', 'Tor · meek ·'),
+}
+
+
+def run_bridge_transport(base_tmp: Path, runtime: Path, mode: str) -> None:
+    expected_label, expected_prefix = MODE_EXPECT[mode]
+    work_dir = base_tmp / f'bridge-{mode.replace("_", "-")}-{int(time.time() * 1000)}'
+    work_dir.mkdir(parents=True, exist_ok=True)
+    env_base = prepare_env(work_dir)
+    env_base['OXYD_TOR_RUNTIME'] = str(runtime)
+    env_base['OXYD_TOR_TRANSPORT'] = mode
+    port = free_port()
+    env = env_base
+    session_dir: Path | None = None
+    try:
+        print(f'\n=== Bruecken-Live-Test Modus: {mode} (erwartetes Label: {expected_label}) ===', flush=True)
+        out = run_cli(env, port, 'up', '--tor', '--bundle', str(BUNDLE), timeout=360)
+        print(f'[{mode}] up: {out.splitlines()[0] if out else "ok"}', flush=True)
+
+        deadline = time.monotonic() + 240
+        t0 = time.monotonic()
+        last = ''
+        while time.monotonic() < deadline:
+            status = run_cli(env, port, 'tor', 'status')
+            if status != last:
+                print(f'[{mode} {int(time.monotonic() - t0):3d}s] {status}', flush=True)
+                last = status
+            if '100%' in status:
+                break
+            if 'getrennt' in status or 'gesperrt' in status or 'fehlgeschlagen' in status:
+                raise RuntimeError(f'Bruecken-Sitzung abgebrochen: {status}')
+            time.sleep(2)
+        else:
+            raise RuntimeError(f'Timeout beim Bootstrap im Modus {mode}, letzter Status: {last}')
+
+        elapsed_boot = time.monotonic() - t0
+        session_file = daemon_dir_for(env, port) / 'tor-status.session'
+        session_dir = Path(session_file.read_text(encoding='utf-8').strip())
+        label_file = (session_dir / 'transport').read_text(encoding='utf-8').strip()
+        assert label_file == expected_label, (
+            f'Falscher Transport gewaehlt: transport={label_file!r}, erwartet {expected_label!r}'
+        )
+        if expected_prefix:
+            assert last.startswith(expected_prefix), f'Status-Prefix passt nicht: {last!r}'
+        print(f'OK [{mode}]: Bootstrap 100% nach {elapsed_boot:.0f}s (transport={label_file}, Status "{last}")', flush=True)
+
+        info = json.loads(run_cli(env, port, 'tor', 'info'))
+        assert info.get('bootstrap_percent') == 100, f'tor info bootstrap_percent: {info}'
+
+        if mode != 'direct':
+            lyrebird_exe = runtime / 'pluggable_transports' / 'lyrebird.exe'
+            assert lyrebird_exe.is_file(), f'lyrebird.exe fehlt in Runtime: {lyrebird_exe}'
+            lyre_pids = processes_named('lyrebird.exe', lyrebird_exe)
+            assert lyre_pids, f'Keine eigene lyrebird.exe ({lyrebird_exe}) als Pluggable Transport aktiv'
+            print(f'OK [{mode}]: Eigener lyrebird.exe-Pluggable-Transport laeuft (PID(s) {lyre_pids})', flush=True)
+
+        assert check_is_tor(env, port), f'IsTor ist im Modus {mode} nicht true'
+        print(f'OK [{mode}]: check.torproject.org/api/ip meldet IsTor=true (Exit-IP nicht ausgegeben)', flush=True)
+
+        onion_ok: list[str] = []
+        onion_fails: list[str] = []
+        for label, host, scheme in ONION_CANDIDATES:
+            url = f'{scheme}://{host}/'
+            try:
+                run_cli(env, port, 'goto', url, timeout=120)
+                raw = run_cli(
+                    env, port, 'eval',
+                    '[location.hostname, performance.getEntriesByType("navigation")[0]?.responseStatus || 0, document.body?.innerText.length || 0]',
+                )
+                hname, status_code, size = json.loads(raw)
+                ok = str(hname) in (host, 'www.' + host) and int(status_code) == 200 and int(size) > 100
+                print(f'[{mode}] .onion {label}: HTTP {status_code}, {size} Zeichen -> ok={ok}', flush=True)
+                if ok:
+                    onion_ok.append(label)
+                else:
+                    onion_fails.append(label)
+            except (RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
+                msg = str(exc).replace('\n', ' ')[:140]
+                print(f'[{mode}] .onion {label}: fehlgeschlagen ({msg})', flush=True)
+                onion_fails.append(label)
+        assert onion_ok, f'[{mode}] Keine .onion-Seite geladen ({onion_fails})'
+        print(f"OK [{mode}]: .onion-Routing durch Bruecke funktioniert ({', '.join(onion_ok)})", flush=True)
+
+        safe_down_and_verify(env, port, session_dir)
+        session_dir = None  # bereits erfolgreich geprueft
+        if mode != 'direct':
+            lyrebird_exe = runtime / 'pluggable_transports' / 'lyrebird.exe'
+            deadline = time.monotonic() + 15
+            while time.monotonic() < deadline:
+                remaining = processes_named('lyrebird.exe', lyrebird_exe)
+                if not remaining:
+                    break
+                time.sleep(0.5)
+            remaining = processes_named('lyrebird.exe', lyrebird_exe)
+            assert not remaining, f'lyrebird.exe-Waisenprozesse nach down: {remaining}'
+        print(f'OK [{mode}]: down beendet tor.exe und Pluggable-Transport-Prozesse sauber', flush=True)
+    except Exception as exc:
+        print(f'FEHLER im Bruecken-Test ({mode}): {exc}', file=sys.stderr)
+        show_logs(env, port)
+        try:
+            if session_dir is None:
+                sf = daemon_dir_for(env, port) / 'tor-status.session'
+                if sf.exists():
+                    session_dir = Path(sf.read_text(encoding='utf-8').strip())
+        except Exception:
+            session_dir = None
+        cleanup_port(env, port, session_dir)
+        # Ggf. von dieser Runtime gestartete lyrebird-Waisen best-effort beenden.
+        try:
+            lyrebird_exe = runtime / 'pluggable_transports' / 'lyrebird.exe'
+            for pid in processes_named('lyrebird.exe', lyrebird_exe):
+                subprocess.run(['taskkill.exe', '/F', '/PID', str(pid)], capture_output=True, timeout=15)
+        except Exception:
+            pass
+        raise
+
+
 def main() -> int:
+    parser = argparse.ArgumentParser(description='Opt-in Live-Test des Oxyd Tor-Modus unter Windows.')
+    parser.add_argument(
+        '--transport',
+        help='Kommagetrennte Tor-Transportmodi (direct, obfs4, snowflake, meek). '
+             'Ohne Angabe laeuft der volle Standard-Test inkl. Fail-closed-Phase (direct).',
+        default=None,
+    )
+    args = parser.parse_args()
+
     with ExitStack() as stack:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
-        env_base = prepare_env(tmp)
-        runtime = Path(env_base['LOCALAPPDATA']) / 'tor-runtime'
-        try:
-            phase1(env_base, runtime)
-            phase2(env_base, runtime)
-        except Exception:
-            return 1
-    return 0
+        if args.transport is None:
+            env_base = prepare_env(tmp)
+            runtime = Path(env_base['LOCALAPPDATA']) / 'tor-runtime'
+            try:
+                phase1(env_base, runtime)
+                phase2(env_base, runtime)
+            except Exception:
+                return 1
+            return 0
+
+        modes = [m.strip().lower() for m in args.transport.split(',') if m.strip()]
+        if not modes or any(m not in BRIDGE_MODES for m in modes):
+            print(f'Ungueltiger --transport: {args.transport!r} (erlaubt: {", ".join(BRIDGE_MODES)})', file=sys.stderr)
+            return 2
+
+        shared_runtime = tmp / 'bridge-runtime'
+        results: dict[str, bool] = {}
+        for mode in modes:
+            try:
+                run_bridge_transport(tmp, shared_runtime, mode)
+                results[mode] = True
+            except Exception:
+                results[mode] = False
+        print('\n=== Bruecken-Live-Test Zusammenfassung ===')
+        for mode, ok in results.items():
+            print(f'  {mode}: {"OK" if ok else "FEHLER"}')
+        return 0 if all(results.values()) else 1
 
 
 if __name__ == '__main__':

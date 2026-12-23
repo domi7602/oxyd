@@ -141,6 +141,12 @@ Windows-Benutzer auf dem Rechner Code ausführt.
   fremder Prozess ihn übernehmen kann (Port-Rebinding; 2-s-Dauerprobe auf Fremd-
   `bind` grün). Nach `down` sind alle `tor.exe`-Prozesse der Sitzung beendet und der geblockte
   Port wieder freigegeben.
+- **Brückenmodi live auf Windows 11 verifiziert** (`tests/tor_live.py --transport
+  obfs4,snowflake,meek`): `obfs4`, `snowflake` und `meek` (`meek_lite`) laufen
+  über die eigene `lyrebird.exe` des Bundles mit den Bridges aus `pt_config.json`,
+  erreichen Bootstrap 100 % mit `IsTor: true` und laden `.onion`-Seiten mit HTTP
+  200. Nach `down` bleiben weder `tor.exe` noch `lyrebird.exe`-Prozesse der
+  Runtime zurück (Waisen-Check explizit mitgeprüft).
 - **Grenze:** Oxyd ist kein Tor Browser und bietet keinen vollständigen
   Fingerprint-Schutz (siehe README/Threat-Model: WebGL/Canvas/TZ-Sperren sind
   Best-Effort-Härtung, kein Ersatz für Tor-Browser). Der Tor-Modus ist Beta.
