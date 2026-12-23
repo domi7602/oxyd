@@ -27,9 +27,9 @@ sicherer.
 
 **Abnahme (automatisiert auf `windows-latest` in der CI):**
 `tests/research.py`, `tests/extract.py`, `tests/security.py`,
-`tests/sessions.py`, `tests/tor_offline.py` und `tests/desktop.py` laufen
-offline (lokale HTTP-Server bzw. lokales Tor-Fixture, keine externen
-Netzwerkzugriffe). Unit-Tests
+`tests/sessions.py`, `tests/tor_offline.py`, `tests/desktop.py` und
+`tests/dialogs.py` laufen offline (lokale HTTP-Server bzw. lokales Tor-Fixture,
+keine externen Netzwerkzugriffe). Unit-Tests
 (`--lib`, `--test engine`, `oxyd-cli`) und Clippy mit `-D warnings` sind grün.
 
 ## 2 · Sicherheitsniveau für den Alltag
@@ -60,16 +60,46 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
 
 ## 3 · Windows-Desktop-Alltag und UI
 
-**Status: Fenster-UI automatisiert abgedeckt (lokal und CI); Alltags-Erprobung offen.**
+**Status: Fenster-UI und native Dialoge/Berechtigungen/Drucken automatisiert abgedeckt; Multi-Tage-Alltagsnutzung und Multi-Monitor/DPI offen.**
 
-- Umgesetzt: PowerShell/`System.Windows.Forms`-Dialoge statt `zenity`, Systemthema
-  über die Windows-Registry (`AppsUseLightTheme`), Explorer-Integration für
-  Downloads/Ordner, Windows-Pfade (`%APPDATA%`, `%LOCALAPPDATA%`), Laufwerks-
-  pfad-Argumente und `scripts\build-win.ps1` inkl. `vswhere`-CMake-Erkennung.
-- **Automatisierte UI-Abdeckung auf Windows umgesetzt (`tests/desktop.py`):**
-  Öffnet das echte sichtbare Desktopfenster (nicht headless) mit isoliertem
-  Profil und lokalen HTTP-Fixtures, sendet Win32-`SendInput`-Tasten und prüft
-  per direkten CDP-WebSockets (auch interne Overlays) sowie an Dateien:
+- Umgesetzt: PowerShell/`System.Windows.Forms`-Dialoge für Oxyd-Menüs statt
+  `zenity`, native in-process Win32-Dialoge für Webseiten (`win_dialogs.rs`),
+  Systemthema über die Windows-Registry (`AppsUseLightTheme`),
+  Explorer-Integration für Downloads/Ordner, Windows-Pfade (`%APPDATA%`,
+  `%LOCALAPPDATA%`), Laufwerks-pfad-Argumente und `scripts\build-win.ps1` inkl.
+  `vswhere`-CMake-Erkennung.
+- **Native Dialoge, Berechtigungen, Downloads und PDF-Druck (`win_dialogs.rs`):**
+  CEF-Alloy bringt unter Windows keine eigenen Chrome-Dialoge mit (ohne eigenen
+  Handler fror `alert()` dauerhaft ein und `Notification.requestPermission()`
+  blieb unbeantwortet). Oxyd beantwortet `alert`/`confirm`/`prompt`/`beforeunload`
+  jetzt mit eigenen Win32-Dialogen (Spam-Bremse 5 sichtbare / 10 s, kein
+  Stapeln modaler Dialoge, Generationsverwurf mit explizitem `cont()` nach
+  `on_reset_dialog_state`; CEF ruft diesen Hook nach jedem Dialog-Close, deshalb
+  bleibt die Spam-Historie aktiv; offene eigene Dialoge werden bei Reset per
+  `WM_COMMAND` statt ignoriertem `WM_CLOSE` geschlossen). Berechtigungen
+  (Benachrichtigungen, Kamera/Mikrofon, Standort, Zwischenablage) fragt Oxyd per
+  `Ja`/`Nein`-Dialog ab und antwortet im Headless grundsätzlich nicht-blockierend.
+  Downloads landen ohne Dialog direkt in `%USERPROFILE%\Downloads`
+  (Pfad-/Gerätenamen-Schutz, Kollisionszähler).
+  Drucken (`Strg+P` und per Shim auch `window.print()`) exportiert als PDF nach
+  `%USERPROFILE%\Downloads` statt das in Alloy unter Windows leere bzw.
+  einfrierende CEF-Druckfenster aufzurufen. Der `window.print()`-Shim wird in
+  `on_context_created` synchron vor Seitenskripten in jedem Frame installiert,
+  ist nicht überschreibbar und nutzt ein per Kommandozeilen-Switch übergebenes
+  128-Bit-Token. `Strg+P` meldet den PDF-Pfad im Dialog (max. 1× / 2 s);
+  Webseiten-Aufrufe schreiben **still** (kein Popup-Spam, max. 1× / 15 s inkl.
+  IO-Atomardrosselung vor `post_task`), im Headless ohne Dateischreiben.
+  `oxyd-print:` wird immer lokal abgelehnt, nie Netzwerk/DNS/Tor.
+  **Bewusste Grenzen von CEF-Alloy:**
+  Kein direkter Druckerauswahldialog (PDF stattdessen mit Betrachter drucken);
+  Passwortmanager/Autofill-Speicherung aus Webseiten heraus ist CEF-Chrome-
+  Runtime-only; Geolocation kann zusätzlich vom Windows-Standortdienst abhängen.
+- **Automatisierte UI-Abdeckung auf Windows umgesetzt (`tests/desktop.py` und
+  `tests/dialogs.py`):**
+  Beide öffnen das echte sichtbare Desktopfenster (nicht headless) mit isoliertem
+  Profil und lokalen HTTP-Fixtures; `tests/desktop.py` sendet Win32-`SendInput`-
+  Tasten und prüft per direkten CDP-WebSockets (auch interne Overlays) sowie an
+  Dateien:
   - **Strg+L** fokussiert die Adressleiste; getippter URL + Enter navigiert und
     schreibt den Verlauf; Eingabe ohne Pause direkt nach Strg+L (ein gemeinsamer
     Input-Batch für Hotkey, URL und Enter) verliert kein erstes Zeichen
@@ -82,11 +112,32 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
     fest (ohne Kindprozess-Reste), Strg+Shift+T nach Neustart stellt Tabs und den
     vorher aktiven Tab wieder her, sauberes Schließen löscht das Journal und
     hinterlässt keine Restprozesse.
-  - Läuft in der Windows-CI (offline). Nicht abgedeckt sind native modale Dialoge
-    (z. B. Drucken-Dialog) und echte Maus-Klicks.
+  - **`tests/dialogs.py`** prüft im sichtbaren Fenster (isoliertes `USERPROFILE`,
+    offline): `alert` (kein Einfrieren), `confirm` Ja/Nein, `prompt` Eingabe und
+    Abbrechen, Notification-Berechtigung Ja/Nein auf zwei Origins, Kamera-Anfrage
+    mit Nein (`NotAllowedError`, kein Stream; ohne Webcam sofortiger Gerätefehler
+    statt Hängen), Download direkt im Downloads-Ordner, **Strg+P** per
+    `SendInput` -> PDF, **`window.print()`** -> stille PDF ohne Einfrieren/Popup
+    (aktiv schon vor Inline-Skript, auch im iframe, nicht überschreibbar,
+    `Image`-Override abgefangen; gefälschte `oxyd-print:`-URLs ohne Token und
+    eine Schleife weiterer Aufrufe werden durch Token/15-s-Bremse abgewehrt),
+    **Alert-Spam** (7 Alerts: sichtbare Dialoge werden gezählt, max. 5, Rest
+    ohne weiteres Klicken) und **beforeunload** nach CDP-Mausklick-Aktivierung
+    (Abbrechen bleibt, OK navigiert). Eine eigene Browser-Session prüft externe
+    Navigation bei offenem Alert und Fenster-WM_CLOSE mit offenem Modal
+    (verzögertes, danach selbst fortgesetztes Schließen ohne Taskkill/Reste).
+    Die **Browser-ID-Bindung** des aktiven Dialogs wird per Unit-Test geprüft:
+    Ein Reset für Browser B darf Browser As Modal nicht schließen (kein
+    Cross-Tab-Auto-Leave und keine fremde Permission-Persistenz).
+    Zusätzlich prüft der Headless-Teil nicht-blockierende Antworten für
+    `alert`/`confirm`, `beforeunload` und Berechtigungen sowie `window.print()`
+    als No-op ohne PDF-Schreiben.
+  - Beide Suiten laufen in der Windows-CI (offline).
 - Offen:
-  - Echte Alltags-Erprobung auf Windows 11 über mehrere Tage (Fokus, Multi-
-    Monitor/DPI, Drucken, Passwort-/Autofill-Verhalten von CEF).
+  - Echte Alltags-Erprobung auf Windows 11 über mehrere Tage (Fokus,
+    Multi-Monitor/DPI-Verhalten).
+  - Passwortmanager/Autofill aus Webseiten wäre nur über einen Wechsel bzw. eine
+    Integration der CEF-Chrome-Runtime denkbar – aktuell ehrlich dokumentiert.
 
 ## 4 · Tor-Modus unter Windows
 
@@ -174,9 +225,9 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
 **Status: Windows-CI aktiv, Release-Workflow Windows-only.**
 
 - `.github/workflows/ci.yml` baut unter `windows-latest` Release und Bundle,
-  führt Unit-/Engine-Tests, Clippy und alle sechs Offline-Python-Tests (inkl.
-  `tests/tor_offline.py` und `tests/desktop.py` mit sichtbarem Fenster) aus und
-  prüft `cargo audit` auf Windows.
+  führt Unit-/Engine-Tests, Clippy und alle sieben Offline-Python-Tests (inkl.
+  `tests/tor_offline.py` sowie `tests/desktop.py` und `tests/dialogs.py` mit
+  sichtbarem Fenster) aus und prüft `cargo audit` auf Windows.
 - `.github/workflows/release.yml` baut ohne Linux-Vorjob Installer
   (`win64_setup.exe`), Portable (`win64_portable.zip`) und `SHA256SUMS` und legt
   das GitHub-Release direkt selbst an (oder aktualisiert es).

@@ -72,6 +72,7 @@ python tests/security.py
 python tests/sessions.py
 python tests/tor_offline.py
 python tests/desktop.py
+python tests/dialogs.py
 ```
 
 Live-Test für den Tor-Modus (**Opt-in, mit externem Tor-/Internet-Zugriff, NICHT
@@ -106,6 +107,15 @@ in Ruhe durchlaufen lassen. Er schließt seine Prozesse auch im Fehlerfall
 herunter, prüft auf Restprozesse und gibt bei Fehlschlagen die Browser-Logs aus.
 Interne UI-Overlays werden über direkte CDP-WebSockets geprüft (`oxyd-cli --page`
 blendet Overlays bewusst aus).
+
+`tests/dialogs.py` öffnet ebenfalls ein echtes sichtbares Fenster (plus später
+eine Headless-Sitzung) und prüft native Win32-Dialoge, Berechtigungen, Downloads,
+PDF-Export (`Strg+P` per fail-closed `SendInput` und `window.print()`-Shim) und
+`beforeunload` komplett offline. Es isoliert `USERPROFILE` in ein Temp-Verzeichnis
+(Downloads und PDFs landen nicht im echten Benutzerprofil), löst keine echten
+Druckaufträge aus (nur PDF) und klickt im Kamera-Test immer auf „Nein“.
+Niemals parallel zu `tests/desktop.py` oder eigener Maus-/Tastaturarbeit laufen
+lassen.
 
 ## Sicherheit und Laufzeit beachten
 

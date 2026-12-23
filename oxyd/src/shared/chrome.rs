@@ -2088,8 +2088,8 @@ pub fn command(id: i32) {
         }
         BOOKMARK => bookmarks::toggle(),
         PRINT => {
-            if let Some(host) = active().and_then(|v| v.browser()).and_then(|b| b.host()) {
-                host.print();
+            if let Some(browser) = active().and_then(|v| v.browser()) {
+                super::win_dialogs::print_page_as_pdf(Some(&browser), true);
             }
         }
         BLOCKER_SITE => {

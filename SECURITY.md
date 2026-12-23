@@ -98,6 +98,43 @@ Windows-Benutzer auf dem Rechner Code ausführt.
 - Der Editor-Message-Router akzeptiert nur Anfragen aus dem Hauptframe einer
   Editor-URL mit passendem Dokument-Token.
 
+### Webseiten-Dialoge, Berechtigungen und lokaler PDF-/Download-Pfad
+
+- Webseiten-Dialoge (`alert`, `confirm`, `prompt`, `beforeunload`) laufen in-process
+  über Win32 auf dem UI-Thread (`win_dialogs.rs`), ohne externe PowerShell-Prozesse.
+  Gegen Alert-/Confirm-/Prompt-Spam werden höchstens 5 sichtbare JS-Dialoge pro
+  10 Sekunden und Browser gezeigt und keine modalen Dialoge gestapelt
+  (`beforeunload` regelt Chromium zusätzlich). Im
+  Headless-Modus wird nicht blockiert (`alert`/`beforeunload` -> fortfahren,
+  `confirm`/`prompt` -> ablehnen/leer, Berechtigungen -> `DENY`/`cancel`).
+- Berechtigungen werden explizit abgefragt (`requesting_origin` im Dialogtext);
+  `ACCEPT` (Ja) und `DENY` (echtes Nein) sind explizite Nutzerentscheidungen,
+  `DISMISS` (Esc/Abbruch) und `IGNORE` (CEF-Reset) werden nicht als dauerhafte
+  Entscheidung im Profil gespeichert. Ein Reset schliesst nur den Dialog des
+  zugehoerigen Browsers (Browser-ID-Bindung, kein Cross-Tab-Auto-Leave).
+  Kamera/Mikrofon/Bildschirm-Zugriff über `on_request_media_access_permission`
+  wird im Tor-Modus und im Headless-Modus sofort abgebrochen (`cancel`).
+- Downloads übernehmen vom Server nur den bereinigten reinen Dateinamen nach
+  `%USERPROFILE%\Downloads` (kein Pfadanteil, keine DOS-Gerätenamen, keine
+  Überschreibung vorhandener Dateien durch Kollisionszähler).
+- `window.print()` wird auf Webseiten durch einen Shim ersetzt, der synchron in
+  `RenderProcessHandler::on_context_created` in der Hauptwelt **jedes Frames**
+  (auch iframes/`about:blank`) installiert wird – vor dem ersten Seitenskript.
+  Er ist nicht überschreibbar (`writable:false`, `configurable:false`) und hält
+  Token sowie den nativen `Image`-Konstruktor nur in der Closure (keine
+  entsprechende Eigenschaft auf `window`). Das 128-Bit-Zufallstoken wird pro
+  Browserprozess erzeugt und per `on_before_child_process_launch`-Switch an die
+  Renderer weitergegeben. `oxyd-print:`-URLs werden grundsätzlich lokal mit
+  `Reject` abgebrochen (kein Netz-, DNS- oder Proxy-/Tor-Zugriff); nur
+  Nicht-Navigations-Subressourcen (`is_navigation == 0`) mit gültigem Token
+  starten den PDF-Export. Die lockfreie 15-s-Drosselung greift bereits auf dem
+  IO-Thread **vor** `post_task`, sodass auch eine Webseite mit bekanntem Token
+  keine UI-Task-Flut erzeugen kann. Skript-Exporte sind **still** (kein modaler
+  Dialog), im Headless wird ohne PDF-Schreiben verworfen. PDFs und Downloads
+  schreibt der Browserprozess lokal (gleiche Windows-Benutzerrechte, kein
+  Sandbox-Escape). Eine Webseite kann damit begrenzt PDF-Dateien im
+  Downloads-Ordner auslösen (max. 1 / 15 s), aber keine Dialog- oder Popup-Sperre.
+
 ### Privatsphäre und Tor
 
 - Private und Tor-Sitzungen verwenden getrennte Prozesse und Profile.

@@ -103,14 +103,18 @@ python tests/security.py            # Windows-Sandbox-Integrität, CDP-/CSRF-/ox
 python tests/sessions.py            # Profiltrennung, Temporär/Privat, .onion-Sperre, PID-Schutz
 python tests/tor_offline.py         # Tor-SOCKS5/DNS/Loopback/Fail-closed über lokales Fixture (kein Netz)
 python tests/desktop.py             # echtes Fenster: Tastenkürzel, Lesezeichen, Sitzungswiederherstellung
+python tests/dialogs.py             # echtes Fenster + Headless: alert/confirm/prompt, Berechtigungen, Downloads, PDF, beforeunload
 ```
 
-`tests/desktop.py` öffnet dafür ein **sichtbares Desktopfenster** und sendet
-echte Tastatureingaben (`SendInput`). Lokal während des Laufs (~1 Minute) nicht
-an Maus oder Tastatur fassen.
+`tests/desktop.py` und der Fenster-Teil von `tests/dialogs.py` öffnen ein
+**sichtbares Desktopfenster** und senden echte Tastatureingaben (`SendInput`).
+Lokal während der Läufe nicht an Maus oder Tastatur fassen. Beide laufen komplett
+offline gegen `127.0.0.1`; `tests/dialogs.py` isoliert zusätzlich `USERPROFILE`,
+sodass Downloads und PDF-Dateien garantiert im Temp-Ordner landen (kein echter
+Druckauftrag, kein Mikrofon-/Kamerazugriff ohne „Nein“).
 
 Die Push-CI auf GitHub Actions läuft ebenfalls auf `windows-latest` und führt
-Build, Bundle, Unit-/Engine-Tests, Clippy und diese sechs Python-Tests aus.
+Build, Bundle, Unit-/Engine-Tests, Clippy und diese sieben Python-Tests aus.
 
 ## Profile und Sitzungen
 
@@ -305,7 +309,7 @@ Das ist kein Tor-Browser-Fingerprintschutz. Außerhalb des Tor-Modus werden
 | Inaktive Tabs pausieren | Strg+Umschalt+Y |
 | Verlauf durchsuchen | Strg+H |
 | Downloads | Strg+J |
-| Drucken | Strg+P |
+| Als PDF speichern (nach Downloads) | Strg+P (oder `window.print()` der Seite) |
 | Neue Tab | Strg+T |
 | Tab wechseln / schließen / Adressleiste fokussieren | Strg+Tab / Strg+W / Strg+L |
 | Lesezeichen umschalten | Strg+D |
@@ -322,9 +326,69 @@ Normale benannte Desktop-Profile speichern offene HTTP(S)-URLs in
 `%APPDATA%\Oxyd\<profil>.session.json` und entfernen die Datei beim regulären
 Beenden. Nach einem Absturz erscheint ein Hinweis zur Sitzungswiederherstellung
 (auch im **…**-Menü). URLs können Suchparameter enthalten; private und
-Tor-Sitzungen werden nicht gespeichert. Passwortmanager, Autofill und
-Leistungsfunktionen kommen von CEF/Chromium; ihre Speicherung hängt von CEFs
-Windows-Unterstützung ab.
+Tor-Sitzungen werden nicht gespeichert.
+
+**Dialoge, Berechtigungen, Downloads und Drucken (Alltagsverhalten unter
+Windows 11):**
+
+- **JavaScript-Dialoge (`alert`, `confirm`, `prompt`, `beforeunload`):** Oxyds
+  Inhalts-Tabs laufen mit CEF `RuntimeStyle::ALLOY` und bringen keine
+  Chrome-Dialogfenster mit – ohne eigenen Handler blieb `alert()` dauerhaft
+  hängen. Oxyd zeigt dafür eigene native Win32-Dialoge (in-process, ohne
+  PowerShell-Prozess), mit Ortsangabe der aufrufenden Seite. Gegen
+  Alert-Spam-Schleifen werden maximal 5 sichtbare `alert`/`confirm`/`prompt`-
+  Dialoge pro 10 Sekunden und Browser gezeigt (weitere werden unterdrückt);
+  `beforeunload` wird zusätzlich von Chromium geregelt. Es werden nie mehrere
+  modale Dialoge übereinandergestapelt. Bei CEFs `on_reset_dialog_state` (das nach
+  **jedem** normal geschlossenen Dialog sowie bei echten Abbrüchen kommt) werden
+  veraltete geplante Dialoge explizit mit sicherem Standardwert beendet und
+  bereits sichtbare eigene Dialoge gezielt geschlossen (Win32-`MB_OK`/`MB_YESNO`
+  brauchen dafür `WM_COMMAND` statt `WM_CLOSE`). Das Schließen ist an die
+  Browser-ID des Dialogs gebunden: Ein Reset in Tab B schließt **nicht** den
+  `beforeunload`- oder Berechtigungsdialog von Tab A. Das Fenster-Schließen mit
+  offenem modalem Dialog bleibt wie unter Windows üblich verzögert: Sobald der
+  Nutzer den Dialog beantwortet, setzt CEF das Schließen von selbst fort.
+- **Berechtigungen (Benachrichtigungen, Kamera, Mikrofon, Standort, Zwischenablage):**
+  Fragt die Seite mit einer nativen Rückfrage (`Ja`/`Nein`), wobei ablehnen im
+  Zweifel die sichere Vorgabe ist. **Ja** wird als `ACCEPT`, echtes **Nein** als
+  dauerhaftes `DENY` gespeichert; **Esc/Abbruch** ist nur `DISMISS` und ein Reset
+  durch CEF `IGNORE` — ohne Nutzerentscheidung wird also nichts im Profil
+  festgeschrieben. Kamera/Mikrofon-Zugriff (`getUserMedia`) wird im Tor-Modus
+  grundsätzlich abgelehnt. Hängenbleiben von
+  `Notification.requestPermission()` gehört damit der Vergangenheit an; beim
+  **Standort** kann CEF/Chromium unter Windows zusätzlich auf den
+  Windows-Standortdienst warten (Geräteabhängigkeit von CEF-Alloy).
+- **Headless-Modus (`oxyd-cli up`):** Beantwortet `alert`/`beforeunload` sofort
+  mit „fortsetzen“, `confirm`/`prompt` mit `false`/`null` und Berechtigungen mit
+  Ablehnung – ein Browser-Agent bleibt also nie an einem Dialogfenster hängen.
+  `window.print()` wird ebenfalls ohne Hängen verworfen, schreibt aber im
+  Headless bewusst keine PDF-Datei.
+- **Downloads:** Dateien landen ohne „Speichern unter“-Zwang direkt in
+  `%USERPROFILE%\Downloads` (bzw. `Downloads` des Profils), mit Schutz gegen
+  Pfad-Manipulation (`..\`) und Windows-Gerätenamen (`CON`, `LPT1`, …) sowie
+  Kollisionszählern `(1)`, `(2)` … statt Überschreiben. Fortschritt und fertige
+  Downloads zeigt weiterhin die Download-Anzeige (**Strg+J**).
+- **Drucken:** CEFs `PrintHandler` ist in CEF für Linux vorgesehen und greift unter
+  Windows-Alloy nicht; natives Drucken erzeugte dort nur ein leeres Dialogfenster
+  (oder fror die Seite ein). Oxyd speichert deshalb **Strg+P** (Menü/Tastenkürzel,
+  max. 1× pro 2 s) als PDF nach `%USERPROFILE%\Downloads` und meldet den Pfad im
+  Dialog. **Webseiten-`window.print()`** wird synchron in `on_context_created`
+  **vor dem ersten Seitenskript in jedem Hauptframe/iframe** durch einen Shim
+  ersetzt (nicht überschreibbar; Token und `Image`-Konstruktor bleiben in der
+  Closure). Diese Aufrufe schreiben **stille PDFs ohne modalen Popup-Dialog**
+  (Dateiname vom Host, z. B. `beispiel.de.pdf`, max. 1× pro 15 s), damit eine
+  Webseite damit keinen Dialog-Spam erzeugen kann. Beide Wege laufen über ein
+  lokales `oxyd-print:`-Pseudo-Protokoll mit zufälligem Sitzungs-Token, das nur
+  lokal abgefangen und **nie** ins Netz/DNS/Tor geschickt wird (Drosselung sogar
+  schon auf dem IO-Thread vor dem UI-Task). **Direktes Ausdrucken auf einem Drucker
+  über Oxyd gibt es damit aktuell nicht** – die gespeicherte PDF lässt sich mit
+  einem PDF-Betrachter ausdrucken.
+- **Passwortmanager und Autofill (ehrliche CEF-Grenze):** Passwortmanager und
+  Autofill sind in CEF **Chrome-Runtime**-Funktionen. Oxyds Menüpunkte öffnen die
+  Manager-Seiten (`chrome://password-manager`, …) in separaten
+  Chrome-Runtime-Fenstern, aber **aus Oxyds Alloy-Webseiten speichert CEF keine
+  Passwörter automatisch** (`Login Data` bleibt leer). Wer Passwörter im Browser
+  speichern will, braucht daher aktuell einen externen Passwortmanager.
 
 ### Arbeitsbereiche und Recherche
 

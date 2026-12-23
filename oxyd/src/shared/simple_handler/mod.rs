@@ -561,6 +561,13 @@ wrap_client! {
             if super::headless_active(){return None;}
             Some(DesktopDownloads::new())
         }
+        fn jsdialog_handler(&self)->Option<JsdialogHandler>{
+            Some(super::win_dialogs::OxydJsDialogs::new())
+        }
+        fn permission_handler(&self)->Option<PermissionHandler>{
+            Some(super::win_dialogs::OxydPermissions::new())
+        }
+
         fn request_handler(&self) -> Option<RequestHandler> {
             Some(super::session::NetworkPolicy::new())
         }
@@ -930,8 +937,20 @@ wrap_download_handler! {
             super::chrome::refresh_download_badges();
         }
         fn can_download(&self,_browser:Option<&mut Browser>,_url:Option<&CefString>,_method:Option<&CefString>)->i32 {1}
-        fn on_before_download(&self,_browser:Option<&mut Browser>,_item:Option<&mut DownloadItem>,_name:Option<&CefString>,callback:Option<&mut BeforeDownloadCallback>)->i32 {
-            if let Some(cb)=callback {cb.cont(None,1);}
+        fn on_before_download(&self,_browser:Option<&mut Browser>,_item:Option<&mut DownloadItem>,name:Option<&CefString>,callback:Option<&mut BeforeDownloadCallback>)->i32 {
+            // Direkt in den Downloads-Ordner speichern statt bei jeder Datei einen
+            // Speichern-Dialog aufzuzwingen (und statt CEFs Fallback in %TEMP%).
+            // Fortschritt und fertige Dateien zeigt die eigene Download-Anzeige.
+            if let Some(cb)=callback {
+                let raw = name.map(CefString::to_string).unwrap_or_default();
+                let target = super::win_dialogs::download_target_path(&raw);
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let target_str = target.to_string_lossy().to_string();
+                let target_cef = CefString::from(target_str.as_str());
+                cb.cont(Some(&target_cef), 0);
+            }
             1
         }
     }

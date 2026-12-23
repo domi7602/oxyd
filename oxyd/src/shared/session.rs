@@ -780,10 +780,18 @@ wrap_request_handler! {
             }
         }
         fn resource_request_handler(&self,browser:Option<&mut Browser>,frame:Option<&mut Frame>,
-            request:Option<&mut Request>,_navigation:i32,_download:i32,initiator:Option<&CefString>,
+            request:Option<&mut Request>,navigation:i32,_download:i32,initiator:Option<&CefString>,
             _disable:Option<&mut i32>) -> Option<ResourceRequestHandler> {
             let request=request?;
             let url=CefString::from(&request.url()).to_string();
+            // Lokales Pseudo-Schema aus dem window.print-Shim (siehe simple_app::install_print_shim):
+            // laeuft hier auf dem IO-Thread, wird tokengeprueft auf den UI-Thread verschoben
+            // und immer lokal abgelehnt, damit nie etwas Richtung Netz/DNS/Tor geht.
+            if super::win_dialogs::handle_print_scheme(
+                browser.as_deref(), frame.as_deref(), &url, navigation,
+            ) {
+                return Some(Reject::new());
+            }
             if blocked(&url) {return Some(Reject::new());}
             if !super::adblock::enabled() {return None;}
             let kind=super::adblock::resource_type(request.resource_type());

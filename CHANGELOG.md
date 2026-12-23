@@ -77,8 +77,101 @@
   verwaist zurückbleibt. Im Testlauf auf Windows 11 grün für alle drei Modi
   (`obfs4` ~16 s, `snowflake` ~24 s, `meek` ~65 s Bootstrap; `.onion`-HTTP-200).
 
+### Windows-Alltag: Dialoge, Berechtigungen, Downloads und Drucken
+
+- **JavaScript-Dialoge frieren Webseiten nicht mehr ein (`win_dialogs.rs`):**
+  Unter CEF `RuntimeStyle::ALLOY` hatte Oxyd keine JS-Dialoge – `alert()` ließ
+  die Seite dauerhaft einfrieren, ohne dass ein Fenster erschien. Oxyd zeigt
+  `alert`/`confirm`/`prompt`/`beforeunload` jetzt mit eigenen nativen
+  Win32-Dialogen (in-process über einen eigenen UI-Task nach Return des
+  CEF-Handlers, keine PowerShell-Subprozesse) inkl. Anzeige des Ursprungs.
+  Schutzmechanismen: max. 5 sichtbare `alert`/`confirm`/`prompt`-Dialoge pro
+  10 Sekunden und Browser (Spam-Schleifen werden unterdrückt; `beforeunload`
+  regelt Chromium zusätzlich), kein Stapeln modaler Dialoge
+  (`ModalGuard`), Generationsverwurf nach `on_reset_dialog_state` mit explizitem,
+  doppeltaufrufsicherem `cont()` (sicherer Standardwert) und sauberes
+  Weiterreichen von `WM_QUIT` im eigenen Prompt-Fenster. **CEF-Vertrag:** Nach
+  jedem normal geschlossenen Dialog ruft CEF intern `DialogClosed` ->
+  `CancelDialogs` -> `OnResetDialogState` auf; deshalb wird die Spam-Historie
+  dort **nicht** zurückgesetzt. Bei einem echten Reset werden veraltete geplante
+  Dialoge verworfen und bereits sichtbare eigene Dialoge gezielt geschlossen –
+  `MessageBoxW` mit `MB_OK`/`MB_YESNO` ignoriert `WM_CLOSE`, deshalb wird
+  `WM_COMMAND` (`IDOK` bzw. `IDNO`) verwendet. Das Schließen ist an die
+  Browser-ID des Dialogs gebunden: Ein Reset in Tab B schließt niemals den
+  `beforeunload`-/Permission-Dialog von Tab A (Unit-Test der Browser-ID-Bindung).
+  Permission-Prompts unterscheiden `ACCEPT` (Ja), `DENY` (echtes Nein),
+  `DISMISS` (Esc/Abbruch) und `IGNORE` (CEF-Reset, ohne Profil-Persistenz).
+  Fenster-Schließen mit offenem
+  modalem Dialog wird von CEF bis zur Dialogantwort verzögert und danach ohne
+  Taskkill-Hänger selbst fortgesetzt (im Test nachgewiesen).
+- **Berechtigungen mit nativer Rückfrage statt Endlos-`pending`:**
+  `PermissionHandler` (`on_show_permission_prompt` und
+  `on_request_media_access_permission`) fragt für Benachrichtigungen, Kamera,
+  Mikrofon, Bildschirm, Standort und Zwischenablage per nativem `Ja`/`Nein`-
+  Dialog nach (Bezug auf `requesting_origin`). Ja -> `ACCEPT`, echtes Nein ->
+  `DENY` (profilspeichernd), Esc/Abbruch -> `DISMISS`, CEF-Reset -> `IGNORE`
+  (jeweils ohne ungewollte Persistenz). Ohne Dialog (Headless) bzw. im
+  Tor-Modus bei Medienzugriff wird sofort abgelehnt – nichts bleibt ewig
+  `pending`.
+- **Downloads landen ohne Dialog in `%USERPROFILE%\Downloads`:**
+  `on_before_download` übergibt CEF einen expliziten Zielpfad mit
+  `show_dialog = 0` statt ins Standard-Temp-Verzeichnis oder einen erzwungenen
+  Speichern-Dialog zu laufen. Nur der bereinigte Basisdateiname ohne Pfad wird
+  übernommen (Path-Traversal-Schutz), DOS-Gerätenamen (`CON.txt`, `LPT1.pdf` …)
+  werden mit `Oxyd-` vorangestellt, die Endung bleibt auch bei langen Namen
+  erhalten und bestehende Dateien werden durch Zähler `(1)`, `(2)` … nie
+  überschrieben.
+- **Drucken (`Strg+P` und `window.print()`) speichert PDF statt leerem Fenster
+  oder Einfrieren:** In CEF ist `PrintHandler` für Linux vorgesehen und greift
+  unter Windows-Alloy nicht; `host.print()` zeigte dort nur ein leeres
+  `#32770`-Fenster, `window.print()` aus JavaScript fror die Seite sogar ein.
+  **Strg+P** (Menü und Tastenkürzel) ruft direkt `host.print_to_pdf` nach
+  `%USERPROFILE%\Downloads\<host>.pdf` (max. 1× pro 2 s und Browser, mit
+  Kollisionszähler und Rückmeldung des Pfads). Für Webseiten-`window.print()`
+  installiert Oxyd im `RenderProcessHandler::on_context_created` synchron einen
+  Shim in der Hauptwelt **jedes Frames** (inkl. iframes und `about:blank`) – damit
+  ist er auch vor Inline-`<script>` im HTML-Head aktiv und keine Ladezeit-Race.
+  Er ist nicht überschreibbar und hält Token sowie den nativen `Image`-
+  Konstruktor in der Closure. Der Aufruf erzeugt eine unsichtbare Anfrage an
+  `oxyd-print://export?token=<128-Bit-Sitzungs-Token>&p=…`; diese wird im
+  `RequestHandler` auf dem IO-Thread abgefangen, nur bei `is_navigation == 0`
+  und gültigem Token auf den UI-Thread zum **stillen PDF-Export** weitergeleitet
+  und immer lokal per `Reject` verworfen – nie Richtung Netz/DNS/Tor. Eine
+  lockfreie **15-s-Drosselung greift bereits vor `post_task`**, der Export ist
+  zusätzlich auf dem UI-Thread gedrosselt und zeigt **keinen modalen Dialog**:
+  Eine Webseite kann daher weder UI-Tasks fluten noch Popup-Spam auslösen; im
+  Headless wird `window.print()` ohne PDF-Schreiben verworfen. Direktes Drucken
+  über einen Windows-Druckdialog bietet Oxyd damit nicht (PDF extern drucken).
+
 ### Tests
 
+- **Neu: `tests/dialogs.py` (offline, sieben Offline-Suiten in `ci.yml`):**
+  Prüft im echten sichtbaren Fenster mit isoliertem `USERPROFILE` und lokalen
+  HTTP-Servern auf `127.0.0.1` (`#32770`- und eigene Win32-Fenster, Buttons per
+  `BM_CLICK`, Strg+P per fail-closed `SendInput`, Prozessbäume per Win32-
+  Toolhelp-Snapshot statt PowerShell): `alert`, `confirm` (OK/Abbrechen),
+  `prompt` (Initialtext, Eingabe, Abbrechen), Notification-Berechtigung
+  (Ja=`granted`, Nein=`denied` auf getrenntem Origin), Kamera-Anfrage (Nein ->
+  `NotAllowedError` ohne Stream bzw. sofortiger Gerätefehler ohne Kamera),
+  Download ohne Dialog im isolierten Downloads-Ordner, **Strg+P** -> PDF und
+  **`window.print()`** -> stille PDF ohne Einfrieren/Popup (aktiv schon vor
+  Inline-`<script>`, auch im iframe, unüberschreibbar, `Image`-Override-Trap
+  wird abgefangen; gefälschte `oxyd-print:`-URLs ohne Token erzeugen nichts;
+  eine Schleife aus 10 weiteren Aufrufen erzeugt wegen der 15-s-Bremse keine
+  zusätzlichen PDFs). Die **Browser-ID-Bindung** des aktiven Dialogs wird per
+  Unit-Test geprüft (Reset für Browser B darf Browser As Modal nicht schließen).
+  **Alert-Spam** (7 Alerts): Es werden tatsächlich sichtbare
+  Dialoge gezählt (max. 5, der Rest läuft ohne weiteres Klicken durch) – der
+  Test schlägt fehl, sobald ein sechster Dialog aufgeht. Dazu kommen
+  **beforeunload** nach echter CDP-Mausklick-Aktivierung (Abbrechen bleibt, OK
+  navigiert), eine eigene Browser-Session für **externe Navigation bei offenem
+  Alert** (Load-Deferrer wartet auf OK, dann navigiert alles sauber) sowie
+  **Fenster-WM_CLOSE bei offenem Modal** (CEF verzögert stabil und beendet nach
+  OK komplett ohne Taskkill/Restprozesse). Im Headless-Teil werden
+  nicht-blockierende Antworten für `alert`/`confirm`, `beforeunload` und
+  Berechtigungen sowie `window.print()` als No-op ohne PDF-Schreiben geprüft.
+  Lokal unter Windows 11 mehrfach hintereinander grün;
+  in `.github/workflows/ci.yml` und `AGENTS.md` aufgenommen.
 - **Neu: `tests/tor_offline.py` mit lokalem SOCKS5-/Control-Fixture (offline,
   lokal unter Windows 11 grün und in `ci.yml` aufgenommen):** Die neue Rust-Test-Binary `oxyd-tor-fixture` (`oxyd-cli`,
   nicht im Release-Bundle enthalten) wird im Test als `tor.exe` in einer

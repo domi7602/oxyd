@@ -16,6 +16,7 @@ pub mod simple_app;
 pub mod simple_handler;
 pub mod theme;
 pub mod tor;
+pub mod win_dialogs;
 
 pub struct Library;
 

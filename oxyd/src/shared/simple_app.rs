@@ -290,6 +290,44 @@ wrap_app! {
     }
 }
 
+// JavaScript `window.print()` laeuft in CEF-Alloy unter Windows nicht ueber einen
+// abbrechbaren PrintHandler und laesst die Seite ohne Dialog einfrieren. Diesen
+// synchronen Hook in on_context_created (Renderer-Thread, beim Erstellen der
+// V8-Umgebung VOR jedem Seitenskript) nutzen wir, um `window.print` in jedem
+// Frame-Kontext (Hauptframe und iframes, auch about:blank) durch den lokalen
+// PDF-Shim zu ersetzen – ohne Ladezeit-Race wie bei execute_java_script in
+// on_load_start. Nur die Hauptwelt des Frames, keine isolierten Extension-Welten.
+fn install_print_shim(frame: Option<&Frame>, context: Option<&V8Context>) {
+    let (Some(frame), Some(context)) = (frame, context) else {
+        return;
+    };
+    if context.is_valid() == 0 {
+        return;
+    }
+    let is_main_world = frame
+        .v8_context()
+        .is_some_and(|mut main| context.is_same(Some(&mut main)) != 0);
+    if !is_main_world {
+        return;
+    }
+    let url = CefString::from(&frame.url()).to_string();
+    if url.starts_with("chrome-extension://") || url.starts_with("chrome://") {
+        return;
+    }
+    let js = super::win_dialogs::print_shim_script();
+    let code = CefString::from(js.as_str());
+    let script_url = CefString::from("oxyd-print-shim.js");
+    let mut retval = None;
+    let mut exc = None;
+    context.eval(
+        Some(&code),
+        Some(&script_url),
+        0,
+        Some(&mut retval),
+        Some(&mut exc),
+    );
+}
+
 wrap_render_process_handler! {
     struct SimpleRenderProcessHandler {
         router: Arc<cef::wrapper::message_router::RendererSideRouter>,
@@ -301,6 +339,7 @@ wrap_render_process_handler! {
             frame: Option<&mut Frame>,
             context: Option<&mut V8Context>,
         ) {
+            install_print_shim(frame.as_deref(), context.as_deref());
             self.router
                 .on_context_created(browser.cloned(), frame.cloned(), context.cloned());
         }
@@ -337,6 +376,17 @@ wrap_browser_process_handler! {
     }
 
     impl BrowserProcessHandler {
+        fn on_before_child_process_launch(&self, command_line: Option<&mut CommandLine>) {
+            // Gibt das prozessuebergreifende Druck-Shim-Token an Renderer-Kinder weiter,
+            // damit deren `window.print()`-Shim und der Browser-IO-Thread denselben
+            // Token pruefen (prozesslokale OnceLock-Werte waeren verschieden!).
+            if let Some(cl) = command_line {
+                let key = CefString::from("oxyd-print-token");
+                let val = CefString::from(super::win_dialogs::browser_print_token());
+                cl.append_switch_with_value(Some(&key), Some(&val));
+            }
+        }
+
         fn on_context_initialized(&self) {
             debug_assert_ne!(currently_on(ThreadId::UI), 0);
 
