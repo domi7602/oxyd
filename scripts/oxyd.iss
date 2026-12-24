@@ -1,8 +1,8 @@
 ; Inno Setup Skript fuer Oxyd (Windows x64)
-; Aufruf in CI: iscc /DAppVersion=0.2.0 /DStageDir=..\stage /DOutDir=..\dist scripts\oxyd.iss
+; Aufruf: scripts\build-installer.ps1 -StageDir <stage> -OutDir <dist> -AppVersion <version> [-Test]
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #error AppVersion muss als Compiler-Define übergeben werden
 #endif
 #ifndef StageDir
   #define StageDir "..\stage"
@@ -10,20 +10,32 @@
 #ifndef OutDir
   #define OutDir "..\dist"
 #endif
+#ifndef AppId
+  #define AppId "{8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}"
+#endif
+#ifdef TestMode
+  #define AppName "Oxyd Installer Test"
+  #define AppGroup "Oxyd Installer Test"
+#else
+  #define AppName "Oxyd"
+  #define AppGroup "Oxyd"
+#endif
 
 [Setup]
-AppId={{8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}
-AppName=Oxyd
+AppId={#AppId}
+AppName={#AppName}
 AppVersion={#AppVersion}
 AppVerName=Oxyd {#AppVersion}
 AppPublisher=Dominik (domi7602)
 AppPublisherURL=https://github.com/domi7602/oxyd
 AppSupportURL=https://github.com/domi7602/oxyd/issues
 AppUpdatesURL=https://github.com/domi7602/oxyd/releases
-DefaultDirName={autopf}\Oxyd
-DefaultGroupName=Oxyd
+DefaultDirName={localappdata}\Programs\Oxyd
+UsePreviousAppDir=yes
+DefaultGroupName={#AppGroup}
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+DisableDirPage=auto
+UsePreviousTasks=yes
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir={#OutDir}
@@ -32,23 +44,31 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 LicenseFile={#StageDir}\LICENSE
-UninstallDisplayIcon={app}\oxyd.exe
+SetupIconFile={#StageDir}\oxyd.ico
+UninstallDisplayIcon={app}\oxyd.ico
 CloseApplications=yes
+CloseApplicationsFilter=oxyd.exe,oxyd-cli.exe,bootstrap.exe,bootstrapc.exe,oxyd_helper.exe
 
 [Languages]
 Name: "german"; MessagesFile: "compiler:Languages\German.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
-Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "startmenuicons"; Description: "Startmenü-Verknüpfungen erstellen"; GroupDescription: "Verknüpfungen"; Flags: checkedonce
+Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: checkedonce
 
 [Files]
-Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#StageDir}\*"; DestDir: "{app}"; Flags: ignoreversion notimestamp recursesubdirs createallsubdirs
+
+[InstallDelete]
+Type: filesandordirs; Name: "{app}\bootstrap.exe"
+Type: filesandordirs; Name: "{app}\bootstrapc.exe"
+Type: filesandordirs; Name: "{app}\oxyd_helper.exe"
 
 [Icons]
-Name: "{group}\Oxyd"; Filename: "{app}\oxyd.exe"
-Name: "{group}\Oxyd deinstallieren"; Filename: "{uninstallexe}"
-Name: "{autodesktop}\Oxyd"; Filename: "{app}\oxyd.exe"; Tasks: desktopicon
+Name: "{group}\Oxyd"; Filename: "{app}\oxyd.exe"; IconFilename: "{app}\oxyd.ico"; WorkingDir: "{app}"; Tasks: startmenuicons
+Name: "{group}\Oxyd deinstallieren"; Filename: "{uninstallexe}"; IconFilename: "{app}\oxyd.ico"; WorkingDir: "{app}"; Tasks: startmenuicons
+Name: "{autodesktop}\Oxyd"; Filename: "{app}\oxyd.exe"; IconFilename: "{app}\oxyd.ico"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\oxyd.exe"; Description: "{cm:LaunchProgram,Oxyd}"; Flags: nowait postinstall skipifsilent

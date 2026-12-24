@@ -32,7 +32,15 @@ try {
     }
 
     $cefRoot = Join-Path $RepoRoot ".cef"
-    New-Item -ItemType Directory -Force -Path $cefRoot, "target\bundle" | Out-Null
+    $bundleDir = Join-Path $RepoRoot "target\bundle"
+    # Bundle ist ein reines Build-Artefakt: alte Dateien dürfen kein Release vergiften.
+    # oxyd.ico kann von Explorer/Icon-Cache gesperrt sein; ein gleicher Hash wird unten übersprungen.
+    if (Test-Path -LiteralPath $bundleDir) {
+        Get-ChildItem -LiteralPath $bundleDir -Force |
+            Where-Object { $_.Name -ne 'oxyd.ico' } |
+            ForEach-Object { Remove-Item -LiteralPath $_.FullName -Recurse -Force }
+    }
+    New-Item -ItemType Directory -Force -Path $cefRoot, $bundleDir | Out-Null
     $env:CEF_PATH = $cefRoot
     Write-Host "CEF_PATH=$cefRoot"
 
@@ -126,11 +134,20 @@ try {
     $pairs = @(
         @{ Src = $bootstrapSrc; Dst = "target\bundle\oxyd.exe"; Label = "oxyd.exe (CEF bootstrap)" },
         @{ Src = "target\release\oxyd.dll"; Dst = "target\bundle\oxyd.dll"; Label = "oxyd.dll" },
-        @{ Src = "target\release\oxyd-cli.exe"; Dst = "target\bundle\oxyd-cli.exe"; Label = "oxyd-cli.exe" }
+        @{ Src = "target\release\oxyd-cli.exe"; Dst = "target\bundle\oxyd-cli.exe"; Label = "oxyd-cli.exe" },
+        # Separates Icon verhindert die Explorer-Abstuerze beim Laden aus EXE-Ressourcen.
+        @{ Src = "oxyd\resources\win\cefsimple.ico"; Dst = "target\bundle\oxyd.ico"; Label = "oxyd.ico" }
     )
     foreach ($p in $pairs) {
-        Copy-Item $p.Src $p.Dst -Force
         $srcHash = (Get-FileHash $p.Src -Algorithm SHA256).Hash.ToLower()
+        if ($p.Label -eq 'oxyd.ico' -and (Test-Path -LiteralPath $p.Dst)) {
+            $existingHash = (Get-FileHash $p.Dst -Algorithm SHA256).Hash.ToLower()
+            if ($existingHash -eq $srcHash) {
+                Write-Host "OK: $($p.Label) bereits aktuell ($srcHash)"
+                continue
+            }
+        }
+        Copy-Item $p.Src $p.Dst -Force
         $dstHash = (Get-FileHash $p.Dst -Algorithm SHA256).Hash.ToLower()
         if ($srcHash -ne $dstHash) {
             throw "Hash-Mismatch fuer $($p.Label) ($srcHash != $dstHash)"

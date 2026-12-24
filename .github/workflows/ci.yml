@@ -55,6 +55,22 @@ jobs:
           .\scripts\build-win.ps1 -SmokeTest
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+      - name: Inno Setup installieren
+        shell: pwsh
+        run: |
+          .\scripts\install-inno-setup.ps1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Installer bauen und isoliert testen
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP 'oxyd-stage'
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item 'target\bundle\*' $stage -Recurse -Force
+          Copy-Item 'LICENSE' (Join-Path $stage 'LICENSE') -Force
+          .\scripts\build-installer.ps1 -StageDir $stage -OutDir "$PWD\dist" -AppVersion '0.0.0-ci' -Test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
       - name: Unit-Tests und Clippy
         shell: pwsh
         run: |
@@ -83,6 +99,8 @@ jobs:
         shell: pwsh
         run: |
           python -c "import glob, py_compile; [py_compile.compile(f, doraise=True) for pat in ('tests/*.py', 'scripts/*.py') for f in glob.glob(pat)]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/release_assets.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/research.py --runs 5
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

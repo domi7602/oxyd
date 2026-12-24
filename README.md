@@ -32,6 +32,19 @@ nur noch Windows-Pakete enthalten):
 - **`oxyd_<version>_win64_portable.zip`** – einfach entpacken und `oxyd.exe`
   starten.
 
+**Installationsort:** `%LOCALAPPDATA%\Programs\Oxyd` – ohne Administratorrechte.
+
+**Update:** Zum Aktualisieren einfach die neuere `setup.exe` ausführen. Der
+Installer verwendet dieselbe Anwendungs-ID, übernimmt den bisherigen
+Installationsordner und entfernt veraltete Programmdateien. Auch eine alte
+0.2.0-Installation ohne Deinstallationseintrag wird an diesem Ort aktualisiert.
+Profildaten unter `%APPDATA%\Oxyd` und `%LOCALAPPDATA%\Oxyd` bleiben bei Update
+und Deinstallation erhalten. Die Deinstallation entfernt nur die Programmdateien.
+
+Verknüpfungen und Deinstallationseintrag verwenden die externe `oxyd.ico` aus
+dem Bundle. Das vermeidet die Explorer-Abstürze, die beim Laden des Icons aus
+eingebetteten EXE-Ressourcen auftreten konnten.
+
 > **Hinweis (Beta & SmartScreen):** Die Windows-Pakete sind noch nicht
 > code-signiert; beim ersten Start kann **Windows SmartScreen** erscheinen
 > (*„Weitere Informationen“* → *„Trotzdem ausführen“*). Die **CEF-Renderer-Sandbox

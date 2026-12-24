@@ -2,6 +2,26 @@
 
 ## Unveröffentlicht
 
+### Installer und Updates
+
+- **Externes Oxyd-Icon im Bundle und Installer:** Build, Release-Stage,
+  Startmenü-/Desktop-Verknüpfungen und Deinstallationseintrag verwenden jetzt
+  `oxyd.ico` statt einer eingebetteten EXE-Icon-Ressource. Der SHA-256-Vergleich
+  im Build stellt sicher, dass genau das geprüfte Icon ausgeliefert wird.
+- **Sauberer Upgrade-Pfad:** Der Inno-Setup-Installer behält den bisherigen
+  Installationsordner, schließt laufende Oxyd-Prozesse und entfernt die
+  veralteten Dateien `bootstrap.exe`, `bootstrapc.exe` und `oxyd_helper.exe`.
+  Profildaten bleiben bei Update und Deinstallation erhalten.
+- **Isolierter Installer-Test:** CI und Release-Workflow installieren, reparieren
+  und deinstallieren den Installer in einem temporären Benutzerprofil. Der Test
+  nutzt eine eigene `AppId`, einen eigenen Namen und deaktivierte
+  Shell-Verknüpfungen. Ein echter Upgrade-Pfad von `0.0.0-legacy` auf die aktuelle
+  Version prüft Altdateien, laufende Prozesse, externe Icons,
+  Deinstallationseintrag und Erhalt beider Profilbereiche.
+- **Reproduzierbarerer Build:** Das Bundle wird vor jedem Build sauber neu
+  angelegt. Inno Setup ist auf **6.7.4** mit festem SHA-256 gepinnt; der
+  Installer installiert strikt nur für den aktuellen Benutzer.
+
 ### Browser und Tor
 
 - **Neue Tor-Transportmodi `webtunnel` und `conjure`, eigene Bridges per
