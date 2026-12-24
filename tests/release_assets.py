@@ -47,7 +47,7 @@ def main() -> None:
     assert (ROOT / "scripts/build-installer.ps1").is_file()
     assert (ROOT / "scripts/test-installer.ps1").is_file()
     builder = read("scripts/build-installer.ps1")
-    assert "0.0.0-legacy" in builder and "/DTestMode" in builder and "/DAppId=$testAppId" in builder
+    assert "0.0.0-legacy" in builder and "/DTestMode=1" in builder and "/DAppId=$testAppId" in builder
     assert "{{2F4D6A8C-9B1E-4C7A-8D2F-6A3C5B7D9E10}}" in builder
     tester = read("scripts/test-installer.ps1")
     assert "/TASKS=!startmenuicons,!desktopicon" in tester

@@ -54,7 +54,7 @@ try {
         try {
             # Eigene AppId und eigener Name: keine Überschneidung mit einer echten Oxyd-Installation.
             $testAppId = '{{2F4D6A8C-9B1E-4C7A-8D2F-6A3C5B7D9E10}}'
-            $defines = @('/DTestMode', "/DAppId=$testAppId")
+            $defines = @('/DTestMode=1', "/DAppId=$testAppId")
             $legacy = Invoke-SetupBuild '0.0.0-legacy' (Join-Path $testRoot 'legacy') $defines
             $current = Invoke-SetupBuild $AppVersion (Join-Path $testRoot 'current') $defines
             $work = Join-Path ([IO.Path]::GetTempPath()) ('oxyd-installer-' + [guid]::NewGuid())
