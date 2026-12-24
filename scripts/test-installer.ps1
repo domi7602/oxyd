@@ -61,14 +61,17 @@ try {
     }
 
     # Laufende alte und neue Prozessnamen müssen vom Installer geschlossen werden.
-    $ping = Join-Path $env:SystemRoot 'System32\ping.exe'
+    # Notepad hat ein Fenster und wird von Restart Manager zuverlässig erfasst.
+    $editor = Join-Path $env:SystemRoot 'System32\notepad.exe'
+    $document = Join-Path $WorkRoot 'test.txt'
+    [IO.File]::WriteAllText($document, 'installer process test', [Text.UTF8Encoding]::new($false))
     $runningExe = Join-Path $WorkRoot 'oxyd.exe'
     $runningCli = Join-Path $WorkRoot 'oxyd-cli.exe'
-    Copy-Item -LiteralPath $ping -Destination $runningExe
-    Copy-Item -LiteralPath $ping -Destination $runningCli
+    Copy-Item -LiteralPath $editor -Destination $runningExe
+    Copy-Item -LiteralPath $editor -Destination $runningCli
     $processes = @(
-        (Start-Process -FilePath $runningExe -ArgumentList '-t', '127.0.0.1' -PassThru -WindowStyle Hidden),
-        (Start-Process -FilePath $runningCli -ArgumentList '-t', '127.0.0.1' -PassThru -WindowStyle Hidden)
+        (Start-Process -FilePath $runningExe -ArgumentList $document -PassThru -WindowStyle Hidden),
+        (Start-Process -FilePath $runningCli -ArgumentList $document -PassThru -WindowStyle Hidden)
     )
 
     function Start-Silent([string]$File, [string[]]$Arguments) {
