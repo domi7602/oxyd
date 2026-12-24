@@ -9,8 +9,7 @@ use std::collections::VecDeque;
 thread_local! {
     static STRIP: String = {
         let html = theme::chrome_html(include_str!("../../../resources/tabs.html"))
-            .replace("__WIDTH__", &theme::TAB_MAX_WIDTH.to_string())
-            .replace("__ACTIVE_WIDTH__", &theme::TAB_ACTIVE_MAX_WIDTH.to_string());
+            .replace("__WIDTH__", &theme::TAB_MAX_WIDTH.to_string());
         crate::shared::html_data_url(&html)
     };
     // Cache only decoded, re-encoded icons of visited sites, never fetch a

@@ -795,6 +795,9 @@ wrap_load_handler! {
             if let Some(frame) = frame.as_ref() {
                 if let Some(browser) = browser.as_ref() {
                     super::chrome::pages::loaded(browser, frame);
+                    if frame.is_main() != 0 {
+                        super::simple_app::home_ready(browser.identifier(), frame);
+                    }
                 }
                 brand_manager(frame);
                 video_resume(frame);

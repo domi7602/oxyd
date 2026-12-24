@@ -132,8 +132,6 @@ pub const BOOKMARK_BAR_HEIGHT: i32 = 32;
 
 pub const TAB_HEIGHT: i32 = 36;
 pub const TAB_MAX_WIDTH: i32 = 220;
-/// Der aktive Tab darf wachsen, soll aber nicht die ganze Leiste als Fläche markieren.
-pub const TAB_ACTIVE_MAX_WIDTH: i32 = 360;
 pub const TAB_CLOSE: i32 = 26;
 
 /// Setzt den Alphateil einer 0xAARRGGBB-Farbe (nur fuer Flächen).

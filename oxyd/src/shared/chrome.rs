@@ -388,7 +388,7 @@ pub fn home_url() -> String {
     })
 }
 
-fn is_home(url: &str) -> bool {
+pub(super) fn is_home(url: &str) -> bool {
     HOME.with(|base| url.split('#').next() == Some(base.as_str()))
 }
 

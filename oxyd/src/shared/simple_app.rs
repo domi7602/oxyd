@@ -5,6 +5,17 @@ use std::sync::Arc;
 
 use super::simple_handler::*;
 
+fn startup_state(requested: &str, maximized: bool) -> ShowState {
+    match requested {
+        "minimized" => ShowState::MINIMIZED,
+        "maximized" => ShowState::MAXIMIZED,
+        "hidden" => ShowState::HIDDEN,
+        "normal" => ShowState::NORMAL,
+        _ if maximized => ShowState::MAXIMIZED,
+        _ => ShowState::NORMAL,
+    }
+}
+
 fn collect_startup_urls(
     explicit: String,
     arguments: impl IntoIterator<Item = String>,
@@ -28,6 +39,35 @@ fn collect_startup_urls(
 
 thread_local! {
     static RESTORING_WINDOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static STARTING: RefCell<std::collections::HashMap<i32, Window>> = RefCell::default();
+}
+
+// Nur die lokale Startseite abwarten, nie eine Website oder einen Unterframe.
+wrap_task! {
+    struct RevealHome { browser_id: i32, }
+    impl Task {
+        fn execute(&self) {
+            reveal_home(self.browser_id);
+        }
+    }
+}
+
+fn reveal_home(id: i32) {
+    let window = STARTING.with_borrow_mut(|pending| pending.remove(&id));
+    if let Some(window) = window {
+        window.layout();
+        window.show();
+        super::chrome::in_window(window.id(), super::chrome::sync_overlays);
+    }
+}
+
+pub(super) fn home_ready(id: i32, frame: &Frame) {
+    if STARTING.with_borrow(|pending| pending.contains_key(&id))
+        && super::chrome::is_home(&CefString::from(&frame.url()).to_string())
+        && post_task(ThreadId::UI, Some(&mut RevealHome::new(id))) == 0
+    {
+        reveal_home(id);
+    }
 }
 
 wrap_window_delegate! {
@@ -95,12 +135,19 @@ wrap_window_delegate! {
                         height: st.height,
                     }));
                 }
-                window.show();
-                if let Some(st) = state
-                    && st.maximized
-                    && self.initial_show_state == ShowState::NORMAL
+                if self.initial_show_state != ShowState::MINIMIZED
+                    && self.additional_urls.is_empty()
+                    && self.start_url.as_deref().is_some_and(super::chrome::is_home)
+                    && let Some(browser) = browser_view.browser()
                 {
-                    window.maximize();
+                    let id = browser.identifier();
+                    STARTING.with_borrow_mut(|pending| pending.insert(id, window.clone()));
+                    // Notausgang, wenn der Renderer keinen Ladeabschluss meldet.
+                    if post_delayed_task(ThreadId::UI, Some(&mut RevealHome::new(id)), 2000) == 0 {
+                        reveal_home(id);
+                    }
+                } else {
+                    window.show();
                 }
                 RESTORING_WINDOW.set(false);
                 super::chrome::sync_overlays();
@@ -147,7 +194,10 @@ wrap_window_delegate! {
 
         fn on_window_destroyed(&self, window: Option<&mut Window>) {
             if self.start_url.is_some()
-                && let Some(w) = window { super::chrome::clear(w.id()); }
+                && let Some(w) = window {
+                    STARTING.with_borrow_mut(|pending| pending.retain(|_, win| win.id() != w.id()));
+                    super::chrome::clear(w.id());
+                }
             let mut browser_view = self.browser_view.borrow_mut();
             *browser_view = None;
         }
@@ -483,12 +533,10 @@ wrap_browser_process_handler! {
                     &command_line.switch_value(Some(&CefString::from("initial-show-state"))),
                 )
                 .to_string();
-                let initial_show_state = match initial_show_state.as_str() {
-                    "minimized" => ShowState::MINIMIZED,
-                    "maximized" => ShowState::MAXIMIZED,
-                    "hidden" => ShowState::HIDDEN,
-                    _ => ShowState::NORMAL,
-                };
+                let initial_show_state = startup_state(
+                    &initial_show_state,
+                    super::chrome::load_window_state().maximized,
+                );
 
                 // Create the Window. It will show itself after creation.
                 let mut delegate = SimpleWindowDelegate::new(
@@ -572,7 +620,7 @@ pub fn window_with_tabs(
     let mut window = SimpleWindowDelegate::new(
         RefCell::new(Some(view)),
         RuntimeStyle::ALLOY,
-        ShowState::NORMAL,
+        startup_state("", super::chrome::load_window_state().maximized),
         Some(url),
         additional,
     );
@@ -581,7 +629,17 @@ pub fn window_with_tabs(
 
 #[cfg(test)]
 mod tests {
-    use super::collect_startup_urls;
+    use super::{ShowState, collect_startup_urls, startup_state};
+
+    #[test]
+    fn restores_maximized_before_first_show_unless_overridden() {
+        assert!(startup_state("", true) == ShowState::MAXIMIZED);
+        assert!(startup_state("", false) == ShowState::NORMAL);
+        assert!(startup_state("normal", true) == ShowState::NORMAL);
+        assert!(startup_state("hidden", true) == ShowState::HIDDEN);
+        assert!(startup_state("minimized", true) == ShowState::MINIMIZED);
+        assert!(startup_state("maximized", false) == ShowState::MAXIMIZED);
+    }
 
     #[test]
     fn startup_urls_preserve_explicit_url_and_collect_desktop_arguments() {

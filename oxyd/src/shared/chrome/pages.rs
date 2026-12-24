@@ -160,6 +160,20 @@ fn restore(selected: usize, urls: Vec<String>) -> io::Result<()> {
     Ok(())
 }
 
+fn open_workspace(name: &str) -> io::Result<()> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
+        return Err(io::Error::other(
+            "Bitte einen Namen mit 1–64 Zeichen wählen.",
+        ));
+    }
+    let library = Library::load()?;
+    let Some((selected, urls)) = library.workspaces.get(name) else {
+        return Err(io::Error::other("Arbeitsbereich nicht mehr vorhanden."));
+    };
+    restore(*selected, urls.clone())
+}
+
 pub(super) fn save_source(source: Value) -> io::Result<()> {
     let mut library = Library::load()?;
     library.sources.insert(0, source);
@@ -213,6 +227,40 @@ fn home_links() -> Value {
     json!({"quick": quick, "closed": closed})
 }
 
+fn home_recent() -> Value {
+    let mut seen = HashSet::new();
+    let recent = omnibox::recent()
+        .filter(|(_, url)| {
+            if !recovery::safe(url) || !seen.insert(url.clone()) {
+                return false;
+            }
+            url::Url::parse(url).is_ok_and(|parsed| {
+                !HIDDEN.with_borrow(|hidden| hidden.contains(&parsed.origin()))
+            })
+        })
+        .take(5)
+        .map(|(title, url)| {
+            json!({
+                "title": title.trim_end_matches(" — Oxyd").chars().take(100).collect::<String>(),
+                "url": url,
+                "icon": tabs::cached_icon(&url),
+            })
+        })
+        .collect::<Vec<_>>();
+    Value::Array(recent)
+}
+
+fn home_workspaces(library: &Library) -> Value {
+    Value::Array(
+        library
+            .workspaces
+            .iter()
+            .take(3)
+            .map(|(name, (_, urls))| json!({"name": name, "count": urls.len()}))
+            .collect(),
+    )
+}
+
 pub(super) fn refresh() {
     let Some(frame) = active()
         .and_then(|v| v.browser())
@@ -262,6 +310,14 @@ pub(super) fn refresh() {
         }
         if persistent() && !prefs.blank && !prefs.hide_links {
             state["links"] = home_links();
+            state["recent"] = home_recent();
+        }
+        if persistent()
+            && !prefs.blank
+            && let Ok(library) = Library::load()
+        {
+            state["workspaces"] = home_workspaces(&library);
+            state["workspace_total"] = json!(library.workspaces.len());
         }
     } else {
         state["notice"] =
@@ -467,6 +523,9 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             session::tor_newnym()?;
             notice("Neue Tor-Identität angefordert (SIGNAL NEWNYM).".into());
         }
+        ("home", "downloads") => {
+            super::command(super::DOWNLOADS);
+        }
         ("home", "hide") if persistent() => {
             let site = url::Url::parse(get("site"))
                 .ok()
@@ -509,7 +568,9 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             super::command(super::HISTORY);
             return Ok(());
         }
-        ("workspaces", "save" | "update" | "delete" | "open") if persistent() => {
+        ("workspaces", "open") if persistent() => return open_workspace(get("name")),
+        ("home", "workspaces/open") if persistent() => return open_workspace(get("name")),
+        ("workspaces", "save" | "update" | "delete") if persistent() => {
             let mut library = Library::load()?;
             let name = get("name").trim();
             if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
@@ -521,24 +582,15 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             if op == "save" && existing.is_some() {
                 return Err(io::Error::other("Dieser Name ist bereits vergeben."));
             }
-            if op != "save" && existing.is_none() {
+            if existing.is_none() {
                 return Err(io::Error::other("Arbeitsbereich nicht mehr vorhanden."));
             }
-            match op {
-                "open" => {
-                    let Some((selected, urls)) = library.workspaces.get(name) else {
-                        return Err(io::Error::other("Arbeitsbereich nicht mehr vorhanden."));
-                    };
-                    return restore(*selected, urls.clone());
-                }
-                "delete" => {
-                    library.workspaces.remove(name);
-                }
-                _ => {
-                    let snapshot = workspace()
-                        .ok_or_else(|| io::Error::other("Keine Web-Tabs in diesem Fenster."))?;
-                    library.workspaces.insert(name.to_owned(), snapshot);
-                }
+            if op == "delete" {
+                library.workspaces.remove(name);
+            } else {
+                let snapshot = workspace()
+                    .ok_or_else(|| io::Error::other("Keine Web-Tabs in diesem Fenster."))?;
+                library.workspaces.insert(name.to_owned(), snapshot);
             }
             library.save()?;
             notice(

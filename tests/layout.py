@@ -7,19 +7,51 @@ import tempfile
 import time
 
 from desktop import (BUNDLE, Browser, all_targets, cdp_eval, cdp_request, leftover_test_processes,
-                     user32, user_tabs, wait_until)
+                     main_windows_for_pid, user32, user_tabs, wait_until)
 from offline_env import prepare_env
 
 
 def check(tmp, scale):
     env = prepare_env(tmp)
     env.update(USERPROFILE=str(tmp), TMPDIR=env['TEMP'], OXYD_PROFILE='layout')
+    library = Path(env['APPDATA']) / 'Oxyd' / 'layout.library.json'
+    library.parent.mkdir(parents=True, exist_ok=True)
+    library.write_text(json.dumps({
+        'workspaces': {
+            'A Test-Arbeitsbereich': [0, ['https://example.invalid/']],
+            'Arbeit': [0, ['https://example.invalid/']],
+            'Recherche': [0, ['https://example.invalid/']],
+            'Privat': [0, ['https://example.invalid/']],
+        },
+        'sources': [],
+    }), encoding='utf-8')
     browser = Browser(env, 'layout', extra_args=(f'--force-device-scale-factor={scale}',
                       '--disable-component-update', '--disable-background-networking'))
     try:
+        # Vor wait_ready prüfen: dessen Pause würde ein leeres Startfenster verdecken.
+        deadline = time.monotonic() + 35
+        while True:
+            assert browser.proc.poll() is None and time.monotonic() < deadline, 'Kein Startfenster'
+            first = user_tabs(browser.port)
+            try:
+                ready = len(first) == 1 and cdp_eval(first[0]['webSocketDebuggerUrl'],
+                    "document.title === 'Oxyd' && document.readyState === 'complete' && !!document.querySelector('#q')")
+            except Exception:
+                ready = False
+            if ready and main_windows_for_pid(browser.proc.pid):
+                break
+            time.sleep(0.005)
+        assert ready, 'Fenster vor der Startseite sichtbar'
         browser.wait_ready()
         home = next(t for t in user_tabs(browser.port) if t['title'] == 'Oxyd')
-        cdp_request(home['webSocketDebuggerUrl'], 'Runtime.evaluate', dict(
+        home_ws = home['webSocketDebuggerUrl']
+        assert cdp_eval(home_ws, """(() => {
+            const sidebar = document.querySelector('#focus-sidebar');
+            const main = document.querySelector('.focusmain');
+            return !!sidebar && !!main && !!document.querySelector('#workspace-list') &&
+                !!document.querySelector('#recent-list') && !!document.querySelector('#q');
+        })()"""), 'Focus-Startseite nicht vorhanden'
+        cdp_request(home_ws, 'Runtime.evaluate', dict(
             expression="document.querySelector('[data-page=settings]').click()", userGesture=True))
         manager = wait_until('Einstellungen', lambda: next((t for t in user_tabs(browser.port)
                              if t['title'] == 'Einstellungen'), None))
@@ -76,6 +108,21 @@ def check(tmp, scale):
             return !!document.querySelector('#mods-list article.active button:focus');
         })()"""), 'Mod-Fokus'
         strip = next(t for t in all_targets(browser.port) if t['title'] == 'Oxyd Tab-Leiste')
+        strip_ws = strip['webSocketDebuggerUrl']
+        cdp_eval(strip_ws, "document.querySelector('.tab .open').click()")
+        wait_until('Focus-Tab aktiv', lambda: cdp_eval(strip_ws,
+            "document.querySelector('.tab.active') === document.querySelector('.tab')"))
+        if not user32.SetWindowPos(wintypes.HWND(browser.hwnd), None, 0, 0, 620, 640, 0x16):
+            raise ctypes.WinError(ctypes.get_last_error())
+        wait_until('Focus-Fensterbreite', lambda: abs(cdp_eval(home_ws, 'innerWidth') * scale - 620) < 60)
+        assert cdp_eval(home_ws, 'document.documentElement.scrollWidth <= innerWidth')
+        assert cdp_eval(home_ws, "getComputedStyle(document.querySelector('.sidebar')).flexDirection === 'row'")
+        assert cdp_eval(strip['webSocketDebuggerUrl'], """(() => {
+            renderTabs([{id:101,title:'A',active:false},{id:102,title:'B',active:true}], false);
+            const widths = [...document.querySelectorAll('.tab')].map(tab => tab.getBoundingClientRect().width);
+            return widths.length === 2 && Math.abs(widths[0] - widths[1]) < 1 &&
+                widths[0] <= 220.5 && widths[0] >= 90;
+        })()"""), 'Tab-Breiten nicht einheitlich'
         assert cdp_eval(strip['webSocketDebuggerUrl'], """(() => {
             const row = buildRow({id:42,title:'Test',pinned:true,muted:true});
             const open = row.querySelector('.open');
@@ -93,6 +140,39 @@ def check(tmp, scale):
             render([]);
             return document.activeElement.id === 'q';
         })()"""), 'Schnellzugriff-Fokus'
+        assert cdp_eval(home_ws, """(() => {
+            const data = {persistent:true,key:'test',blank:false,cool:false,theme:'dark',
+                links:{quick:[],closed:[]},workspaces:[{name:'Oxyd entwickeln',count:2},{name:'Recherche',count:1}],
+                recent:[{title:'Beispiel',url:'https://example.com/'}]};
+            renderOxyd(data);
+            const spaces = document.querySelector('#workspace-list');
+            const recent = document.querySelector('#recent-list');
+            return spaces.children.length === 2 && spaces.textContent.includes('Oxyd entwickeln') &&
+                recent.children.length === 1 && recent.textContent.includes('Beispiel');
+        })()"""), 'Focus-Arbeitsbereiche oder Verlauf fehlen'
+        assert cdp_eval(home_ws, """(() => {
+            renderOxyd({persistent:false,key:'test',blank:false,cool:false,theme:'dark',
+                links:{quick:[],closed:[]},workspaces:[],recent:[]});
+            return [...document.querySelectorAll('#focus-sidebar [data-persistent]')]
+                .every(button => button.hidden) && !!document.querySelector('#private-space');
+        })()"""), 'Privater Focus-Modus'
+        if scale == 1.0:
+            cdp_request(home_ws, 'Page.reload', {'ignoreCache': True})
+            wait_until('Focus neu geladen', lambda: cdp_eval(home_ws,
+                "[...document.querySelectorAll('.workspace-card')].some(card => card.textContent.includes('Test-Arbeitsbereich'))"))
+            assert cdp_eval(home_ws,
+                "document.querySelectorAll('.workspace-card').length === 3 && document.getElementById('workspaces-status').textContent.includes('4 gespeichert')")
+            before = {tab['id'] for tab in user_tabs(browser.port)}
+            cdp_request(home_ws, 'Runtime.evaluate', dict(
+                expression="""[...document.querySelectorAll('.workspace-card')]
+                    .find(card => card.textContent.includes('Test-Arbeitsbereich')).click()""",
+                userGesture=True))
+            wait_until('Arbeitsbereich von Startseite geöffnet', lambda: any(
+                tab['id'] not in before for tab in user_tabs(browser.port)), timeout=20)
+            cdp_request(home_ws, 'Runtime.evaluate', dict(
+                expression="document.querySelector('.primarybtn').click()", userGesture=True))
+            wait_until('Neuer Arbeitsbereich geöffnet', lambda: any(
+                tab['title'] == 'Arbeitsbereiche' for tab in user_tabs(browser.port)), timeout=20)
         print(f'OK: {scale:.0%}, Größenwechsel, Suche, Mods, Tabs und Fokus')
     finally:
         browser.close_clean()

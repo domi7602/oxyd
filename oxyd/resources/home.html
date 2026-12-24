@@ -8,307 +8,223 @@
   :root {
     color-scheme:dark;
     --accent:#ffac77; --bright:#ffcf96; --on-accent:#331d16;
-    --text:#f5f8ff; --muted:#c0ccdf; --line:#b3caee36;
-    --surface:#202b3ef5; --tint:#19263c9e; --shadow:#050d1c42;
-    --sky:#101a2d; --haze:#314768; --dusk:#ae7c85; --glow:#ffa27680;
-    --sun:#ffe0bf; --cloud:#ffcfb4; --far:#756986; --ridge:#4a526e;
-    --rock:#293c5b; --snow:#978ba1; --slope:#253452; --mist:#5e6383;
-    --water:#8a7288; --forest:#162941; --shore:#0b182c;
-    --sun-x:81%; --sun-y:34%; --sun-scale:1;
-    --glow-x:78%; --glow-y:52%;
-    --core:var(--glow); --aura:transparent; --band:var(--dusk);
-    --halo:0 0 45px var(--glow);
-    --stars-opacity:.65;
+    --text:#f3f5f8; --muted:#97a3b6; --line:#27303d;
+    --window:#151921; --strip:#141820; --toolbar:#222731; --field:#171c25;
+    --surface:#1d2430; --surface-2:#252e3c; --hover:#303a49; --border:#394150;
+    --success:#7fc98a; --danger:#e07a7a; --shadow:#050d1c42;
+    --ambient:transparent;
   }
   :root.light {
     color-scheme:light;
     --accent:#b5481b; --bright:#ff9b54; --on-accent:white;
-    --text:#1b273b; --muted:#526179; --line:#7a92ac38;
-    --surface:#fffffffa; --tint:#ffffff85; --shadow:#334c721a;
-    --sky:#e5effb; --haze:#fff8ee; --dusk:#ffc997; --glow:#ffdf9cbd;
-    --sun:#fffce6; --cloud:#fff; --far:#e9b69f; --ridge:#baa5a9;
-    --rock:#758aa9; --snow:#fff2db; --slope:#576f91; --mist:#c4c0c6;
-    --water:#ffdfbc; --forest:#38577b; --shore:#203e5c;
+    --text:#1b273b; --muted:#637189; --line:#d5dce7;
+    --window:#f5f7fa; --strip:#e5eaf2; --toolbar:#fff; --field:#f0f3f8;
+    --surface:#fff; --surface-2:#f4f6fa; --hover:#e9eef6; --border:#dae1eb;
+    --success:#2f7d4f; --danger:#c0392b; --shadow:#31435b14;
   }
-  /* Tageszeit-Panorama: waehlt die Landschaft nach Uhrzeit (5-8/8-17/17-21/21-5).
-     Die Akzentregeln (.cool/.tor) darunter ueberschreiben weiter Glut und Duenne. */
-  :root.tod-dawn {
-    --sun-y:44%; --sun-scale:1.04; --glow-y:58%;
-    --core:color-mix(in srgb,var(--glow) 72%,transparent);
-    --aura:color-mix(in srgb,var(--bright) 20%,transparent);
-    --band:color-mix(in srgb,var(--dusk) 68%,transparent);
-    --halo:0 0 52px color-mix(in srgb,var(--bright) 55%,transparent);
-    --stars-opacity:.28;
-    --sky:#161a34; --haze:#3b3b66; --sun:#ffd7c4; --cloud:#d9b7cf;
-    --far:#6a5d86; --ridge:#4b4770; --rock:#2c3558; --snow:#b49ec2;
-    --slope:#283253; --mist:#68608a; --water:#77688f; --forest:#1a2344; --shore:#0c1530;
-  }
-  :root.light.tod-dawn {
-    --sky:#efd9e7; --haze:#fff2e7; --sun:#fff2dc; --cloud:#fff;
-    --far:#e0b7c5; --ridge:#bf9fba; --rock:#8d8cae; --snow:#fff3ef;
-    --slope:#70729a; --mist:#d4c7d7; --water:#f1d6dc; --forest:#4b5b84; --shore:#3b466c;
-  }
-  :root.tod-day {
-    --sun-y:18%; --sun-scale:.88; --glow-y:28%;
-    --core:color-mix(in srgb,var(--glow) 55%,transparent);
-    --aura:transparent;
-    --band:color-mix(in srgb,var(--dusk) 26%,transparent);
-    --halo:0 0 50px color-mix(in srgb,var(--bright) 55%,transparent);
-    --stars-opacity:0;
-    --sky:#13233c; --haze:#38557b; --sun:#fff4d2; --cloud:#cfdfef;
-    --far:#5c7696; --ridge:#405f83; --rock:#29476a; --snow:#bcd2e8;
-    --slope:#223e5e; --mist:#5c7c9e; --water:#4a7098; --forest:#15314e; --shore:#0b223b;
-  }
-  :root.light.tod-day {
-    --sky:#cfe6fb; --haze:#f6fbff; --sun:#fffbe8; --cloud:#fff;
-    --far:#b9d2ea; --ridge:#90afd0; --rock:#7395ba; --snow:#fff;
-    --slope:#5a80ad; --mist:#c7d9ea; --water:#a6cbea; --forest:#356090; --shore:#214a75;
-  }
-  :root.tod-dusk {
-    --sun-y:40%; --sun-scale:1.16; --glow-y:54%;
-    --core:var(--glow);
-    --aura:color-mix(in srgb,var(--bright) 42%,transparent);
-    --band:var(--dusk);
-    --halo:0 0 72px color-mix(in srgb,var(--bright) 78%,transparent);
-    --stars-opacity:.34;
-  }
-  :root.light.tod-dusk {
-    --sky:#f6dfd2; --haze:#fff0dc; --sun:#fff0c8; --cloud:#fff2e6;
-    --far:#e6a58f; --ridge:#c28e86; --rock:#7f8aa5; --snow:#fff0d8;
-    --slope:#5f7090; --mist:#cdbcb9; --water:#ffd4a0; --forest:#3e5676; --shore:#28415f;
-  }
-  :root.tod-night {
-    --sun-y:22%; --sun-scale:.72; --glow-y:48%;
-    --core:color-mix(in srgb,var(--glow) 45%,transparent);
-    --aura:transparent;
-    --band:color-mix(in srgb,var(--dusk) 28%,transparent);
-    --halo:0 0 30px #c9d7ff66;
-    --stars-opacity:1;
-    --sky:#070b18; --haze:#131c31; --sun:#dfe8ff; --cloud:#8798c2;
-    --far:#3a4668; --ridge:#2a3557; --rock:#1b2944; --snow:#9db2d9;
-    --slope:#17233e; --mist:#44547b; --water:#2c4169; --forest:#0c1930; --shore:#050d1a;
-  }
-  :root.light.tod-night {
-    --sky:#cddcf1; --haze:#eef4fc; --sun:#fbfdff; --cloud:#fff;
-    --far:#b4c6de; --ridge:#8fa8c6; --rock:#7189aa; --snow:#f4f8ff;
-    --slope:#58749b; --mist:#c4d2e3; --water:#a9c2de; --forest:#355577; --shore:#223f61;
-    --halo:0 0 34px #7f9bd066;
-  }
-  :root.cool { --accent:#92caff; --bright:#caf0ff; --on-accent:#102942; --dusk:#627fae; --glow:#b0d7ff70 }
-  :root.light.cool { --accent:#1769ad; --bright:#6dcaff; --on-accent:white; --haze:#f3fbff;
-    --dusk:#b8dafa; --glow:#ffefcf99; --far:#aac4dd; --ridge:#90adca; --water:#d3eaf8 }
-  :root.tor { --accent:#c8abff; --bright:#ecdfff; --on-accent:#291b43; --dusk:#9467ac; --glow:#d6b7ff80 }
-  :root.light.tor { --accent:#6b3fa0; --bright:#cf95ff; --on-accent:white; --haze:#fffaff; --dusk:#e4c4fa }
+  :root[data-tod="dawn"] { --ambient:#ffac7714 }
+  :root[data-tod="day"] { --ambient:#7fc98a0d }
+  :root[data-tod="dusk"] { --ambient:#ffac7718 }
+  :root[data-tod="night"] { --ambient:#88aacc12 }
+  :root.cool { --accent:#92caff; --bright:#caf0ff; --on-accent:#102942 }
+  :root.light.cool { --accent:#1769ad; --bright:#6dcaff; --on-accent:white }
+  :root.tor { --accent:#c8abff; --bright:#ecdfff; --on-accent:#291b43 }
+  :root.light.tor { --accent:#6b3fa0; --bright:#cf95ff; --on-accent:white }
   * { box-sizing:border-box }
+  [hidden], .blank .sidebar, .blank .focusmain { display:none !important }
   ::selection { color:var(--on-accent); background:var(--accent) }
-  [hidden], .blank main, .blank #horizon, .blank #stars, .light #stars { display:none !important }
   body {
-    margin:0; position:relative; min-height:100dvh; display:grid; place-items:center;
-    grid-template-columns:minmax(0,1fr); padding:5vh 20px 24vh;
-    color:var(--text); font:14px/1.45 system-ui; background:linear-gradient(var(--sky),var(--haze) 78%);
+    margin:0; min-height:100dvh; color:var(--text); background:var(--window);
+    font:14px/1.45 system-ui; -webkit-font-smoothing:antialiased;
   }
-  .blank body { padding:0; background:var(--sky) }
-  #gear { position:fixed; top:16px; right:16px; z-index:2; width:36px; height:36px; padding:0;
-    display:grid; place-items:center; border-radius:10px; border:1px solid var(--line);
-    background:var(--tint); color:var(--muted); cursor:pointer; backdrop-filter:blur(8px) }
-  #gear:hover { color:var(--accent); border-color:var(--accent) }
-  #gear svg { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round }
-  #horizon, #stars { position:absolute; inset:auto 0 0; width:100%; pointer-events:none; overflow:hidden }
-  #stars { top:0; height:66%; fill:white; opacity:var(--stars-opacity,.65); mask-image:linear-gradient(black,transparent) }
-  #horizon {
-    height:min(52vh, max(180px, 34vw), 550px);
-    background:
-      radial-gradient(ellipse 62% 92% at var(--glow-x) var(--glow-y),var(--aura),transparent 78%),
-      radial-gradient(ellipse 44% 68% at var(--glow-x) var(--glow-y),var(--core),transparent 76%),
-      linear-gradient(transparent,var(--band) 80%);
-  }
-  #horizon::before { content:""; position:absolute; left:var(--sun-x); top:var(--sun-y);
-    transform:translate(-50%,-50%) scale(var(--sun-scale,1));
-    width:clamp(38px,min(7vw,12vh),108px); aspect-ratio:1; border-radius:50%;
-    background:var(--sun); box-shadow:var(--halo,0 0 45px var(--glow)) }
-  #horizon svg { position:absolute; inset:0; width:100%; height:100% }
-  main { position:relative; width:min(660px,100%); text-align:center }
-  main svg { width:20px; height:20px; flex:none; fill:none; stroke:currentColor;
-    stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round }
-  h1 { display:flex; justify-content:center; align-items:center; gap:13px;
-    font:700 clamp(42px,5vw,56px)/1 system-ui; letter-spacing:-.055em; margin:0 0 32px }
-  h1 svg { width:1.05em; height:1.05em; stroke:none; color:var(--accent); filter:drop-shadow(0 3px 6px var(--shadow)) }
-  button, a { cursor:pointer; color:inherit; font:inherit; text-decoration:none }
-  button { border:none; padding:0; display:grid; place-items:center }
+  button, input { font:inherit }
+  button, a { color:inherit; cursor:pointer }
+  button { border:0; padding:0; background:none }
+  a { text-decoration:none }
   :focus-visible:not(input) { outline:2px solid var(--accent); outline-offset:3px }
-  form { display:flex; align-items:center; gap:14px; padding:8px 9px 8px 22px;
-    background:var(--surface); border:1px solid var(--line); border-radius:34px;
-    box-shadow:0 3px 7px var(--shadow),0 14px 36px var(--shadow); color:var(--muted) }
-  form:focus-within { border-color:var(--accent);
-    box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 15%,transparent),0 12px 36px var(--shadow) }
-  form > svg { width:22px; height:22px }
-  form:focus-within > svg { color:var(--accent) }
-  input { flex:1; min-width:0; padding:0; border:none; background:none; outline:none;
-    color:var(--text); font:16px system-ui; caret-color:var(--accent) }
-  input::placeholder { color:var(--muted); opacity:1 }
-  kbd { border:1px solid var(--line); border-radius:6px; padding:2px 8px; font:13px system-ui }
+  .icon { width:18px; height:18px; fill:none; stroke:currentColor; stroke-width:1.8; stroke-linecap:round; stroke-linejoin:round; flex:none }
+  .icon.sm { width:15px; height:15px }
+  .focus { min-height:100dvh; display:grid; grid-template-columns:236px minmax(0,1fr) }
+  .sidebar {
+    background:var(--strip); border-right:1px solid var(--border); padding:18px 12px;
+    display:flex; flex-direction:column; gap:4px; min-width:0;
+  }
+  .sidebrand { display:flex; align-items:center; gap:9px; padding:0 8px 18px; font-weight:750; letter-spacing:-.03em; font-size:18px }
+  .sidebrand svg { width:25px; height:25px; color:var(--accent); fill:none; stroke:currentColor; stroke-width:9; stroke-linejoin:round }
+  .sidebar nav { display:flex; flex-direction:column; gap:4px; min-width:0 }
+  .sideitem {
+    display:flex; align-items:center; gap:10px; width:100%; border-radius:9px;
+    color:var(--muted); padding:9px 10px; text-align:left; font-weight:550;
+  }
+  .sideitem:hover { background:var(--hover); color:var(--text) }
+  .sideitem.active { background:color-mix(in srgb,var(--accent) 13%,transparent); color:var(--accent) }
+  .sideitem .count { margin-left:auto; color:var(--muted); font-size:10px }
+  .sidespace { flex:1 }
+  .profile { display:flex; align-items:center; gap:9px; padding:10px 8px 2px; border-top:1px solid var(--border) }
+  .avatar { width:28px; height:28px; border-radius:9px; background:linear-gradient(135deg,var(--accent),var(--bright)); display:grid; place-items:center; color:var(--on-accent); font-weight:800 }
+  .profile .meta { flex:1; min-width:0 }
+  .profile strong { display:block; font-size:12px }
+  .profile small { display:block; color:var(--muted); font-size:10px }
+  #gear { width:30px; height:30px; display:grid; place-items:center; border-radius:8px; color:var(--muted) }
+  #gear:hover { background:var(--hover); color:var(--accent) }
+  .focusmain {
+    min-width:0; padding:clamp(24px,4vw,46px); overflow:auto;
+    background:radial-gradient(circle at 85% 0%,var(--ambient),transparent 38%),var(--window);
+  }
+  .wallpaper .focusmain { background-color:color-mix(in srgb,var(--window) 90%,transparent); backdrop-filter:blur(8px) }
+  .focushead { display:flex; align-items:flex-start; justify-content:space-between; gap:20px; margin-bottom:26px }
+  .eyebrow { color:var(--accent); font-size:11px; font-weight:750; text-transform:uppercase; letter-spacing:.14em }
+  .focushead h2 { margin:7px 0 0; font-size:clamp(25px,3vw,36px); letter-spacing:-.045em; line-height:1.1 }
+  .focushead p { color:var(--muted); margin:8px 0 0 }
+  .primarybtn {
+    display:flex; align-items:center; gap:7px; border-radius:11px; padding:10px 14px;
+    background:var(--accent); color:var(--on-accent); font-weight:750; white-space:nowrap;
+  }
+  .primarybtn:hover { filter:brightness(1.06) }
+  .focussearch {
+    height:46px; display:flex; align-items:center; gap:11px; padding:0 14px; border-radius:13px;
+    background:var(--field); border:1px solid var(--border); margin-bottom:18px; color:var(--muted);
+  }
+  .focussearch:focus-within { border-color:var(--accent); box-shadow:0 0 0 3px color-mix(in srgb,var(--accent) 12%,transparent) }
+  .focussearch input { flex:1; min-width:0; border:0; outline:0; background:transparent; color:var(--text); font-size:15px }
+  .focussearch input::placeholder { color:var(--muted); opacity:1 }
+  kbd { border:1px solid var(--border); background:color-mix(in srgb,var(--surface) 75%,transparent); color:var(--muted); padding:2px 6px; border-radius:6px; font:11px system-ui }
   input:focus + kbd, input:not(:placeholder-shown) + kbd { display:none }
-  form button { flex:none; width:42px; height:42px; background:var(--accent); color:var(--on-accent); border-radius:50% }
-  form button:hover { filter:brightness(1.1) }
-  #mode { display:inline-flex; align-items:center; gap:7px; color:var(--text); margin-top:24px; font-weight:550 }
+  .submit { width:34px; height:34px; display:grid; place-items:center; border-radius:10px; background:var(--accent); color:var(--on-accent) }
+  #mode { display:inline-flex; align-items:center; gap:7px; margin:0 0 18px; color:var(--muted); font-size:12px }
   #mode svg { color:var(--accent) }
-  nav { display:flex; justify-content:center; flex-wrap:wrap; gap:10px; margin-top:24px }
-  nav button { display:flex; gap:8px; padding:9px 15px; border-radius:22px;
-    background:var(--tint); border:1px solid var(--line); font:500 13px system-ui }
-  nav svg { width:17px; height:17px; color:var(--accent) }
-  nav button:hover, #quick a:hover b { background:var(--surface); box-shadow:0 4px 12px var(--shadow) }
-  #quick { display:flex; flex-wrap:wrap; justify-content:center; margin-top:26px }
-  #quick > div { position:relative; width:calc(100% / 6) }
-  #quick a { display:block; padding:6px 3px; border-radius:12px }
-  #quick b { display:grid; place-items:center; width:48px; height:48px; margin:0 auto 9px;
-    background:var(--surface); border:1px solid var(--line); border-radius:16px; font-size:19px;
-    color:var(--accent); box-shadow:0 2px 6px var(--shadow) }
-  #quick img { width:24px; height:24px; object-fit:contain }
-  a span { display:block; text-overflow:ellipsis; overflow:hidden; white-space:nowrap; font:500 13px system-ui }
-  #quick button { width:23px; height:23px; font-size:16px; position:absolute; left:calc(50% + 13px); top:0;
-    background:var(--surface); color:var(--muted); border-radius:50%; box-shadow:0 1px 5px var(--shadow); opacity:0 }
-  #quick > div:is(:hover,:focus-within) button { opacity:1 }
-  #quick button:hover { color:var(--accent) }
+  #quick { display:flex; flex-wrap:wrap; gap:7px; margin:0 0 26px }
+  #quick > div { position:relative }
+  #quick a { display:flex; align-items:center; gap:7px; padding:7px 10px; border-radius:10px; background:var(--surface); border:1px solid var(--border); font-size:11px }
+  #quick a:hover { background:var(--surface-2); border-color:color-mix(in srgb,var(--accent) 45%,var(--border)) }
+  #quick b { width:18px; height:18px; display:grid; place-items:center; border-radius:5px; background:var(--field); color:var(--accent); font-size:10px }
+  #quick img { width:14px; height:14px; object-fit:contain }
+  #quick button { position:absolute; right:-5px; top:-5px; width:19px; height:19px; display:grid; place-items:center; border-radius:50%; background:var(--surface-2); border:1px solid var(--border); color:var(--muted); opacity:0; font-size:13px }
+  #quick > div:hover button, #quick > div:focus-within button { opacity:1 }
   @media (hover:none) { #quick button { opacity:1 } }
-  body:has(#recent:not([hidden])) { padding-block:4vh 10vh }
-  #recent { max-width:600px; margin:24px auto 0; padding:14px 10px 10px; text-align:left; background:var(--surface);
-    border:1px solid var(--line); border-radius:18px; box-shadow:0 5px 20px var(--shadow) }
-  h2 { font-size:14px; font-weight:600; margin:0 10px 6px }
-  #closed a { display:flex; align-items:center; gap:10px; padding:7px 10px; border-radius:8px; color:var(--muted) }
-  #closed a:hover { background:color-mix(in srgb,var(--accent) 9%,transparent); color:var(--text) }
-  #closed svg { width:16px; height:16px }
-  #closed a:hover svg { color:var(--accent) }
-  @media (max-width:1070px), (max-height:590px) {
-    body:has(#quick:not([hidden])) #horizon { height:min(34vh,28vw) }
-    body:has(#recent:not([hidden])) #horizon { height:min(22vh,22vw) }
-    body:has(#recent:not([hidden])) { padding-bottom:16vh }
+  .sectiontitle { display:flex; align-items:center; justify-content:space-between; margin:0 0 12px }
+  .sectiontitle h3 { margin:0; font-size:13px; letter-spacing:-.01em }
+  .sectiontitle span { color:var(--muted); font-size:11px }
+  .workspacegrid { display:grid; grid-template-columns:1.35fr 1fr; gap:12px; margin-bottom:28px }
+  .workspace-card {
+    min-height:122px; display:flex; flex-direction:column; align-items:flex-start; gap:10px;
+    padding:16px; border-radius:14px; border:1px solid var(--border); background:var(--surface); text-align:left;
   }
-  @media (max-width:620px) {
-    body { padding:28px 16px 120px }
-    #quick > div { width:calc(100% / 3) }
-    kbd { display:none }
-    form { gap:9px; padding-left:15px }
-    input { font-size:14px }
-    nav { gap:4px }
-    nav button { flex:1; flex-direction:column; padding:9px 3px; border-radius:14px; font-size:12px }
-    nav button:only-child { flex:none; flex-direction:row; padding-inline:14px; border-radius:22px }
-    #horizon { height:160px }
+  .workspace-card:hover { border-color:color-mix(in srgb,var(--accent) 55%,var(--border)); background:var(--surface-2) }
+  .workspace-card.featured { grid-row:span 2; min-height:256px; justify-content:flex-end }
+  .workspace-card .dot { width:9px; height:9px; border-radius:50%; background:var(--accent); box-shadow:0 0 0 4px color-mix(in srgb,var(--accent) 14%,transparent) }
+  .workspace-card:nth-child(2) .dot { background:var(--success); box-shadow:0 0 0 4px color-mix(in srgb,var(--success) 16%,transparent) }
+  .workspace-card:nth-child(3) .dot { background:#88aacc; box-shadow:0 0 0 4px #88aacc22 }
+  .workspace-card strong { font-size:13px }
+  .workspace-card small { color:var(--muted); font-size:11px; line-height:1.45 }
+  .workspace-card.empty { grid-column:1 / -1; min-height:110px; justify-content:center; border-style:dashed }
+  .recentlist { display:grid; gap:7px }
+  .recentrow { display:flex; align-items:center; gap:11px; padding:10px 12px; border-radius:11px; background:var(--surface); border:1px solid transparent }
+  .recentrow:hover { border-color:var(--border); background:var(--surface-2) }
+  .fav { width:26px; height:26px; display:grid; place-items:center; border-radius:8px; background:var(--field); color:var(--accent); font-weight:800; flex:none }
+  .fav img { width:16px; height:16px; object-fit:contain }
+  .recentrow .meta { flex:1; min-width:0 }
+  .recentrow strong { display:block; font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .recentrow small { color:var(--muted); font-size:10px }
+  .recentrow time { color:var(--muted); font-size:10px }
+  .emptyrow { padding:16px; border:1px dashed var(--border); border-radius:12px; color:var(--muted); font-size:12px }
+  #closed-section { margin-top:24px }
+  #closed { display:flex; flex-wrap:wrap; gap:7px }
+  #closed a { display:flex; align-items:center; gap:7px; padding:7px 10px; border-radius:9px; background:var(--surface); border:1px solid var(--border); color:var(--muted); font-size:11px }
+  #closed a:hover { color:var(--text); border-color:color-mix(in srgb,var(--accent) 45%,var(--border)) }
+  #closed svg { width:14px; height:14px }
+  @media (max-width:780px) {
+    .focus { grid-template-columns:1fr }
+    .sidebar { flex-direction:row; overflow-x:auto; border-right:0; border-bottom:1px solid var(--border); padding:8px; gap:4px }
+    .sidebrand, .sidespace, .profile { display:none }
+    .sidebar nav { flex:1; flex-direction:row; overflow-x:auto }
+    .sideitem { width:auto; flex:0 0 auto; white-space:nowrap; padding:8px 10px }
+    .sideitem .count { margin-left:4px }
+    .focusmain { padding:20px }
+    .focushead { flex-direction:column; align-items:flex-start }
+    .workspacegrid { grid-template-columns:1fr }
+    .workspace-card.featured { grid-row:auto; min-height:150px }
   }
-  @media (max-height:420px) {
-    h1 { font-size:34px; margin-bottom:18px }
-    body { padding-block:22px 65px }
-    #horizon { height:min(44vh,28vw) }
-  }
-  @media (prefers-reduced-motion:no-preference) {
-    form, button, #quick b { transition:box-shadow .18s, background-color .18s, border-color .18s, transform .18s }
-    nav button:hover, #quick a:hover b { transform:translateY(-2px) }
-  }
-  @media (forced-colors:active) { #horizon, #stars { display:none } }
 </style>
-<svg id="stars" aria-hidden="true">
-  <pattern id="starscape" width="367" height="213" patternUnits="userSpaceOnUse">
-    <circle cx="42" cy="61" r="1"/><circle cx="215" cy="41" r=".7"/><circle cx="338" cy="151" r=".8"/>
-    <circle cx="147" cy="131" r="1.2"/><circle cx="64" cy="184" r=".9"/><circle cx="291" cy="97" r="1"/>
-    <path d="M92 28h1m63 10h1m97 131h1M11 108h1m171-30h1m158-44h1" stroke="white"/>
-  </pattern>
-  <rect width="100%" height="100%" fill="url(#starscape)"/>
+</head>
+<body>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="m3 11 9-8 9 8"/><path d="M5 10v10h14V10"/></symbol>
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+  <symbol id="i-book" viewBox="0 0 24 24"><path d="M4 4h6a3 3 0 0 1 3 3v14a4 4 0 0 0-3-2H4Z"/><path d="M20 4h-4a3 3 0 0 0-3 3v14a4 4 0 0 1 3-2h4Z"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-4-4 4 4 4-4"/><path d="M4 17v3h16v-3"/></symbol>
+  <symbol id="i-palette" viewBox="0 0 24 24"><path d="M12 3a9 9 0 1 0 0 18h1a2 2 0 0 0 1-3.7 1.5 1.5 0 0 1 1-2.8H18a3 3 0 0 0 3-3A9 9 0 0 0 12 3Z"/><circle cx="7.5" cy="11" r=".8"/><circle cx="10" cy="7.5" r=".8"/><circle cx="15" cy="7.5" r=".8"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19 12a7 7 0 0 0-.1-1l2-1.5-2-3.4-2.3 1a7 7 0 0 0-1.7-1L14.5 3h-4l-.4 2.6a7 7 0 0 0-1.7 1l-2.3-1-2 3.4L6 11a7 7 0 0 0 0 2l-2 1.5 2 3.4 2.3-1a7 7 0 0 0 1.7 1l.4 2.6h4l.4-2.6a7 7 0 0 0 1.7-1l2.3 1 2-3.4-2-1.5a7 7 0 0 0 .1-1Z"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M5 12h14m-5-5 5 5-5 5"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7M12 7v5l3 2"/></symbol>
 </svg>
-<div id="horizon" aria-hidden="true">
-  <svg viewBox="0 0 1440 380" preserveAspectRatio="none">
-    <defs>
-      <linearGradient id="stone" x2="0" y2="1">
-        <stop stop-color="var(--rock)"/><stop offset="1" stop-color="var(--mist)"/>
-      </linearGradient>
-      <linearGradient id="valley" x2="0" y2="1">
-        <stop stop-color="var(--slope)"/><stop offset="1" stop-color="var(--rock)"/>
-      </linearGradient>
-      <linearGradient id="lake" x2="0" y2="1">
-        <stop stop-color="var(--water)"/><stop offset="1" stop-color="var(--rock)"/>
-      </linearGradient>
-      <path id="pine" d="M-1 9-1-2-6 0-3-5-9-3-4-10-9-8-4-16-7-15-3-21-5-20-2-27-4-26 0-40 4-25 2-27 6-18 3-20 8-12 4-14 10-7 5-9 10-2 2-5 6 0 1-2 1 9Z"/>
-      <g id="pines">
-        <use href="#pine" transform="translate(0 2) scale(.8)"/>
-        <use href="#pine" transform="translate(10 4) scale(.52)"/>
-        <use href="#pine" transform="translate(20 6) scale(1.2)"/>
-        <use href="#pine" transform="translate(34 8) scale(.7)"/>
-        <use href="#pine" transform="translate(43 10) scale(.38)"/>
-        <use href="#pine" transform="translate(53 11) scale(.95)"/>
-        <use href="#pine" transform="translate(64 12) scale(.55)"/>
-      </g>
-    </defs>
-    <!-- Lichtbänder und Zugvögel -->
-    <g fill="var(--cloud)" opacity=".34">
-      <path d="M0 56 113 68 257 74 64 72 0 67ZM13 82l96 8 68 1-129-1Z"/>
-      <path d="M876 146l140-8 39-5 80 1-75 4-24 4Zm143 7 172-10-79 9ZM1440 44l-107 21-168 19 191-11 84-10ZM1440 90l-240 16 188-4Z"/>
-    </g>
-    <path d="M280 71q9 0 14 6 3-8 13-10M331 47q6 0 10 5 3-6 10-7M310 85q5 1 7 4 2-5 7-6M369 67q4 0 7 3 2-4 6-5"
-      transform="translate(-124 -30)" fill="none" stroke="var(--rock)" stroke-width="2" stroke-linecap="round"/>
-    <!-- Gestaffelte Grate im Gegenlicht -->
-    <path fill="var(--far)" d="M0 206 309 139 351 166 383 169 431 196 451 195 482 205 532 186 552 190 599 210 622 211 663 229 706 216 730 219 768 209 785 211 840 188 856 188 880 177 914 191 954 186 994 166 1021 170 1052 189 1112 164 1126 167 1188 145 1440 151V303H0Z"/>
-    <path fill="var(--ridge)" d="M0 200 310 165 368 195 398 190 425 199 442 200 503 221 571 213 600 227 619 228 662 244 689 239 734 245 781 231 814 234 849 211 858 213 894 195 933 212 965 208 978 212 1016 203 1074 171 1087 178 1138 159 1201 175 1260 141 1440 135V306H0Z"/>
-    <path fill="url(#stone)" d="M0 117 44 131 65 126 86 137 123 119 144 116 166 95 179 100 199 79 214 92 227 96 246 119 264 122 281 142 300 135 328 156 336 156 365 176 387 185 405 206 454 218 470 228 523 245 553 243 626 263 702 274 758 263 815 265 904 238 931 239 989 225 1018 211 1052 208 1078 187 1122 197 1164 181 1197 155 1216 153 1268 108 1290 121 1306 119 1336 140 1385 96 1404 99 1440 67V311H0Z"/>
-    <path fill="var(--snow)" opacity=".9" d="m199 79 15 13 13 4 19 23 18 3 17 20-30-13 9 12-36-24-11 3 4-10-15-10-23 27 9-22-25 17 16-22Zm101 56 28 21h8l29 20-47-15-7-11-8 6Zm968-27-19 30-10 3-17 19-1-4-32 19 8-20 19-2Zm117-12-27 39-22 5Zm19 3 36-32v20l-18 1-35 33Z"/>
-    <path fill="var(--rock)" opacity=".58" d="m0 117 44 14 21-5 21 11 37-18 21-3 22-21-24 39-16 4-27 47L0 170Zm199-38-21 62-29 17-28 35 50-30 47-24-27 6 9-26Zm1069 29 22 13 16-2 30 21-22 11-27-9 13 22-24-17Z"/>
-    <path fill="url(#valley)" d="M0 156 53 168 81 165 141 186 192 172 214 177 263 158 306 182 352 199 383 224 422 233 445 248 522 260 590 282 693 294H0ZM1440 111 1406 131 1375 137 1310 173 1280 181 1245 205 1205 210 1156 232 1132 229 1100 239 1037 244 986 262 940 265 905 275 842 282 747 297H1440Z"/>
-    <!-- See und bewaldete Ufer -->
-    <path fill="url(#lake)" d="M0 294H1440V380H0Z"/>
-    <path fill="var(--sun)" opacity=".45" d="m492 298 426-1-101 3Zm193 7 136-1 75 3Zm98 9 181-1-44 3Zm-190 7 94-1 37 2Zm135 6 95-1 28 2Zm77 12 168-2-92 4Zm-204 5 123-1 27 2Zm68 16 170-2-57 3Z"/>
-    <g fill="var(--forest)">
-      <path d="M0 181Q67 201 104 222T209 244L283 265 379 272 433 288 542 296 613 306H0ZM1440 169 1378 182 1313 217 1247 230 1170 260 1134 264 1108 278 1017 292 973 304 916 312H1440Z"/>
-      <use href="#pines" transform="translate(104 227) scale(.54)"/>
-      <use href="#pines" transform="translate(140 241) scale(.63)"/>
-      <use href="#pines" transform="translate(185 246) scale(.42)"/>
-      <use href="#pines" transform="translate(1240 241) scale(-.53 .53)"/>
-      <use href="#pines" transform="translate(1209 253) scale(-.4 .4)"/>
-    </g>
-    <g fill="var(--shore)">
-      <path d="M0 220 89 245 162 288 203 300 268 310 343 333 446 341 520 360 673 380H0ZM1440 218 1368 242 1313 285 1240 299 1174 330 1114 335 1012 359 960 362 889 380H1440Z"/>
-      <use href="#pines" transform="translate(-13 237) scale(1.8)"/>
-      <use href="#pines" transform="translate(70 258) scale(1.36)"/>
-      <use href="#pines" transform="translate(155 292) scale(.95)"/>
-      <use href="#pines" transform="translate(222 307) scale(.68)"/>
-      <use href="#pines" transform="translate(268 318) scale(.46)"/>
-      <use href="#pines" transform="translate(1460 240) scale(-2 2)"/>
-      <use href="#pines" transform="translate(1370 264) scale(-1.28 1.28)"/>
-      <use href="#pines" transform="translate(1307 291) scale(-.9 .9)"/>
-      <use href="#pines" transform="translate(1252 310) scale(-.72 .72)"/>
-      <use href="#pines" transform="translate(1213 324) scale(-.52 .52)"/>
-    </g>
-  </svg>
+
+<div class="focus">
+  <aside id="focus-sidebar" class="sidebar">
+    <div class="sidebrand">
+      <svg viewBox="10 10 108 108" aria-hidden="true"><path d="M64 19 109 64 64 109 19 64Z"/><path d="M64 39 89 64 64 89 39 64Z" fill="currentColor" stroke="none"/></svg>
+      Oxyd
+    </div>
+    <nav aria-label="Oxyd">
+      <button class="sideitem active" data-page="home"><svg class="icon"><use href="#i-home"/></svg>Start</button>
+      <button class="sideitem" data-page="workspaces" data-persistent><svg class="icon"><use href="#i-grid"/></svg>Arbeitsbereiche<span id="workspace-count" class="count"></span></button>
+      <button class="sideitem" data-page="research" data-persistent><svg class="icon"><use href="#i-book"/></svg>Recherche</button>
+      <button class="sideitem" data-action="downloads" data-persistent><svg class="icon"><use href="#i-download"/></svg>Downloads</button>
+      <button class="sideitem" data-page="mods" data-persistent><svg class="icon"><use href="#i-palette"/></svg>Mods</button>
+      <button class="sideitem" data-page="settings"><svg class="icon"><use href="#i-settings"/></svg>Einstellungen</button>
+    </nav>
+    <div class="sidespace"></div>
+    <div class="profile">
+      <div class="avatar">O</div>
+      <div class="meta"><strong>Lokales Profil</strong><small id="profile-mode">Ohne Cloud-Konto</small></div>
+      <button id="gear" hidden aria-label="Anpassen" title="Hintergrund &amp; Mods anpassen"><svg class="icon"><use href="#i-palette"/></svg></button>
+    </div>
+  </aside>
+
+  <main class="focusmain">
+    <header class="focushead">
+      <div>
+        <div class="eyebrow" id="greeting">Guten Morgen</div>
+        <h2>Woran arbeitest du?</h2>
+        <p>Alles Wichtige an einem Ort. Ohne Ablenkung.</p>
+      </div>
+      <button class="primarybtn" data-page="workspaces" data-persistent><svg class="icon sm"><use href="#i-plus"/></svg>Neuer Arbeitsbereich</button>
+    </header>
+
+    <form class="focussearch" autocomplete="off" role="search">
+      <svg class="icon"><use href="#i-search"/></svg>
+      <input id="q" aria-label="Suche oder Adresse" aria-keyshortcuts="/" placeholder="Adresse, Suche oder Befehl …" spellcheck="false">
+      <kbd aria-hidden="true">/</kbd>
+      <button class="submit" aria-label="Öffnen"><svg class="icon"><use href="#i-arrow"/></svg></button>
+    </form>
+
+    <div id="mode" hidden>
+      <svg class="icon sm"><use href="#i-lock"/></svg>
+      <span></span>
+    </div>
+
+    <div id="quick" aria-label="Schnellzugriff" hidden></div>
+
+    <section aria-labelledby="workspaces-title">
+      <div class="sectiontitle"><h3 id="workspaces-title">Arbeitsbereiche</h3><span id="workspaces-status">Lokal gespeichert</span></div>
+      <div id="workspace-list" class="workspacegrid"></div>
+    </section>
+
+    <section aria-labelledby="recent-title">
+      <div class="sectiontitle"><h3 id="recent-title">Zuletzt geöffnet</h3><span>Aus deinem Verlauf</span></div>
+      <div id="recent-list" class="recentlist"></div>
+    </section>
+
+    <section id="closed-section" hidden>
+      <div class="sectiontitle"><h3>Geschlossene Tabs</h3><span>Diese Sitzung</span></div>
+      <div id="closed"></div>
+    </section>
+  </main>
 </div>
-<button id="gear" hidden aria-label="Anpassen" title="Hintergrund &amp; Mods anpassen"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.604.852.997 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg></button>
-<main>
-<h1>
-  <svg viewBox="10 10 108 108" aria-hidden="true">
-    <linearGradient id="copper" x2=".35" y2="1">
-      <stop stop-color="var(--bright)"/><stop offset="1" stop-color="currentColor"/>
-    </linearGradient>
-    <path d="M64 19 109 64 64 109 19 64Z" stroke="url(#copper)" stroke-width="10"/>
-    <path d="M64 39 89 64 64 89 39 64Z" fill="url(#copper)"/>
-  </svg>
-  Oxyd
-</h1>
-<form autocomplete="off" role="search">
-  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="7"/><path d="m16 16 5 5"/></svg>
-  <input id="q" aria-label="Suche oder Adresse" aria-keyshortcuts="/" placeholder="Suchen oder Adresse eingeben" spellcheck="false">
-  <kbd aria-hidden="true">/</kbd>
-  <button aria-label="Öffnen"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 12h14m-6-6 6 6-6 6"/></svg></button>
-</form>
-<div id="mode" hidden>
-  <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3"/><path d="M8 10V7a4 4 0 0 1 8 0v3M12 14v3"/></svg>
-  <span></span>
-</div>
-<div id="quick" aria-label="Schnellzugriff" hidden></div>
-<nav aria-label="Oxyd" hidden>
-  <button data-page="workspaces"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="15" rx="3"/><path d="M7 3h10M3 11h18M10 11v10"/></svg>Arbeitsbereiche</button>
-  <button data-page="research"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v15q5-2 10 1 5-3 10-1V5q-5-2-10 1v15"/></svg>Recherche</button>
-  <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m5 0h8M3 18h10m5 0h3"/><circle cx="10.5" cy="6" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></svg>Einstellungen</button>
-</nav>
-<section id="recent" hidden>
-  <h2>Zuletzt geschlossen</h2>
-  <div id="closed"></div>
-</section>
-</main>
+
 <script>
   const input = document.getElementById('q');
   const flags = new URLSearchParams(location.hash.slice(1));
@@ -320,10 +236,10 @@
   function applyTimeOfDay(preference) {
     todPreference = todPhases.includes(preference) ? preference : 'auto';
     const phase = todPreference === 'auto' ? todForHour(new Date().getHours()) : todPreference;
-    for (const name of todPhases)
-      document.documentElement.classList.toggle('tod-' + name, name === phase);
     document.documentElement.dataset.tod = phase;
-    return phase;
+    const hour = new Date().getHours();
+    document.getElementById('greeting').textContent = hour < 11 ? 'Guten Morgen'
+      : hour < 18 ? 'Guten Tag' : 'Guten Abend';
   }
   let searchBase = flags.get('search_base') || (flags.has('google')
     ? 'https://www.google.com/search?q='
@@ -331,16 +247,18 @@
   function applyPreferences(prefs) {
     const light = prefs.theme === 'light';
     if (prefs.search_base) searchBase = prefs.search_base;
-    document.documentElement.classList.toggle('light', light);
-    document.documentElement.classList.toggle('dark', !light);
-    document.documentElement.classList.toggle('tor', flags.has('tor'));
-    document.documentElement.classList.toggle('cool', prefs.cool);
-    document.documentElement.classList.toggle('blank', prefs.blank);
+    const root = document.documentElement;
+    root.classList.toggle('light', light);
+    root.classList.toggle('dark', !light);
+    root.classList.toggle('tor', flags.has('tor'));
+    root.classList.toggle('cool', prefs.cool);
+    root.classList.toggle('blank', prefs.blank);
     applyTimeOfDay(prefs.tod);
     const mode = document.getElementById('mode');
     mode.hidden = !flags.has('private');
     mode.querySelector('span').textContent = flags.has('tor') ? 'Privates Fenster mit Tor' : 'Privates Fenster';
-    const root = document.documentElement;
+    document.getElementById('profile-mode').textContent = flags.has('private')
+      ? (flags.has('tor') ? 'Privat · Tor' : 'Temporäres Profil') : 'Ohne Cloud-Konto';
     if (prefs.mod_theme) {
       root.style.setProperty('--accent', prefs.mod_theme.accent);
       root.style.setProperty('--bright', prefs.mod_theme.bright);
@@ -351,44 +269,45 @@
       root.style.removeProperty('--on-accent');
     }
     const wp = prefs.mod_wallpaper;
-    const horizon = document.getElementById('horizon');
-    const stars = document.getElementById('stars');
+    document.body.classList.toggle('wallpaper', !!wp && !prefs.blank);
     if (wp && !prefs.blank) {
-      if (horizon) horizon.hidden = true;
-      if (stars) stars.setAttribute('hidden', '');
-      if (wp.image) {
-        document.body.style.background = `${wp.color || 'var(--sky)'} url(${wp.image}) center/cover no-repeat fixed`;
-      } else if (wp.gradient) {
-        document.body.style.background = wp.gradient;
-      } else if (wp.color) {
-        document.body.style.background = wp.color;
-      }
+      if (wp.image) document.body.style.background = `${wp.color || 'var(--window)'} url(${wp.image}) center/cover no-repeat fixed`;
+      else if (wp.gradient) document.body.style.background = wp.gradient;
+      else if (wp.color) document.body.style.background = wp.color;
       if (wp.text_color) root.style.setProperty('--text', wp.text_color);
       else root.style.removeProperty('--text');
     } else {
-      if (horizon) horizon.hidden = false;
-      if (stars) stars.removeAttribute('hidden');
       document.body.style.background = '';
       root.style.removeProperty('--text');
     }
   }
+  function iconFor(item, fallback) {
+    const icon = document.createElement('b');
+    if (item.icon) {
+      const img = document.createElement('img');
+      img.src = item.icon;
+      img.alt = '';
+      icon.append(img);
+    } else icon.textContent = fallback;
+    icon.setAttribute('aria-hidden', 'true');
+    return icon;
+  }
   window.renderOxyd = state => {
     applyPreferences(state);
     const gear = document.getElementById('gear');
-    if (gear) {
-      gear.hidden = !state.persistent || state.blank;
-      gear.onclick = () => { location.href = `oxyd-ui:${state.key}/go?page=mods`; };
-    }
-    const nav = document.querySelector('nav');
-    nav.hidden = false;
-    for (const button of nav.children) {
-      button.hidden = !state.persistent && button.dataset.page !== 'settings';
+    gear.hidden = !state.persistent || state.blank;
+    gear.onclick = () => { location.href = `oxyd-ui:${state.key}/go?page=mods`; };
+    for (const button of document.querySelectorAll('[data-persistent]'))
+      button.hidden = !state.persistent;
+    for (const button of document.querySelectorAll('[data-page]'))
       button.onclick = () => { location.href = `oxyd-ui:${state.key}/go?page=${button.dataset.page}`; };
-    }
+    for (const button of document.querySelectorAll('[data-action="downloads"]'))
+      button.onclick = () => { location.href = `oxyd-ui:${state.key}/downloads`; };
+
     const quick = document.getElementById('quick');
     const closed = document.getElementById('closed');
     const focusedTile = [...quick.children].findIndex(tile => tile.contains(document.activeElement));
-    const focusedUrl = quick.children[focusedTile]?.querySelector('a').href;
+    const focusedUrl = quick.children[focusedTile]?.querySelector('a')?.href;
     const focusedHide = document.activeElement.matches('#quick button');
     quick.replaceChildren();
     closed.replaceChildren();
@@ -398,17 +317,9 @@
       link.title = `${item.title}\n${item.url}`;
       const name = item.title?.trim() && item.title !== item.url
         ? item.title.trim() : link.hostname.replace(/^www\./,'');
-      const icon = document.createElement('b');
-      if (item.icon) {
-        const img = document.createElement('img');
-        img.src = item.icon;
-        img.alt = '';
-        icon.append(img);
-      } else icon.textContent = Array.from(name)[0]?.toUpperCase() || '';
-      icon.setAttribute('aria-hidden', 'true');
       const label = document.createElement('span');
       label.textContent = name;
-      link.append(icon, label);
+      link.append(iconFor(item, Array.from(name)[0]?.toUpperCase() || ''), label);
       const tile = document.createElement('div');
       const hide = document.createElement('button');
       hide.textContent = '×';
@@ -417,31 +328,97 @@
       hide.onclick = () => {
         location.href = `oxyd-ui:${state.key}/hide?${new URLSearchParams({site:link.origin})}`;
       };
-      tile.append(link,hide);
+      tile.append(link, hide);
       quick.append(tile);
     }
     for (const url of state.links?.closed || []) {
       const link = document.createElement('a');
       link.href = link.title = url;
-      link.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7M12 7v5l3 2"/></svg>';
+      link.innerHTML = '<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 5v6h6M3 11a9 9 0 1 1 2 7M12 7v5l3 2"/></svg>';
       const label = document.createElement('span');
       label.textContent = link.host + (link.pathname === '/' ? '' : link.pathname);
       link.append(label);
       closed.append(link);
     }
     quick.hidden = !quick.childElementCount;
+    document.getElementById('closed-section').hidden = !closed.childElementCount;
+
+    const spaces = document.getElementById('workspace-list');
+    spaces.replaceChildren();
+    const workspaceData = state.workspaces || [];
+    document.getElementById('workspace-count').textContent = workspaceData.length || '';
+    document.getElementById('workspaces-status').textContent = state.persistent
+      ? `${state.workspace_total ?? workspaceData.length} gespeichert` : 'Privat';
+    if (!state.persistent) {
+      const card = document.createElement('div');
+      card.id = 'private-space';
+      card.className = 'workspace-card empty';
+      const dot = document.createElement('span'); dot.className = 'dot';
+      const title = document.createElement('strong'); title.textContent = 'Privater Bereich';
+      const text = document.createElement('small'); text.textContent = 'Temporäre Tabs. Keine dauerhaften Arbeitsbereiche, kein Verlauf.';
+      card.append(dot, title, text);
+      spaces.append(card);
+    } else if (workspaceData.length) {
+      workspaceData.forEach((space, index) => {
+        const card = document.createElement('button');
+        card.className = 'workspace-card' + (index === 0 ? ' featured' : '');
+        const dot = document.createElement('span'); dot.className = 'dot';
+        const title = document.createElement('strong'); title.textContent = space.name;
+        const text = document.createElement('small');
+        text.textContent = `${space.count} Tab${space.count === 1 ? '' : 's'} · lokal gespeichert`;
+        card.append(dot, title, text);
+        card.onclick = () => {
+          location.href = `oxyd-ui:${state.key}/workspaces/open?${new URLSearchParams({name:space.name})}`;
+        };
+        spaces.append(card);
+      });
+    } else {
+      const card = document.createElement('button');
+      card.className = 'workspace-card empty';
+      const title = document.createElement('strong'); title.textContent = 'Noch keine Arbeitsbereiche gespeichert.';
+      const text = document.createElement('small'); text.textContent = 'Speichere die Tabs dieses Fensters und öffne sie später mit einem Klick.';
+      const action = document.createElement('span'); action.textContent = 'Arbeitsbereiche öffnen →'; action.style.color = 'var(--accent)';
+      card.append(title, text, action);
+      card.onclick = () => { location.href = `oxyd-ui:${state.key}/go?page=workspaces`; };
+      spaces.append(card);
+    }
+
+    const recent = document.getElementById('recent-list');
+    document.querySelector('#recent-title').nextElementSibling.textContent = state.persistent
+      ? 'Aus deinem Verlauf' : 'Nicht gespeichert';
+    recent.replaceChildren();
+    for (const item of state.recent || []) {
+      const link = document.createElement('a');
+      link.href = item.url;
+      link.title = `${item.title}\n${item.url}`;
+      const name = item.title?.trim() && item.title !== item.url
+        ? item.title.trim() : link.hostname.replace(/^www\./,'');
+      const fav = iconFor(item, Array.from(name)[0]?.toUpperCase() || '');
+      fav.className = 'fav';
+      const meta = document.createElement('span'); meta.className = 'meta';
+      const title = document.createElement('strong'); title.textContent = name;
+      const host = document.createElement('small'); host.textContent = link.hostname.replace(/^www\./,'');
+      meta.append(title, host);
+      link.append(fav, meta);
+      link.className = 'recentrow';
+      recent.append(link);
+    }
+    if (!recent.childElementCount) {
+      const empty = document.createElement('div');
+      empty.className = 'emptyrow';
+      empty.textContent = state.persistent ? 'Noch kein Verlauf vorhanden.' : 'Im privaten Modus wird kein Verlauf gespeichert.';
+      recent.append(empty);
+    }
+
     if (focusedTile >= 0 && !state.blank) {
       const same = [...quick.querySelectorAll('a')].find(link => link.href === focusedUrl);
       const fallback = quick.children[Math.min(focusedTile, quick.childElementCount - 1)];
       const target = same && focusedHide ? same.nextElementSibling : same || fallback?.querySelector('a');
       (target || input).focus({preventScroll:true});
     }
-    document.getElementById('recent').hidden = !closed.childElementCount;
   };
-  // Headless tabs have no desktop controller; the initial flags work there too.
   applyPreferences({theme:flags.has('light') ? 'light' : 'dark', cool:flags.has('cool'),
     blank:flags.has('blank'), search_base:flags.get('search_base'), tod:flags.get('tod') || 'auto'});
-  // Die Szene wechselt auch dann, wenn die Startseite ueber eine Zeitschwelle offen bleibt.
   setInterval(() => applyTimeOfDay(todPreference), 30000);
   document.addEventListener('visibilitychange', () => {
     if (!document.hidden) applyTimeOfDay(todPreference);
