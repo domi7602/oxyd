@@ -103,7 +103,7 @@ try {
             Where-Object { $_.InstallLocation -and [IO.Path]::GetFullPath($_.InstallLocation).TrimEnd('\') -eq $app.TrimEnd('\') } |
             Select-Object -First 1
         if (-not $entry) { throw 'Kein Deinstallationseintrag für Testinstallation' }
-        if ($entry.DisplayName -ne 'Oxyd Installer Test') { throw "Falscher Test-AppName: $($entry.DisplayName)" }
+        if (-not $entry.DisplayName.StartsWith('Oxyd Installer Test')) { throw "Falscher Test-AppName: $($entry.DisplayName)" }
         if ($entry.DisplayVersion -ne $Version) { throw "Falsche Testversion: $($entry.DisplayVersion) statt $Version" }
         if ($entry.DisplayIcon -notlike '*oxyd.ico*') { throw "Deinstallationsicon ist nicht oxyd.ico: $($entry.DisplayIcon)" }
         $machineEntry = Get-ItemProperty 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*',

@@ -13,11 +13,10 @@
 #ifndef AppId
   #define AppId "{{8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}}"
 #endif
-#ifdef TestMode
-  #define AppName "Oxyd Installer Test"
-  #define AppGroup "Oxyd Installer Test"
-#else
+#ifndef AppName
   #define AppName "Oxyd"
+#endif
+#ifndef AppGroup
   #define AppGroup "Oxyd"
 #endif
 
