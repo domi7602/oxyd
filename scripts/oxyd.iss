@@ -24,7 +24,7 @@
 AppId={#AppId}
 AppName={#AppName}
 AppVersion={#AppVersion}
-AppVerName=Oxyd {#AppVersion}
+AppVerName={#AppName} {#AppVersion}
 AppPublisher=Dominik (domi7602)
 AppPublisherURL=https://github.com/domi7602/oxyd
 AppSupportURL=https://github.com/domi7602/oxyd/issues

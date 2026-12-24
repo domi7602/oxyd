@@ -38,6 +38,9 @@ def main() -> None:
     assert 'WorkingDir: "{app}"' in installer
     assert 'CloseApplicationsFilter=oxyd.exe,oxyd-cli.exe,bootstrap.exe,bootstrapc.exe,oxyd_helper.exe' in installer
     assert "#ifndef AppName" in installer and '#define AppName "Oxyd"' in installer
+    assert 'AppVerName={#AppName} {#AppVersion}' in installer, (
+        "AppVerName muss AppName verwenden, damit der isolierte Test keine echten Oxyd-Deinstallationseinträge erzeugt"
+    )
     assert '#ifndef AppId' in installer and '#define AppId "{{8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}}"' in installer
     assert 'Name: "startmenuicons"' in installer
     assert "[InstallDelete]" in installer

@@ -90,6 +90,16 @@ try {
         }
     }
 
+    function Wait-Removed([string]$Path, [string]$Label) {
+        # Inno beendet zuerst den Original-Uninstaller; der TEMP-Klon löscht
+        # unins000.exe erst danach. Direkt nach WaitForExit ist das ein Race.
+        $deadline = [DateTime]::UtcNow.AddSeconds(15)
+        while ((Test-Path -LiteralPath $Path) -and [DateTime]::UtcNow -lt $deadline) {
+            Start-Sleep -Milliseconds 100
+        }
+        if (Test-Path -LiteralPath $Path) { throw "Deinstallation hat $Label nicht entfernt" }
+    }
+
     function Install-Silent([string]$File, [string]$Label) {
         Start-Silent $File @(
             '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-',
@@ -142,10 +152,15 @@ try {
 
     Start-Silent (Join-Path $app 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-')
     foreach ($removed in 'oxyd.exe', 'oxyd.dll', 'unins000.exe') {
-        if (Test-Path -LiteralPath (Join-Path $app $removed)) { throw "Deinstallation hat $removed nicht entfernt" }
+        Wait-Removed (Join-Path $app $removed) $removed
     }
-    $remaining = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-        Where-Object { $_.InstallLocation -and [IO.Path]::GetFullPath($_.InstallLocation).TrimEnd('\') -eq $app.TrimEnd('\') }
+    $deadline = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $remaining = Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
+            Where-Object { $_.InstallLocation -and [IO.Path]::GetFullPath($_.InstallLocation).TrimEnd('\') -eq $app.TrimEnd('\') }
+        if (-not $remaining) { break }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $deadline)
     if ($remaining) { throw 'Deinstallationseintrag blieb erhalten' }
     if (-not (Test-Path -LiteralPath $marker) -or -not (Test-Path -LiteralPath $localMarker)) {
         throw 'Profilmarker nach Deinstallation verloren'
