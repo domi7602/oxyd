@@ -125,6 +125,7 @@ python tests/security.py            # Windows-Sandbox-Integrität, CDP-/CSRF-/ox
 python tests/sessions.py            # Profiltrennung, Temporär/Privat, .onion-Sperre, PID-Schutz
 python tests/tor_offline.py         # Tor-SOCKS5/DNS/Loopback/Fail-closed über lokales Fixture (kein Netz)
 python tests/desktop.py             # echtes Fenster: Tastenkürzel, Lesezeichen, Sitzungswiederherstellung
+python tests/relaunch.py             # zweiter Start aktiviert die laufende Instanz statt Chromium zu öffnen
 python tests/dialogs.py             # echtes Fenster + Headless: alert/confirm/prompt, Berechtigungen, Downloads, PDF, beforeunload
 ```
 
@@ -136,7 +137,7 @@ sodass Downloads und PDF-Dateien garantiert im Temp-Ordner landen (kein echter
 Druckauftrag, kein Mikrofon-/Kamerazugriff ohne „Nein“).
 
 Die Push-CI auf GitHub Actions läuft ebenfalls auf `windows-latest` und führt
-Build, Bundle, Unit-/Engine-Tests, Clippy und diese sieben Python-Tests aus.
+Build, Bundle, Unit-/Engine-Tests, Clippy und diese acht Python-Tests aus.
 
 ### Optionaler Desktop-Benchmark (nicht Teil der CI)
 

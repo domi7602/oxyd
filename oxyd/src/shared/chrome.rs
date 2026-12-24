@@ -310,6 +310,28 @@ pub fn activate(window: &Window) {
     }
 }
 
+pub fn handle_relaunch(urls: Vec<String>) {
+    let Some(window) = WINDOWS.with_borrow(|all| {
+        let ui = all.get(&CURRENT.get()).or_else(|| all.values().next())?;
+        ui.tabs
+            .get(ui.current)
+            .or_else(|| ui.tabs.first())?
+            .view
+            .window()
+    }) else {
+        return;
+    };
+    if window.is_minimized() != 0 {
+        window.restore();
+    }
+    window.show();
+    activate(&window);
+    window.activate();
+    for url in urls {
+        new_tab(&url);
+    }
+}
+
 pub fn in_window<R>(id: i32, f: impl FnOnce() -> R) -> R {
     let old = CURRENT.replace(id);
     let result = f();

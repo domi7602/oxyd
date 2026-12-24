@@ -437,6 +437,27 @@ wrap_browser_process_handler! {
             }
         }
 
+        fn on_already_running_app_relaunch(
+            &self,
+            command_line: Option<&mut CommandLine>,
+            _current_directory: Option<&CefString>,
+        ) -> i32 {
+            let urls = command_line
+                .map(|command_line| {
+                    let mut arguments = CefStringList::new();
+                    command_line.arguments(Some(&mut arguments));
+                    arguments
+                        .into_iter()
+                        .filter_map(|argument| super::positional_url(&argument))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            super::chrome::handle_relaunch(urls);
+            // Auch ohne registriertes Oxyd-Fenster (z. B. Headless) schlucken
+            // wir den Relaunch, damit CEF niemals sein Chromium-Fenster öffnet.
+            1
+        }
+
         fn on_context_initialized(&self) {
             debug_assert_ne!(currently_on(ThreadId::UI), 0);
 

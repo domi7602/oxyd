@@ -72,6 +72,7 @@ python tests/security.py
 python tests/sessions.py
 python tests/tor_offline.py
 python tests/desktop.py
+python tests/relaunch.py
 python tests/dialogs.py
 ```
 

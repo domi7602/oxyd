@@ -228,9 +228,9 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
 **Status: Windows-CI aktiv, Release-Workflow Windows-only.**
 
 - `.github/workflows/ci.yml` baut unter `windows-latest` Release und Bundle,
-  führt Unit-/Engine-Tests, Clippy und alle sieben Offline-Python-Tests (inkl.
-  `tests/tor_offline.py` sowie `tests/desktop.py` und `tests/dialogs.py` mit
-  sichtbarem Fenster) aus und prüft `cargo audit` auf Windows.
+  führt Unit-/Engine-Tests, Clippy und alle acht Offline-Python-Tests (inkl.
+  `tests/tor_offline.py` sowie `tests/desktop.py`, `tests/relaunch.py` und
+  `tests/dialogs.py` mit sichtbarem Fenster) aus und prüft `cargo audit` auf Windows.
 - `.github/workflows/release.yml` ruft für den Release-Commit dieselbe CI auf.
   Erst nach erfolgreichem Windows-Testlauf und `cargo audit` wird das geprüfte
   Bundle ohne Neubau als Installer, Portable ZIP und `SHA256SUMS` verpackt.

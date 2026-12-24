@@ -24,6 +24,12 @@
 
 ### Browser und Tor
 
+- **Zweiter Start aktiviert die laufende Oxyd-Instanz:** CEFs
+  `OnAlreadyRunningAppRelaunch` wird jetzt behandelt. Ein zweiter Start über
+  Startmenü oder Verknüpfung stellt das bestehende Oxyd-Fenster wieder her und
+  öffnet übergebene URLs als Tabs, statt CEFs standardmäßiges Chromium-Fenster
+  anzuzeigen. Der neue Offline-Test `tests/relaunch.py` prüft zwei echte Starts
+  mit demselben isolierten Profil auf genau diesen Fall.
 - **Neue Tor-Transportmodi `webtunnel` und `conjure`, eigene Bridges per
   `OXYD_TOR_BRIDGES`:** `resolve_transport` liest `ClientTransportPlugin`/`exec`
   (Binary und Argumente wie `-registerURL`) jetzt generisch aus
@@ -165,7 +171,7 @@
 
 ### Tests
 
-- **Neu: `tests/dialogs.py` (offline, sieben Offline-Suiten in `ci.yml`):**
+- **Neu: `tests/dialogs.py` (offline, acht Offline-Suiten in `ci.yml`):**
   Prüft im echten sichtbaren Fenster mit isoliertem `USERPROFILE` und lokalen
   HTTP-Servern auf `127.0.0.1` (`#32770`- und eigene Win32-Fenster, Buttons per
   `BM_CLICK`, Strg+P per fail-closed `SendInput`, Prozessbäume per Win32-

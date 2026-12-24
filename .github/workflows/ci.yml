@@ -114,6 +114,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/desktop.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python tests/relaunch.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/dialogs.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
