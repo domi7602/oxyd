@@ -11,7 +11,7 @@
   #define OutDir "..\dist"
 #endif
 #ifndef AppId
-  #define AppId "{8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}"
+  #define AppId "{{8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}}"
 #endif
 #ifdef TestMode
   #define AppName "Oxyd Installer Test"

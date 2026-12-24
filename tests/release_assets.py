@@ -38,7 +38,7 @@ def main() -> None:
     assert 'WorkingDir: "{app}"' in installer
     assert 'CloseApplicationsFilter=oxyd.exe,oxyd-cli.exe,bootstrap.exe,bootstrapc.exe,oxyd_helper.exe' in installer
     assert '#ifdef TestMode' in installer and '#define AppName "Oxyd Installer Test"' in installer
-    assert '#ifndef AppId' in installer
+    assert '#ifndef AppId' in installer and '#define AppId "{{8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}}"' in installer
     assert 'Name: "startmenuicons"' in installer
     assert "[InstallDelete]" in installer
     for obsolete in ("bootstrap.exe", "bootstrapc.exe", "oxyd_helper.exe"):
@@ -48,6 +48,7 @@ def main() -> None:
     assert (ROOT / "scripts/test-installer.ps1").is_file()
     builder = read("scripts/build-installer.ps1")
     assert "0.0.0-legacy" in builder and "/DTestMode" in builder and "/DAppId=$testAppId" in builder
+    assert "{{2F4D6A8C-9B1E-4C7A-8D2F-6A3C5B7D9E10}}" in builder
     tester = read("scripts/test-installer.ps1")
     assert "/TASKS=!startmenuicons,!desktopicon" in tester
     assert "Oxyd Installer Test" in tester and "LegacyInstaller" in tester and "ExpectedVersion" in tester
