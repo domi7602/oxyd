@@ -870,35 +870,80 @@ fn js_str(input: &str) -> String {
 // Befehle: Status / Tabs
 // ---------------------------------------------------------------------------
 
-/// Wartet, bis der zuletzt geoeffnete Tab die Startseite geladen hat.
-/// Wichtig: direkt nach dem Start ist der Tab noch about:blank und
-/// readyState dort schon "complete" -- erst nach dem Navigations-Commit
-/// macht das Warten Sinn. Best effort, Timeout ist ok.
-fn wait_for_start_page(port: u16, start_url: &str, timeout: Duration) {
+/// Prueft, ob ein Tab-Probe bereits das Ziel-Dokument mit nicht-opaker Origin
+/// zeigt. Direkt nach dem Start ist der Tab oft noch about:blank (oder eine
+/// data:-Fehlerseite); dort ist localStorage nicht verfuegbar und readyState
+/// ist trotzdem schon "complete".
+fn probe_on_start_url(probe: &Value, start_url: &str) -> bool {
+    if probe.get("s").and_then(Value::as_str) != Some("complete") {
+        return false;
+    }
+    let actual = probe.get("u").and_then(Value::as_str).unwrap_or("");
+    if actual.is_empty() || actual == "about:blank" {
+        return false;
+    }
+    if start_url == "oxyd://home" {
+        // Die interne Startseite wird als data:text/html-URL geladen und von
+        // display_url() als oxyd://home ausgegeben.
+        return actual.starts_with("data:text/html") || actual.starts_with("oxyd://");
+    }
+    if probe.get("o").and_then(Value::as_str).unwrap_or("null") == "null" {
+        return false;
+    }
+    let strip = |u: &str| u.strip_suffix('/').unwrap_or(u).to_owned();
+    strip(actual) == strip(start_url)
+}
+
+/// Wartet, bis der Tab (gleiche Auswahl wie eval via pick_target) die
+/// Startseite geladen hat. Falls nach dem Timeout noch nicht navigiert wurde,
+/// wird fuer explizite URLs einmal deterministisch per CDP nachnavigiert.
+fn ensure_start_page(port: u16, start_url: &str, timeout: Duration) -> Result<(), String> {
     if start_url == "about:blank" {
-        return;
+        return Ok(());
     }
     let deadline = Instant::now() + timeout;
+    let mut last_url = String::new();
     while Instant::now() < deadline {
-        if let Ok(pages) = page_targets(port)
-            && let Some(target) = pages.last()
-            && let Ok(mut cdp) = Cdp::connect(target)
-            && let Ok(raw) = cdp.eval("JSON.stringify({s: document.readyState, u: location.href})")
+        if let Ok(target) = pick_target(port, None)
+            && let Ok(mut cdp) = Cdp::connect(&target)
+            && let Ok(raw) = cdp.eval("JSON.stringify({s: document.readyState, u: location.href, o: location.origin})")
             && let Some(probe) = raw
                 .as_str()
                 .and_then(|s| serde_json::from_str::<Value>(s).ok())
         {
-            let ready = probe.get("s").and_then(|s| s.as_str()) == Some("complete");
-            let navigated = probe
+            last_url = probe
                 .get("u")
-                .and_then(|u| u.as_str())
-                .map(|u| u != "about:blank")
-                .unwrap_or(false);
-            if ready && navigated {
-                return;
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            if probe_on_start_url(&probe, start_url) {
+                return Ok(());
             }
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+
+    if start_url == "oxyd://home" {
+        return Err(format!(
+            "Startseite nicht geladen (zuletzt: {last_url})"
+        ));
+    }
+
+    let target = pick_target(port, None)?;
+    let mut cdp = Cdp::connect(&target)?;
+    let (final_url, _) = navigate_and_wait(&mut cdp, start_url)?;
+    let raw = cdp.eval("JSON.stringify({s: document.readyState, u: location.href, o: location.origin})")?;
+    let probe = raw
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        .unwrap_or(Value::Null);
+    let non_opaque = probe.get("o").and_then(Value::as_str).unwrap_or("null") != "null";
+    if non_opaque && !final_url.starts_with("chrome-error:") {
+        Ok(())
+    } else {
+        Err(format!(
+            "Startseite nach Nachnavigation nicht auf Ziel-Origin: {final_url}"
+        ))
     }
 }
 
@@ -2270,12 +2315,18 @@ fn cmd_up(mut args: Vec<String>, port: u16) -> Result<(), String> {
         ));
     }
 
-    // Startseite fertig laden lassen (best effort, max. 10 s).
-    wait_for_start_page(
-        port,
-        url.as_deref().unwrap_or("oxyd://home"),
-        Duration::from_secs(10),
-    );
+    // Startseite fertig laden lassen. Bei explizitem --url muss der Tab auf der
+    // Ziel-URL (nicht-opake Origin) stehen, sonst scheitern direkt folgende
+    // Befehle wie eval mit localStorage auf about:blank.
+    let explicit_start = url.as_deref().unwrap_or("oxyd://home");
+    let waited = ensure_start_page(port, explicit_start, Duration::from_secs(15));
+    if url.is_some()
+        && let Err(error) = waited
+    {
+        terminate_confirmed(pid, &browser_pid_file);
+        forget_process(&browser_pid_file);
+        return Err(format!("Startseite nach up nicht bereit: {error}"));
+    }
 
     std::fs::write(daemon_dir().join("port.txt"), port.to_string()).map_err(|e| e.to_string())?;
     let name = if tor {
@@ -2449,7 +2500,7 @@ mod tests {
     use super::{
         bundle_candidates, editable_file_name, error_code, identity_matches, is_editable_file_url,
         is_internal_overlay, navigation_load_matches, parse_headless_viewport, percent_decode,
-        process_identity, select_explicit_target, take_opt,
+        process_identity, probe_on_start_url, select_explicit_target, take_opt,
     };
     use serde_json::{Value, json};
     use std::path::Path;
@@ -2575,6 +2626,42 @@ mod tests {
             select_explicit_target(&pages, "Einzig").unwrap()["id"],
             "one"
         );
+    }
+
+    #[test]
+    fn start_page_probe_requires_target_url_and_non_opaque_origin() {
+        let about_blank = json!({"s": "complete", "u": "about:blank", "o": "null"});
+        assert!(!probe_on_start_url(&about_blank, "http://127.0.0.1:8080/"));
+
+        let data_page = json!({
+            "s": "complete",
+            "u": "data:text/html,fehler",
+            "o": "null",
+        });
+        assert!(!probe_on_start_url(&data_page, "http://127.0.0.1:8080/"));
+
+        let still_loading = json!({
+            "s": "loading",
+            "u": "http://127.0.0.1:8080/",
+            "o": "http://127.0.0.1:8080",
+        });
+        assert!(!probe_on_start_url(&still_loading, "http://127.0.0.1:8080/"));
+
+        let ready = json!({
+            "s": "complete",
+            "u": "http://127.0.0.1:8080/",
+            "o": "http://127.0.0.1:8080",
+        });
+        assert!(probe_on_start_url(&ready, "http://127.0.0.1:8080/"));
+        assert!(probe_on_start_url(&ready, "http://127.0.0.1:8080"));
+        assert!(!probe_on_start_url(&ready, "http://127.0.0.1:9090/"));
+
+        let home = json!({
+            "s": "complete",
+            "u": "data:text/html;base64,PGh0bWw+",
+            "o": "null",
+        });
+        assert!(probe_on_start_url(&home, "oxyd://home"));
     }
 
     #[test]
