@@ -534,6 +534,10 @@ fn download_tor_bundle(runtime: &Path, status: &impl Fn(&str)) -> io::Result<()>
     let mut child = hidden_command("curl.exe")
         .args([
             "-fSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--silent",
             "--show-error",
             "--retry",

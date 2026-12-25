@@ -41,7 +41,10 @@ def main() -> None:
     assert 'AppVerName={#AppName} {#AppVersion}' in installer, (
         "AppVerName muss AppName verwenden, damit der isolierte Test keine echten Oxyd-Deinstallationseinträge erzeugt"
     )
-    assert '#ifndef AppId' in installer and '#define AppId "{{8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}}"' in installer
+    assert '#ifndef AppId' in installer and '#define AppId "{{8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}"' in installer
+    assert '8D6B4A2F-5E19-4C7A-9F31-7A2E9C4D1B80}}' not in installer, (
+        "Inno Setup entescapet '}}' nicht; AppId muss mit einem einzelnen '}' enden"
+    )
     assert 'Name: "startmenuicons"' in installer
     assert "[InstallDelete]" in installer
     for obsolete in ("bootstrap.exe", "bootstrapc.exe", "oxyd_helper.exe"):
@@ -51,7 +54,10 @@ def main() -> None:
     assert (ROOT / "scripts/test-installer.ps1").is_file()
     builder = read("scripts/build-installer.ps1")
     assert "0.0.0-legacy" in builder and "/DAppName=Oxyd Installer Test" in builder and "/DAppId=$testAppId" in builder
-    assert "{{2F4D6A8C-9B1E-4C7A-8D2F-6A3C5B7D9E10}}" in builder
+    assert "'{{2F4D6A8C-9B1E-4C7A-8D2F-6A3C5B7D9E10}'" in builder
+    assert "2F4D6A8C-9B1E-4C7A-8D2F-6A3C5B7D9E10}}" not in builder, (
+        "Inno Setup entescapet '}}' nicht; testAppId muss mit einem einzelnen '}' enden"
+    )
     tester = read("scripts/test-installer.ps1")
     assert "/TASKS=!startmenuicons,!desktopicon" in tester
     assert "Oxyd Installer Test" in tester and "LegacyInstaller" in tester and "ExpectedVersion" in tester

@@ -107,6 +107,7 @@ jobs:
       - uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: oxyd-dist-${{ github.sha }}
@@ -135,5 +136,9 @@ jobs:
             if (($ref -split "`t")[0] -ne $env:GITHUB_SHA) { throw 'Tag zeigt auf einen anderen Commit' }
           }
           # Bereits veröffentlichte Versionen nie teilweise überschreiben.
-          gh release create $tag @files --verify-tag --title "Oxyd $env:VERSION" --generate-notes
+          $releaseArgs = @($tag) + $files + @('--verify-tag', '--title', "Oxyd $env:VERSION", '--generate-notes')
+          if ($env:VERSION.Contains('-')) {
+            $releaseArgs += '--prerelease'
+          }
+          gh release create @releaseArgs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

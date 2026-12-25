@@ -224,10 +224,17 @@ def main():
         target_id = page_target_id()
         eval_js(
             "window.__wsResult='pending'; (() => {"
-            f"const ws = new WebSocket('ws://127.0.0.1:{int(port)}/devtools/page/{target_id}');"
-            "const timer = setTimeout(() => { try { ws.close(); } catch (e) {} window.__wsResult='timeout'; }, 3000);"
-            "ws.onopen = () => { clearTimeout(timer); ws.close(); window.__wsResult='open'; };"
-            "ws.onerror = () => { clearTimeout(timer); window.__wsResult='error'; };"
+            "const finish = (s) => { clearTimeout(timer); if (window.__wsResult === 'pending') window.__wsResult = s; };"
+            "let ws;"
+            "const timer = setTimeout(() => { try { if (ws) ws.close(); } catch (e) {} finish('timeout'); }, 3000);"
+            "try {"
+            f"ws = new WebSocket('ws://127.0.0.1:{int(port)}/devtools/page/{target_id}');"
+            "ws.onopen = () => { finish('open'); ws.close(); };"
+            "ws.onerror = () => { finish('error'); };"
+            "ws.onclose = () => { finish('closed'); };"
+            "} catch (e) {"
+            "finish('blocked');"
+            "}"
             "})()"
         )
         deadline = time.time() + 5
@@ -235,7 +242,9 @@ def main():
         while time.time() < deadline and ws_state == 'pending':
             time.sleep(0.25)
             ws_state = eval_js('window.__wsResult || "pending"')
-        assert ws_state != 'open', 'Webinhalt hat eine offene WebSocket-Verbindung zum CDP aufgebaut!'
+        assert ws_state in ('error', 'closed', 'blocked'), (
+            f'WebSocket auf CDP nicht eindeutig abgelehnt: {ws_state}'
+        )
 
         # fetch auf /json/version darf nicht lesbar sein.
         eval_js(

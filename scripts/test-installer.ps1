@@ -34,6 +34,7 @@ $names = 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'TMPDIR'
 $saved = @{}
 foreach ($name in $names) { $saved[$name] = [Environment]::GetEnvironmentVariable($name) }
 $success = $false
+$processes = @()
 try {
     $app = Join-Path $WorkRoot 'app'
     $profile = Join-Path $WorkRoot 'profile'
@@ -69,10 +70,8 @@ try {
     $runningCli = Join-Path $WorkRoot 'oxyd-cli.exe'
     Copy-Item -LiteralPath $editor -Destination $runningExe
     Copy-Item -LiteralPath $editor -Destination $runningCli
-    $processes = @(
-        (Start-Process -FilePath $runningExe -ArgumentList $document -PassThru -WindowStyle Hidden),
-        (Start-Process -FilePath $runningCli -ArgumentList $document -PassThru -WindowStyle Hidden)
-    )
+    $processes += Start-Process -FilePath $runningExe -ArgumentList $document -PassThru -WindowStyle Hidden
+    $processes += Start-Process -FilePath $runningCli -ArgumentList $document -PassThru -WindowStyle Hidden
 
     function Start-Silent([string]$File, [string[]]$Arguments) {
         $info = [Diagnostics.ProcessStartInfo]::new()
@@ -113,6 +112,8 @@ try {
             Where-Object { $_.InstallLocation -and [IO.Path]::GetFullPath($_.InstallLocation).TrimEnd('\') -eq $app.TrimEnd('\') } |
             Select-Object -First 1
         if (-not $entry) { throw 'Kein Deinstallationseintrag für Testinstallation' }
+        $expectedKey = '{2F4D6A8C-9B1E-4C7A-8D2F-6A3C5B7D9E10}_is1'
+        if ($entry.PSChildName -cne $expectedKey) { throw "Falscher Deinstallations-Registry-Key: $($entry.PSChildName) statt $expectedKey" }
         if (-not $entry.DisplayName.StartsWith('Oxyd Installer Test')) { throw "Falscher Test-AppName: $($entry.DisplayName)" }
         if ($entry.DisplayVersion -ne $Version) { throw "Falsche Testversion: $($entry.DisplayVersion) statt $Version" }
         if ($entry.DisplayIcon -notlike '*oxyd.ico*') { throw "Deinstallationsicon ist nicht oxyd.ico: $($entry.DisplayIcon)" }
@@ -168,6 +169,20 @@ try {
     $success = $true
     Write-Output 'OK: isolierter Legacy-Upgrade, Prozess-Schluss, externe Icons und profilerhaltende Deinstallation'
 } finally {
+    foreach ($process in $processes) {
+        if ($null -ne $process) {
+            try {
+                if (-not $process.HasExited) {
+                    $process.Kill($true)
+                    [void]$process.WaitForExit(5000)
+                }
+            } catch {
+                # Bereits beendet.
+            } finally {
+                $process.Dispose()
+            }
+        }
+    }
     foreach ($name in $names) {
         [Environment]::SetEnvironmentVariable($name, $saved[$name])
     }

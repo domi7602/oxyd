@@ -1422,13 +1422,122 @@ fn cmd_type(mut args: Vec<String>, port: u16, page: Option<String>) -> Result<()
     Ok(())
 }
 
+const ACTIVE_INPUT_STATE_JS: &str = r#"(() => {
+    try {
+        let el = document.activeElement;
+        while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+            el = el.shadowRoot.activeElement;
+        }
+        if (!el) return { kind: 'other' };
+        if (el.matches && el.matches('input, textarea') && typeof el.value === 'string') {
+            return {
+                kind: 'input',
+                val: el.value,
+                start: typeof el.selectionStart === 'number' ? el.selectionStart : null,
+                end: typeof el.selectionEnd === 'number' ? el.selectionEnd : null,
+            };
+        }
+        if (el.isContentEditable) {
+            return { kind: 'editable', val: el.textContent || '' };
+        }
+        return { kind: 'other' };
+    } catch (_) {
+        return { kind: 'other' };
+    }
+})()"#;
+
+const INSERT_COMMIT_TIMEOUT: Duration = Duration::from_millis(500);
+const INSERT_COMMIT_POLL: Duration = Duration::from_millis(10);
+const INSERT_FALLBACK_DELAY: Duration = Duration::from_millis(50);
+
+fn expected_input_value(before: &str, start: usize, end: usize, text: &str) -> Option<String> {
+    let units: Vec<u16> = before.encode_utf16().collect();
+    if start > end || end > units.len() {
+        return None;
+    }
+    let text_units: Vec<u16> = text.encode_utf16().collect();
+    let mut out = Vec::with_capacity(units.len() - (end - start) + text_units.len());
+    out.extend_from_slice(&units[..start]);
+    out.extend_from_slice(&text_units);
+    out.extend_from_slice(&units[end..]);
+    String::from_utf16(&out).ok()
+}
+
+fn insert_committed(before: &Value, after: &Value, text: &str) -> bool {
+    let Some(kind) = before.get("kind").and_then(Value::as_str) else {
+        return true;
+    };
+    if after.get("kind").and_then(Value::as_str) != Some(kind) {
+        return true;
+    }
+    match kind {
+        "input" => {
+            let (Some(b_val), Some(a_val)) = (
+                before.get("val").and_then(Value::as_str),
+                after.get("val").and_then(Value::as_str),
+            ) else {
+                return true;
+            };
+            if a_val != b_val {
+                return true;
+            }
+            if let (Some(b_start), Some(b_end)) = (
+                before.get("start").and_then(Value::as_u64).map(|v| v as usize),
+                before.get("end").and_then(Value::as_u64).map(|v| v as usize),
+            ) && expected_input_value(b_val, b_start, b_end, text).as_deref() == Some(a_val)
+            {
+                let cursor = (b_start + text.encode_utf16().count()) as u64;
+                return after.get("start").and_then(Value::as_u64) == Some(cursor)
+                    && after.get("end").and_then(Value::as_u64) == Some(cursor);
+            }
+            false
+        }
+        "editable" => {
+            let (Some(b_val), Some(a_val)) = (
+                before.get("val").and_then(Value::as_str),
+                after.get("val").and_then(Value::as_str),
+            ) else {
+                return true;
+            };
+            a_val != b_val
+        }
+        _ => true,
+    }
+}
+
+fn wait_for_insert_commit(cdp: &mut Cdp, before: Option<&Value>, text: &str) {
+    let Some(before) = before else {
+        std::thread::sleep(INSERT_FALLBACK_DELAY);
+        return;
+    };
+    let kind = before.get("kind").and_then(Value::as_str);
+    if !matches!(kind, Some("input" | "editable")) {
+        std::thread::sleep(INSERT_FALLBACK_DELAY);
+        return;
+    }
+    let deadline = Instant::now() + INSERT_COMMIT_TIMEOUT;
+    loop {
+        match cdp.eval(ACTIVE_INPUT_STATE_JS) {
+            Ok(after) if insert_committed(before, &after, text) => return,
+            Ok(_) => {}
+            Err(_) => return,
+        }
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return;
+        }
+        std::thread::sleep(left.min(INSERT_COMMIT_POLL));
+    }
+}
+
 fn insert(cdp: &mut Cdp, text: &str, enter: bool) -> Result<(), String> {
+    let before = enter.then(|| cdp.eval(ACTIVE_INPUT_STATE_JS).ok()).flatten();
     cdp.request("Input.insertText", json!({ "text": text }))?;
     if enter {
-        // Der CDP-Response kann vor der abgeschlossenen Renderer-Verarbeitung
-        // des Textes ankommen. Ein kurzer Abstand verhindert, dass Enter den
-        // frisch eingefuegten Text noch nicht als Formularwert kennt.
-        std::thread::sleep(Duration::from_millis(50));
+        // Warten, bis der Renderer Input.insertText im aktiven Eingabefeld
+        // uebernommen hat (max. 500 ms, bei direktem Commit ohne Zusatzsleep),
+        // damit Enter kein leeres oder altes Formular abschickt.
+        wait_for_insert_commit(cdp, before.as_ref(), text);
         for event_type in ["keyDown", "keyUp"] {
             let mut params = json!({
                 "type": event_type,
@@ -1931,6 +2040,40 @@ fn windows_env_block_overrides_case_insensitively_and_removes() {
     let block = merge_windows_env(base, &overrides, &["dropme"]);
     let text: String = String::from_utf16(&block).unwrap().replace('\0', "\n");
     assert_eq!(text, "KEEP=yes\npath=new\n\n");
+}
+
+#[test]
+fn insert_commit_handles_append_replace_utf16_and_editable() {
+    // Leeres Feld -> nicht committet -> committet (auch bei maxlength/Formatter)
+    let empty = json!({"kind": "input", "val": "", "start": 0, "end": 0});
+    assert!(!insert_committed(&empty, &empty, "VS Code Linux"));
+    let filled = json!({"kind": "input", "val": "VS Code Linux", "start": 13, "end": 13});
+    assert!(insert_committed(&empty, &filled, "VS Code Linux"));
+    let truncated = json!({"kind": "input", "val": "VS Co", "start": 5, "end": 5});
+    assert!(insert_committed(&empty, &truncated, "VS Code Linux"));
+
+    // Anhaengen per type an UTF-16-Offset (inkl. Umlaut/Emoji)
+    let existing = json!({"kind": "input", "val": "😀a", "start": 2, "end": 2});
+    assert_eq!(expected_input_value("😀a", 2, 2, "b").as_deref(), Some("😀ba"));
+    assert_eq!(expected_input_value("😀a", 2, 9, "b"), None);
+    assert!(insert_committed(
+        &existing,
+        &json!({"kind": "input", "val": "😀ba", "start": 3, "end": 3}),
+        "b"
+    ));
+
+    // fill ersetzt identischen Text: Cursor kollabiert hinter den eingefuegten Text
+    let selected = json!({"kind": "input", "val": "Oxyd", "start": 0, "end": 4});
+    assert!(!insert_committed(&selected, &selected, "Oxyd"));
+    let collapsed = json!({"kind": "input", "val": "Oxyd", "start": 4, "end": 4});
+    assert!(insert_committed(&selected, &collapsed, "Oxyd"));
+
+    // contentEditable & Fokuswechsel
+    let ed_before = json!({"kind": "editable", "val": ""});
+    let ed_after = json!({"kind": "editable", "val": "hallo"});
+    assert!(!insert_committed(&ed_before, &ed_before, "hallo"));
+    assert!(insert_committed(&ed_before, &ed_after, "hallo"));
+    assert!(insert_committed(&empty, &json!({"kind": "other"}), "x"));
 }
 
 #[test]

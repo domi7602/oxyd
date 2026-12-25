@@ -15,10 +15,13 @@ try {
     $StageDir = (Resolve-Path -LiteralPath $StageDir).Path
     $OutDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
     New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
-    foreach ($required in 'oxyd.exe', 'oxyd.dll', 'oxyd.ico', 'LICENSE') {
+    foreach ($required in 'oxyd.exe', 'oxyd.dll', 'oxyd-cli.exe', 'libcef.dll', 'icudtl.dat', 'resources.pak', 'oxyd.ico', 'LICENSE') {
         if (-not (Test-Path -LiteralPath (Join-Path $StageDir $required) -PathType Leaf)) {
             throw "Installer-Stage unvollständig: $required"
         }
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $StageDir 'locales') -PathType Container)) {
+        throw 'Installer-Stage unvollständig: locales'
     }
 
     $iscc = Get-Command 'ISCC.exe' -ErrorAction SilentlyContinue
@@ -53,7 +56,7 @@ try {
         $testRoot = Join-Path ([IO.Path]::GetTempPath()) ('oxyd-installer-build-' + [guid]::NewGuid())
         try {
             # Eigene AppId und eigener Name: keine Überschneidung mit einer echten Oxyd-Installation.
-            $testAppId = '{{2F4D6A8C-9B1E-4C7A-8D2F-6A3C5B7D9E10}}'
+            $testAppId = '{{2F4D6A8C-9B1E-4C7A-8D2F-6A3C5B7D9E10}'
             $defines = @('/DAppName=Oxyd Installer Test', '/DAppGroup=Oxyd Installer Test', "/DAppId=$testAppId")
             $legacy = Invoke-SetupBuild '0.0.0-legacy' (Join-Path $testRoot 'legacy') $defines
             $current = Invoke-SetupBuild $AppVersion (Join-Path $testRoot 'current') $defines

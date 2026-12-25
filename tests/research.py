@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -180,12 +181,15 @@ def research_run(base, run_number):
             try:
                 cli(env, port, 'wait', '--selector', '#query', '--timeout-ms', '10000')
             except AssertionError:
-                if os.environ.get('OXYD_TEST_VERBOSE'):
-                    print(
-                        f'Durchlauf {run_number}: '
-                        + cli(env, port, 'eval', 'JSON.stringify({url:location.href,q:document.querySelector("#q")?.value,ready:document.readyState})')[0],
-                        file=sys.stderr,
-                    )
+                if os.environ.get('OXYD_TEST_VERBOSE', '1') != '0':
+                    try:
+                        diag = cli(
+                            env, port, 'eval',
+                            'JSON.stringify({url:location.href,q:document.querySelector("#q")?.value,active:document.activeElement?.id,ready:document.readyState,hasQuery:!!document.querySelector("#query")})',
+                        )[0]
+                    except (AssertionError, subprocess.TimeoutExpired) as diag_err:
+                        diag = f'Diagnose fehlgeschlagen: {diag_err}'
+                    print(f'Durchlauf {run_number}: {diag}', file=sys.stderr)
                 raise
 
             search = json.loads(cli(env, port, 'extract', '--json')[0])

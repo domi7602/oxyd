@@ -61,11 +61,13 @@ cargo clippy -p oxyd --all-targets -- -D warnings
 cargo clippy -p oxyd-cli --all-targets -- -D warnings
 ```
 
-Offline-End-to-End-Tests (nach `.\scripts\build-win.ps1`, nur lokale
-HTTP-Server, keine externen Netzwerkzugriffe):
+Offline-End-to-End- und Vertragstests (nach `.\scripts\build-win.ps1`, nur lokale
+HTTP-Server bzw. Temp-Fixtures, keine externen Netzwerkzugriffe):
 
 ```powershell
 $env:PYTHONIOENCODING = "utf-8"
+python tests/cef_version.py
+python tests/release_assets.py
 python tests/research.py --runs 5
 python tests/extract.py
 python tests/security.py
@@ -74,7 +76,15 @@ python tests/tor_offline.py
 python tests/desktop.py
 python tests/relaunch.py
 python tests/dialogs.py
+python tests/layout.py
 ```
+
+`tests/cef_version.py` und `tests/release_assets.py` laufen ebenfalls in
+`ci.yml` (zusammen mit den acht Browser-Suiten von `research.py` bis
+`dialogs.py` = zehn CI-Python-Tests). `tests/layout.py` prüft 100/125/150-%-
+Skalierung, Größenwechsel und Fokus im sichtbaren Testfenster **ohne**
+`SendInput` (nur `SetWindowPos` und Browser-lokales CDP) und ist aktuell nicht
+in `ci.yml` eingebunden.
 
 Live-Test für den Tor-Modus (**Opt-in, mit externem Tor-/Internet-Zugriff, NICHT
 Teil der Offline-Suite**):

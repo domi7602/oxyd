@@ -136,7 +136,8 @@ try {
         @{ Src = "target\release\oxyd.dll"; Dst = "target\bundle\oxyd.dll"; Label = "oxyd.dll" },
         @{ Src = "target\release\oxyd-cli.exe"; Dst = "target\bundle\oxyd-cli.exe"; Label = "oxyd-cli.exe" },
         # Separates Icon verhindert die Explorer-Abstuerze beim Laden aus EXE-Ressourcen.
-        @{ Src = "oxyd\resources\win\cefsimple.ico"; Dst = "target\bundle\oxyd.ico"; Label = "oxyd.ico" }
+        @{ Src = "oxyd\resources\win\cefsimple.ico"; Dst = "target\bundle\oxyd.ico"; Label = "oxyd.ico" },
+        @{ Src = "LICENSE"; Dst = "target\bundle\LICENSE"; Label = "LICENSE" }
     )
     foreach ($p in $pairs) {
         $srcHash = (Get-FileHash $p.Src -Algorithm SHA256).Hash.ToLower()

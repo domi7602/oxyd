@@ -504,6 +504,8 @@ fn download(url: &str, file: &Path) -> std::io::Result<()> {
             "--location",
             "--proto",
             "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "5",
             "--max-time",

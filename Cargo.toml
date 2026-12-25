@@ -1,3 +1,6 @@
 [workspace]
 resolver = "2"
 members = ["oxyd", "oxyd-cli"]
+
+[workspace.package]
+version = "0.3.0-beta.1"

@@ -633,15 +633,8 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
     true
 }
 
-/// Liefert das kombinierte Mod-CSS für eine Website (leer / `None` im Tor-Modus).
-pub fn page_styles_css_for(url: &str) -> Option<String> {
-    if session::tor() || session::private() {
-        return None;
-    }
-    let (dir, manifest, state) = active_mod()?;
-    if !state.enable_page_styles {
-        return None;
-    }
+fn page_styles_css_from_dir(dir: &Path, manifest: &Value, url: &str) -> Option<String> {
+    let base = fs::canonicalize(dir).ok()?;
     let styles = manifest["mod"]["payload"]["page_styles"].as_array()?;
     let mut combined = String::new();
     for entry in styles {
@@ -659,10 +652,17 @@ pub fn page_styles_css_for(url: &str) -> Option<String> {
             continue;
         };
         for file in css_files.iter().filter_map(Value::as_str) {
-            let Some(path) = safe_rel_path(&dir, file) else {
+            // Symlinks/Junctions duerfen das Mod-Verzeichnis nicht verlassen.
+            let Some(path) = safe_rel_path(dir, file) else {
                 continue;
             };
-            if let Some(bytes) = crate::shared::read_bounded(&path, MAX_CSS_BYTES)
+            let Ok(resolved) = fs::canonicalize(&path) else {
+                continue;
+            };
+            if !resolved.starts_with(&base) {
+                continue;
+            }
+            if let Some(bytes) = crate::shared::read_bounded(&resolved, MAX_CSS_BYTES)
                 && let Ok(css) = String::from_utf8(bytes)
             {
                 combined.push_str(&css);
@@ -671,6 +671,18 @@ pub fn page_styles_css_for(url: &str) -> Option<String> {
         }
     }
     (!combined.trim().is_empty()).then_some(combined)
+}
+
+/// Liefert das kombinierte Mod-CSS für eine Website (leer / `None` im Tor-Modus).
+pub fn page_styles_css_for(url: &str) -> Option<String> {
+    if session::tor() || session::private() {
+        return None;
+    }
+    let (dir, manifest, state) = active_mod()?;
+    if !state.enable_page_styles {
+        return None;
+    }
+    page_styles_css_from_dir(&dir, &manifest, url)
 }
 
 /// JSON-Payload für `home.html` und `library.html`.
@@ -878,22 +890,363 @@ fn slugify_bd_id(name: &str) -> String {
     }
 }
 
-fn strip_external_imports(css: &str) -> (String, usize) {
-    let mut kept = Vec::new();
-    let mut skipped = 0usize;
-    for line in css.lines() {
-        let trimmed = line.trim_start();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower.starts_with("@import")
-            && (lower.contains("http://") || lower.contains("https://") || lower.contains("//"))
-        {
-            skipped += 1;
-            kept.push("/* [Oxyd] Externer @import aus Datenschutz-/Offline-Gründen entfernt */");
+fn is_css_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '\\') || !ch.is_ascii()
+}
+
+fn is_css_ws(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0c')
+}
+
+/// Liest ein CSS-Identifier-Token (inkl. `\xx`-Hex-Escapes) ab `start`.
+/// Liefert `(dekodierter_text, byte_ende)`.
+fn read_css_ident(input: &str, start: usize) -> (String, usize) {
+    let mut out = String::new();
+    let mut i = start;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if ch == '\\' {
+            let after = i + 1;
+            if after >= bytes.len() {
+                break;
+            }
+            let next = input[after..].chars().next().unwrap();
+            if next == '\n' || next == '\r' || next == '\x0c' {
+                break;
+            }
+            if next.is_ascii_hexdigit() {
+                let mut end = after;
+                let mut count = 0usize;
+                while end < bytes.len() && count < 6 && bytes[end].is_ascii_hexdigit() {
+                    end += 1;
+                    count += 1;
+                }
+                let code = u32::from_str_radix(&input[after..end], 16).unwrap_or(0);
+                let decoded = char::from_u32(code).filter(|c| *c != '\0').unwrap_or('\u{FFFD}');
+                out.push(decoded);
+                if end < bytes.len() {
+                    let ws = input[end..].chars().next().unwrap();
+                    if ws == '\r' && input[end..].starts_with("\r\n") {
+                        end += 2;
+                    } else if is_css_ws(ws) {
+                        end += ws.len_utf8();
+                    }
+                }
+                i = end;
+            } else {
+                out.push(next);
+                i = after + next.len_utf8();
+            }
+        } else if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-') || !ch.is_ascii() {
+            out.push(ch);
+            i += ch.len_utf8();
         } else {
-            kept.push(line);
+            break;
         }
     }
-    (kept.join("\n"), skipped)
+    (out, i)
+}
+
+fn unescape_css_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut i = 0;
+    let bytes = raw.as_bytes();
+    while i < bytes.len() {
+        let ch = raw[i..].chars().next().unwrap();
+        if ch == '\\' && i + 1 < bytes.len() {
+            let after = i + 1;
+            let next = raw[after..].chars().next().unwrap();
+            if next == '\r' && raw[after..].starts_with("\r\n") {
+                i = after + 2;
+                continue;
+            }
+            if matches!(next, '\n' | '\r' | '\x0c') {
+                i = after + next.len_utf8();
+                continue;
+            }
+            if next.is_ascii_hexdigit() {
+                let mut end = after;
+                let mut count = 0usize;
+                while end < bytes.len() && count < 6 && bytes[end].is_ascii_hexdigit() {
+                    end += 1;
+                    count += 1;
+                }
+                let code = u32::from_str_radix(&raw[after..end], 16).unwrap_or(0);
+                out.push(char::from_u32(code).filter(|c| *c != '\0').unwrap_or('\u{FFFD}'));
+                if end < bytes.len() {
+                    let ws = raw[end..].chars().next().unwrap();
+                    if ws == '\r' && raw[end..].starts_with("\r\n") {
+                        end += 2;
+                    } else if is_css_ws(ws) {
+                        end += ws.len_utf8();
+                    }
+                }
+                i = end;
+                continue;
+            }
+            out.push(next);
+            i = after + next.len_utf8();
+        } else {
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn is_external_css_url(raw: &str) -> bool {
+    let decoded = unescape_css_value(raw.trim());
+    let compact: String = decoded
+        .to_ascii_lowercase()
+        .chars()
+        .filter(|c| !c.is_ascii_control() && !is_css_ws(*c))
+        .collect();
+    compact.starts_with("http://") || compact.starts_with("https://") || compact.starts_with("//")
+}
+
+/// Findet das Ende eines CSS-Kommentars ab `/*` (inkl. `*/`, sonst EOF).
+fn skip_css_comment(input: &str, start: usize) -> usize {
+    input[start + 2..]
+        .find("*/")
+        .map_or(input.len(), |rel| start + 2 + rel + 2)
+}
+
+/// Findet das Ende eines quotierten CSS-Strings ab `'`/`"` (inkl. Schlussquote).
+fn skip_css_string(input: &str, start: usize, quote: char) -> usize {
+    let mut i = start + quote.len_utf8();
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        let ch = input[i..].chars().next().unwrap();
+        if ch == '\\' {
+            i += 1;
+            if i < bytes.len() {
+                let escaped = input[i..].chars().next().unwrap();
+                i += escaped.len_utf8();
+            }
+            continue;
+        }
+        i += ch.len_utf8();
+        if ch == quote {
+            break;
+        }
+    }
+    i
+}
+
+/// Liest die Ziel-URL aus einer CSS-`url(...)`-Funktion ab dem Index hinter `(`.
+/// Liefert `(url_text, byte_ende_inkl_klammer)` oder `None` bei ungeschlossener Klammer.
+fn read_css_url_call(input: &str, after_open: usize) -> Option<(String, usize)> {
+    let mut i = after_open;
+    let bytes = input.as_bytes();
+    while i < bytes.len() {
+        if input[i..].starts_with("/*") {
+            i = skip_css_comment(input, i);
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        if is_css_ws(ch) {
+            i += ch.len_utf8();
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            let str_end = skip_css_string(input, i, ch);
+            let inner_end = if str_end > i + 1 && input[..str_end].ends_with(ch) {
+                str_end - 1
+            } else {
+                str_end
+            };
+            let url = input[i + 1..inner_end].to_owned();
+            let mut j = str_end;
+            while j < bytes.len() {
+                if input[j..].starts_with("/*") {
+                    j = skip_css_comment(input, j);
+                    continue;
+                }
+                let next = input[j..].chars().next().unwrap();
+                if is_css_ws(next) {
+                    j += next.len_utf8();
+                    continue;
+                }
+                if next == ')' {
+                    return Some((url, j + 1));
+                }
+                return None;
+            }
+            return None;
+        }
+        let mut raw = String::new();
+        while i < bytes.len() {
+            if input[i..].starts_with("/*") {
+                i = skip_css_comment(input, i);
+                continue;
+            }
+            let next = input[i..].chars().next().unwrap();
+            if next == '\\' {
+                raw.push(next);
+                i += 1;
+                if i < bytes.len() {
+                    let escaped = input[i..].chars().next().unwrap();
+                    raw.push(escaped);
+                    i += escaped.len_utf8();
+                }
+                continue;
+            }
+            if next == ')' {
+                return Some((raw.trim().to_owned(), i + 1));
+            }
+            raw.push(next);
+            i += next.len_utf8();
+        }
+        return None;
+    }
+    None
+}
+
+/// Parst eine `@import`-Regel ab dem Byte hinter `@import`.
+/// Liefert `(ist_extern, byte_ende_inkl_semikolon)`.
+fn inspect_at_import(input: &str, after_import: usize) -> (bool, usize) {
+    let bytes = input.as_bytes();
+    let mut i = after_import;
+    let mut target: Option<String> = None;
+
+    while i < bytes.len() {
+        if input[i..].starts_with("/*") {
+            i = skip_css_comment(input, i);
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        if is_css_ws(ch) {
+            i += ch.len_utf8();
+            continue;
+        }
+        if target.is_none() {
+            if ch == '"' || ch == '\'' {
+                let str_end = skip_css_string(input, i, ch);
+                let inner_end = if str_end > i + 1 && input[..str_end].ends_with(ch) {
+                    str_end - 1
+                } else {
+                    str_end
+                };
+                target = Some(input[i + 1..inner_end].to_owned());
+                i = str_end;
+                continue;
+            }
+            let (ident, ident_end) = read_css_ident(input, i);
+            if ident.eq_ignore_ascii_case("url") && input[ident_end..].starts_with('(') {
+                if let Some((url, url_end)) = read_css_url_call(input, ident_end + 1) {
+                    target = Some(url);
+                    i = url_end;
+                    continue;
+                }
+                // Fehlerhafte/ungeschlossene url()-Syntax in @import fail-closed behandeln.
+                target = Some("https://invalid.local".to_owned());
+                i = ident_end + 1;
+                continue;
+            }
+        }
+        break;
+    }
+
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if input[i..].starts_with("/*") {
+            i = skip_css_comment(input, i);
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        if ch == '"' || ch == '\'' {
+            i = skip_css_string(input, i, ch);
+            continue;
+        }
+        if ch == '(' {
+            depth += 1;
+        } else if ch == ')' {
+            depth = depth.saturating_sub(1);
+        } else if ch == ';' && depth == 0 {
+            i += 1;
+            break;
+        }
+        i += ch.len_utf8();
+    }
+
+    let external = target.is_some_and(|u| is_external_css_url(&u));
+    (external, i)
+}
+
+fn strip_external_imports(css: &str) -> (String, usize) {
+    let mut out = String::with_capacity(css.len());
+    let mut skipped = 0usize;
+    let mut i = 0;
+    let mut prev_ident = false;
+    let bytes = css.as_bytes();
+
+    while i < bytes.len() {
+        if css[i..].starts_with("/*") {
+            let end = skip_css_comment(css, i);
+            out.push_str(&css[i..end]);
+            i = end;
+            prev_ident = false;
+            continue;
+        }
+        let ch = css[i..].chars().next().unwrap();
+        if ch == '"' || ch == '\'' {
+            let end = skip_css_string(css, i, ch);
+            out.push_str(&css[i..end]);
+            i = end;
+            prev_ident = false;
+            continue;
+        }
+        if ch == '@' && !prev_ident {
+            let (ident, ident_end) = read_css_ident(css, i + 1);
+            let next_is_ident = css[ident_end..]
+                .chars()
+                .next()
+                .is_some_and(is_css_ident_char);
+            if ident.eq_ignore_ascii_case("import") && !next_is_ident {
+                let (external, rule_end) = inspect_at_import(css, ident_end);
+                if external {
+                    skipped += 1;
+                    out.push_str(
+                        "/* [Oxyd] Externer @import aus Datenschutz-/Offline-Gründen entfernt */",
+                    );
+                } else {
+                    out.push_str(&css[i..rule_end]);
+                }
+                i = rule_end;
+                prev_ident = false;
+                continue;
+            }
+        }
+        if !prev_ident && (ch.is_ascii_alphabetic() || ch == '\\') {
+            let (ident, ident_end) = read_css_ident(css, i);
+            if ident.eq_ignore_ascii_case("url")
+                && css[ident_end..].starts_with('(')
+                && let Some((url, url_end)) = read_css_url_call(css, ident_end + 1)
+            {
+                if is_external_css_url(&url) {
+                    skipped += 1;
+                    out.push_str("url(\"data:,\")");
+                } else {
+                    out.push_str(&css[i..url_end]);
+                }
+                i = url_end;
+                prev_ident = false;
+                continue;
+            }
+            if ident_end > i {
+                out.push_str(&css[i..ident_end]);
+                i = ident_end;
+                prev_ident = true;
+                continue;
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+        prev_ident = is_css_ident_char(ch);
+    }
+
+    (out, skipped)
 }
 
 fn parse_betterdiscord_theme(css: &str, fallback_name: &str) -> BdThemeParsed {
@@ -1257,6 +1610,107 @@ mod tests {
         assert_eq!(parsed.text_color, "#ebeef5");
         assert_eq!(parsed.skipped_imports, 1);
         assert!(!parsed.sanitized_css.contains("https://example.com/remote.css"));
+    }
+
+    #[test]
+    fn page_styles_reject_traversal_missing_base_and_junction_escape() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("oxyd-mod-css-{}-{unique}", std::process::id()));
+        let dir = root.join("mods").join("m");
+        let outside = root.join("outside");
+        std::fs::create_dir_all(dir.join("webmodding")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(dir.join("webmodding/ok.css"), "body { color: red; }").unwrap();
+        std::fs::write(outside.join("secret.css"), "body { content: 'secret'; }").unwrap();
+
+        let manifest = serde_json::json!({
+            "mod": {"payload": {"page_styles": [{
+                "matches": ["https://example.com/*"],
+                "css": ["webmodding/ok.css", "../../outside/secret.css"]
+            }]}}
+        });
+        let css = page_styles_css_from_dir(&dir, &manifest, "https://example.com/test").unwrap();
+        assert!(css.contains("color: red"));
+        assert!(!css.contains("secret"));
+
+        assert!(page_styles_css_from_dir(&root.join("missing"), &manifest, "https://example.com/").is_none());
+
+        #[cfg(windows)]
+        {
+            let junction = dir.join("escape");
+            let status = std::process::Command::new("cmd.exe")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&outside)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+            if status.is_ok_and(|s| s.success()) {
+                let j_manifest = serde_json::json!({
+                    "mod": {"payload": {"page_styles": [{
+                        "matches": ["https://example.com/*"],
+                        "css": ["escape/secret.css"]
+                    }]}}
+                });
+                assert!(
+                    page_styles_css_from_dir(&dir, &j_manifest, "https://example.com/test").is_none(),
+                    "Junction aus dem Mod-Ordner darf nicht gelesen werden"
+                );
+                let _ = std::fs::remove_dir(&junction);
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn strip_external_imports_blocks_obfuscated_imports_and_external_urls() {
+        let css = r#"/** @name Test @import url("https://meta.invalid/skip") */
+  /* c */ @IMPORT /* c */ URL( "https://example.com/a.css" ) screen;
+body { color: #fff; } @import '//cdn.example.com/b.css'; a { background: #000; }
+@\69mport url('http://example.com/c.css');
+@import
+  url("https://example.com/multi.css")
+  all;
+@import url("./local.css");
+@import "sub/theme.css";
+@import url("data:text/css,body{margin:0}");
+@font-face { src: url("https://fonts.example/f.woff2") format("woff2"); }
+.ok {
+  background: url("./bg.png");
+  mask: url("data:image/svg+xml;base64,AAAA");
+  content: "url(https://literal.example/not-fetched)";
+}
+.bad {
+  background-image: \75rl(https://tracker.example/p.png);
+  cursor: url( //tracker.example/c.cur ), auto;
+  color: var(--x);
+}
+/* @import url("https://commented.example/ignored.css"); */
+.fn { custom: my-url("https://not-css-url.example/keep"); }
+"#;
+        let (cleaned, skipped) = strip_external_imports(css);
+        assert_eq!(skipped, 7, "cleaned:\n{cleaned}");
+        assert!(!cleaned.contains("example.com/a.css"));
+        assert!(!cleaned.contains("cdn.example.com/b.css"));
+        assert!(!cleaned.contains("example.com/c.css"));
+        assert!(!cleaned.contains("example.com/multi.css"));
+        assert!(!cleaned.contains("fonts.example/f.woff2"));
+        assert!(!cleaned.contains("tracker.example/p.png"));
+        assert!(!cleaned.contains("tracker.example/c.cur"));
+        assert!(cleaned.contains("@import url(\"./local.css\");"));
+        assert!(cleaned.contains("@import \"sub/theme.css\";"));
+        assert!(cleaned.contains("@import url(\"data:text/css,body{margin:0}\");"));
+        assert!(cleaned.contains("url(\"./bg.png\")"));
+        assert!(cleaned.contains("url(\"data:image/svg+xml;base64,AAAA\")"));
+        assert!(cleaned.contains("content: \"url(https://literal.example/not-fetched)\";"));
+        assert!(cleaned.contains("body { color: #fff; }"));
+        assert!(cleaned.contains("a { background: #000; }"));
+        assert!(cleaned.contains("meta.invalid/skip"));
+        assert!(cleaned.contains("commented.example/ignored.css"));
+        assert!(cleaned.contains("my-url(\"https://not-css-url.example/keep\")"));
     }
 
     #[test]

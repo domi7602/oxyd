@@ -23,14 +23,27 @@ stehen im Archiv der Tags bis einschließlich `v0.2.0` (siehe `CHANGELOG.md`).
 ## Installieren (Windows x64)
 
 Unter [Releases](https://github.com/domi7602/oxyd/releases) stehen zwei Varianten
-(aktuell noch Versionen bis `0.2.0` im Release-Archiv; die nächste Version wird
-nur noch Windows-Pakete enthalten):
+(das Release-Archiv enthält bislang Versionen bis `0.2.0`; die erste
+Windows-only-Beta `0.3.0-beta.1` ist lokal vorbereitet, aber noch nicht auf
+GitHub getaggt/veröffentlicht – sie enthält ausschließlich Windows-Pakete,
+`SHA256SUMS` und weiterhin unsignierte Binaries mit SmartScreen-Hinweis):
 
 - **`oxyd_<version>_win64_setup.exe`** – Installer für den aktuellen Benutzer
   (ohne Admin-Rechte), legt auf Wunsch eine Desktop-Verknüpfung und einen
   Deinstallations-Eintrag an.
 - **`oxyd_<version>_win64_portable.zip`** – einfach entpacken und `oxyd.exe`
   starten.
+
+**Prüfsumme prüfen (`SHA256SUMS`):** Die heruntergeladene Datei im selben
+Ordner wie `SHA256SUMS` in PowerShell vergleichen:
+
+```powershell
+$file = 'oxyd_<version>_win64_setup.exe' # z. B. oxyd_0.3.0-beta.1_win64_setup.exe oder ..._win64_portable.zip
+$expected = ((Get-Content .\SHA256SUMS | Where-Object { $_ -match ('\s+' + [regex]::Escape($file) + '$') } | Select-Object -First 1) -split '\s+')[0]
+$actual = (Get-FileHash -LiteralPath ".\$file" -Algorithm SHA256).Hash.ToLower()
+if (-not $expected -or $actual -cne $expected.ToLower()) { throw "SHA-256 stimmt nicht: $actual" }
+"OK: $file ($actual)"
+```
 
 **Installationsort:** `%LOCALAPPDATA%\Programs\Oxyd` – ohne Administratorrechte.
 
@@ -66,12 +79,15 @@ Voraussetzungen: **Windows 10/11 x64**, Rust (`rustup`, MSVC-Toolchain) und
 **Visual Studio Build Tools** mit MSVC, CMake und Ninja. Das Skript findet
 CMake und Ninja über `vswhere` und vergleicht `cef` und `cef-dll-sys` in
 `Cargo.lock` mit der Vorgabe in `oxyd/Cargo.toml`. Bei leerem Cache lädt
-`cef-dll-sys` das Minimalarchiv vom Spotify-CDN (Größen- und SHA-1-Prüfung).
+`cef-dll-sys` das Minimalarchiv vom Spotify-CDN (Prüfung der Download-Größe);
+die SHA-1- und Größenprüfung gegen `index.json` führt `scripts/build-win.ps1`
+aus.
 Das Skript prüft die Produktversion von `libcef.dll` im versionierten Cache
 `.cef\<Version>\cef_windows_x86_64` und im Bundle `target\bundle\`.
 `-SkipBuild` und `-SkipCefDownload` setzen den passenden Cache voraus.
 Es gleicht außerdem die
-SHA-256-Hashes der gebauten und gebündelten Dateien (`oxyd.exe`, `oxyd.dll`, `oxyd-cli.exe`) ab:
+SHA-256-Hashes der gebauten und gebündelten Dateien (`oxyd.exe`, `oxyd.dll`,
+`oxyd-cli.exe`, `oxyd.ico` und `LICENSE`) ab:
 
 ```powershell
 .\scripts\build-win.ps1 -SmokeTest
@@ -85,7 +101,8 @@ weiterhin CEF und Cargo-Abhängigkeiten herunterladen.
 
 Danach startet `.\target\bundle\oxyd.exe` die eigene Oberfläche (mit Sandbox).
 Im Bundle liegt `oxyd.exe` als bytegleiche Kopie von CEFs `bootstrap.exe`,
-`oxyd.dll` enthält den Oxyd-Code (`RunWinMain`), dazu kommt `oxyd-cli.exe`.
+`oxyd.dll` enthält den Oxyd-Code (`RunWinMain`), dazu kommen `oxyd-cli.exe`,
+`oxyd.ico` und `LICENSE`.
 
 `oxyd https://example.com` bzw. `oxyd.exe C:\Pfad\notiz.md` öffnet Adressen in
 Tabs oder lokale `.md`-, `.markdown`- und `.txt`-Dateien direkt im Editor.
@@ -119,14 +136,17 @@ sie starten lokale HTTP-Server und fahren die Browser sauber wieder herunter:
 
 ```powershell
 $env:PYTHONIOENCODING = "utf-8"
-python tests/research.py --runs 5   # komplette Recherche inkl. Belegen (evidence/results)
-python tests/extract.py             # extract --json, Viewport, Screenshots, Tab-Auswahl
-python tests/security.py            # Windows-Sandbox-Integrität, CDP-/CSRF-/oxyd-ui-Schutz und Werbeblocker
-python tests/sessions.py            # Profiltrennung, Temporär/Privat, .onion-Sperre, PID-Schutz
-python tests/tor_offline.py         # Tor-SOCKS5/DNS/Loopback/Fail-closed über lokales Fixture (kein Netz)
-python tests/desktop.py             # echtes Fenster: Tastenkürzel, Lesezeichen, Sitzungswiederherstellung
+python tests/cef_version.py          # CEF-Version, Pending-Sperre und SHA-1-Prüfung in build-win.ps1
+python tests/release_assets.py       # Installer-/Release-Verträge (Icon, AppId, Altdateien, Stage)
+python tests/research.py --runs 5    # komplette Recherche inkl. Belegen (evidence/results)
+python tests/extract.py              # extract --json, Viewport, Screenshots, Tab-Auswahl
+python tests/security.py             # Windows-Sandbox-Integrität, CDP-/CSRF-/oxyd-ui-Schutz und Werbeblocker
+python tests/sessions.py             # Profiltrennung, Temporär/Privat, .onion-Sperre, PID-Schutz
+python tests/tor_offline.py          # Tor-SOCKS5/DNS/Loopback/Fail-closed über lokales Fixture (kein Netz)
+python tests/desktop.py              # echtes Fenster: Tastenkürzel, Lesezeichen, Sitzungswiederherstellung
 python tests/relaunch.py             # zweiter Start aktiviert die laufende Instanz statt Chromium zu öffnen
-python tests/dialogs.py             # echtes Fenster + Headless: alert/confirm/prompt, Berechtigungen, Downloads, PDF, beforeunload
+python tests/dialogs.py              # echtes Fenster + Headless: alert/confirm/prompt, Berechtigungen, Downloads, PDF, beforeunload
+python tests/layout.py               # lokal (nicht in CI), ohne SendInput: 100/125/150 %-Skalierung, Größenwechsel, Fokus
 ```
 
 `tests/desktop.py` und der Fenster-Teil von `tests/dialogs.py` öffnen ein
@@ -134,10 +154,13 @@ python tests/dialogs.py             # echtes Fenster + Headless: alert/confirm/p
 Lokal während der Läufe nicht an Maus oder Tastatur fassen. Beide laufen komplett
 offline gegen `127.0.0.1`; `tests/dialogs.py` isoliert zusätzlich `USERPROFILE`,
 sodass Downloads und PDF-Dateien garantiert im Temp-Ordner landen (kein echter
-Druckauftrag, kein Mikrofon-/Kamerazugriff ohne „Nein“).
+Druckauftrag, kein Mikrofon-/Kamerazugriff ohne „Nein“). `tests/layout.py`
+nutzt kein `SendInput` (nur `SetWindowPos` und Browser-lokales CDP).
 
 Die Push-CI auf GitHub Actions läuft ebenfalls auf `windows-latest` und führt
-Build, Bundle, Unit-/Engine-Tests, Clippy und diese acht Python-Tests aus.
+Build, Bundle, Installer-Test, Unit-/Engine-Tests, Clippy sowie die zehn
+CI-Python-Tests (`cef_version.py`, `release_assets.py` und die acht
+Browser-Integrationstests von `research.py` bis `dialogs.py`) aus.
 
 ### Optionaler Desktop-Benchmark (nicht Teil der CI)
 

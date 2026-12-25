@@ -237,6 +237,8 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
   Nur der Veröffentlichungsjob hat Schreibrechte. Ein vorhandener Tag muss
   auf den geprüften Commit zeigen. Nur beim manuellen Start darf ein fehlender
   Tag für diesen Commit angelegt werden. Bestehende Releases werden nicht überschrieben.
-- Nächster Schritt: nach lokalen Prüfungen und grüner CI eine Windows-Beta-Version
-  (z. B. `0.3.0-beta.1` oder `0.3.0`) taggen und über den Release-Workflow
-  ausliefern; `README.md`-Release-Verweis und `CHANGELOG.md` dann final datieren.
+- Nächster Schritt: `0.3.0-beta.1` ist lokal vorbereitet (`CHANGELOG.md` auf
+  `2026-12-25` datiert, 17/17 lokale Checks grün); als Nächstes folgen
+  Commit/Push, Tag `v0.3.0-beta.1` sowie der CI- und Release-Workflow (inkl.
+  `cargo audit` und isoliertem Installer-Test). Danach den `README.md`-Hinweis
+  auf das veröffentlichte Release aktualisieren.

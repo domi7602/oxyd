@@ -1,5 +1,6 @@
 [package]
 name = "oxyd"
+version.workspace = true
 edition = "2024"
 publish = false
 description = "Ein eigener Chromium-Browser für Windows x64 (Rust, CEF)"

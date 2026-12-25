@@ -159,6 +159,45 @@ fn brand_manager(frame: &Frame) {
     frame.execute_java_script(Some(&CefString::from(script.as_str())), None, 0);
 }
 
+fn escape_html(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&#39;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn percent_encode_utf8(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+fn load_error_data_url(failed_url: &str, error_text: &str, error_code: i32) -> String {
+    let failed_url = escape_html(failed_url);
+    let error_text = escape_html(error_text);
+    let html = format!(
+        "<html><body bgcolor=\"white\"><h2>Failed to load URL {failed_url} with error {error_text} ({error_code}).</h2></body></html>"
+    );
+    format!("data:text/html;charset=utf-8,{}", percent_encode_utf8(&html))
+}
+
 fn get_data_uri(data: &[u8], mime_type: &str) -> String {
     let data = CefString::from(&base64_encode(Some(data)));
     let uri = CefString::from(&uriencode(Some(&data), 0)).to_string();
@@ -379,20 +418,10 @@ impl SimpleHandler {
 
         let Some(frame) = frame else { return };
 
-        // Display a load error message using a data: URI.
+        // Display a load error message using a percent-encoded data: URI with HTML escaping.
         let error_text = error_text.map(CefString::to_string).unwrap_or_default();
         let failed_url = failed_url.map(CefString::to_string).unwrap_or_default();
-        let data = format!(
-            r#"
-            <html>
-                <body bgcolor="white">
-                    <h2>Failed to load URL {failed_url} with error {error_text} ({error_code}).</h2>
-                </body>
-            </html>
-            "#
-        );
-
-        let uri = get_data_uri(data.as_bytes(), "text/html");
+        let uri = load_error_data_url(&failed_url, &error_text, error_code);
         let uri = CefString::from(uri.as_str());
         frame.load_url(Some(&uri));
     }
@@ -957,5 +986,33 @@ wrap_download_handler! {
             }
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{escape_html, load_error_data_url, percent_encode_utf8};
+
+    #[test]
+    fn load_error_url_escapes_html_and_percent_encodes_delimiters() {
+        let uri = load_error_data_url(
+            "https://example.invalid/a?x=1#frag%20<script>alert('x')</script>&\"q\"",
+            "ERR_FAILED <b>boom</b>",
+            -2,
+        );
+        assert!(uri.starts_with("data:text/html;charset=utf-8,"));
+        let payload = uri.strip_prefix("data:text/html;charset=utf-8,").unwrap();
+        assert!(!payload.contains('<'));
+        assert!(!payload.contains('>'));
+        assert!(!payload.contains('#'));
+        assert!(!payload.contains('?'));
+        assert!(!payload.contains('"'));
+        assert!(!payload.contains('\''));
+        let expected_url = escape_html("https://example.invalid/a?x=1#frag%20<script>alert('x')</script>&\"q\"");
+        let expected_err = escape_html("ERR_FAILED <b>boom</b>");
+        assert!(payload.contains(&percent_encode_utf8(&expected_url)));
+        assert!(payload.contains(&percent_encode_utf8(&expected_err)));
+        assert!(!expected_url.contains("<script>"));
+        assert!(!expected_err.contains("<b>"));
     }
 }

@@ -1,5 +1,6 @@
 [package]
 name = "oxyd-cli"
+version.workspace = true
 edition = "2024"
 publish = false
 description = "CDP-Kommandozeile fuer den oxyd-Browser (Agenten-Steuerung)"

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unveröffentlicht
+## 0.3.0-beta.1 – 2026-12-25
 
 ### Installer und Updates
 
@@ -12,18 +12,41 @@
   Installationsordner, schließt laufende Oxyd-Prozesse und entfernt die
   veralteten Dateien `bootstrap.exe`, `bootstrapc.exe` und `oxyd_helper.exe`.
   Profildaten bleiben bei Update und Deinstallation erhalten.
-- **Isolierter Installer-Test:** CI und Release-Workflow installieren, reparieren
-  und deinstallieren den Installer in einem temporären Benutzerprofil. Der Test
+- **Isolierter Installer-Test:** CI und Release-Workflow installieren,
+  aktualisieren (inkl. überschriebener `oxyd.dll` und laufender Prozesse) und
+  deinstallieren den Installer in einem temporären Benutzerprofil. Der Test
   nutzt eine eigene `AppId`, einen eigenen Namen und deaktivierte
   Shell-Verknüpfungen. Ein echter Upgrade-Pfad von `0.0.0-legacy` auf die aktuelle
   Version prüft Altdateien, laufende Prozesse, externe Icons,
   Deinstallationseintrag und Erhalt beider Profilbereiche.
 - **Reproduzierbarerer Build:** Das Bundle wird vor jedem Build sauber neu
   angelegt. Inno Setup ist auf **6.7.4** mit festem SHA-256 gepinnt; der
-  Installer installiert strikt nur für den aktuellen Benutzer.
+  Installer installiert strikt nur für den aktuellen Benutzer. `scripts/build-win.ps1`
+  unterstützt `-SkipBuild`, `-SkipCefDownload`, eine `.pending`-Sperre bei
+  abgebrochenem CEF-Abgleich sowie eine `ProductVersion`-Prüfung von
+  `libcef.dll` und kopiert `LICENSE` SHA-256-geprüft nach `target\bundle\`.
+- **Release-Readiness-Fixes:**
+  - `AppId`-Escaping in `scripts/oxyd.iss` und `scripts/build-installer.ps1`
+    auf einfaches `}` am Ende korrigiert (`tests/release_assets.py` angepasst),
+    damit die Anwendungs-ID mit `v0.2.0` übereinstimmt (Inno entescapet nur
+    `{{`, nicht `}}`).
+  - `scripts/build-installer.ps1` prüft im Stage-Check nun alle zentralen
+    Laufzeitdateien (`oxyd.exe`, `oxyd.dll`, `oxyd-cli.exe`, `libcef.dll`,
+    `icudtl.dat`, `resources.pak`, `locales`, `oxyd.ico`, `LICENSE`).
+  - `.github/workflows/release.yml` setzt `--prerelease` für Prerelease-Tags
+    (z. B. `0.3.0-beta.1`) und `persist-credentials: false` im `publish`-Job.
+  - `oxyd-cli/src/main.rs`: `insert()` wartet vor `Enter` nun begrenzt auf den
+    sichtbaren Feld-Commit statt blind 50 ms zu schlafen.
+  - Cargo-Paketversion für `oxyd` und `oxyd-cli` auf `0.3.0-beta.1` gesetzt
+    (`Cargo.lock` entsprechend aktualisiert).
 
 ### Browser und Tor
 
+- **Focus-Startseite, Chrome und Alltags-Verbesserungen:** Überarbeitete
+  Focus-Startseite mit echten Arbeitsbereichen und Verlauf, einheitliche
+  Tab-Breiten und Anzeige des Startfensters erst nach geladener Startseite;
+  dazu Einstellungssuche, verbesserte Fokusführung und Downloadstatus sowie
+  Koordination paralleler Tab-Aufrufe und Adblock-Ausnahmen.
 - **Zweiter Start aktiviert die laufende Oxyd-Instanz:** CEFs
   `OnAlreadyRunningAppRelaunch` wird jetzt behandelt. Ein zweiter Start über
   Startmenü oder Verknüpfung stellt das bestehende Oxyd-Fenster wieder her und
@@ -171,7 +194,7 @@
 
 ### Tests
 
-- **Neu: `tests/dialogs.py` (offline, acht Offline-Suiten in `ci.yml`):**
+- **Neu: `tests/dialogs.py` (offline, in `ci.yml` – insgesamt zehn Python-Tests inkl. `cef_version.py`, `release_assets.py` und `relaunch.py`):**
   Prüft im echten sichtbaren Fenster mit isoliertem `USERPROFILE` und lokalen
   HTTP-Servern auf `127.0.0.1` (`#32770`- und eigene Win32-Fenster, Buttons per
   `BM_CLICK`, Strg+P per fail-closed `SendInput`, Prozessbäume per Win32-
@@ -272,6 +295,14 @@
 - Interne `oxyd-ui:`-Aktionen bleiben durch zufälligen Prozess-Token, Geste,
   Hauptframe und Absender-URL geschützt; Atomar-Schreiben (`create_new`,
   `fsync`, `rename`) ersetzt Symlinks am Ziel statt ihnen zu folgen.
+- **Weitere Sicherheitshärtungen (Release-Readiness):** `on_load_error`
+  (`simple_handler/mod.rs`) HTML-escapet und percent-encodet `failed_url` und
+  `error_text` in der `data:`-Fehlerseite; `page_styles_css_for` (`mods.rs`)
+  prüft die Symlink-Grenze per `canonicalize` + `starts_with`, und
+  `strip_external_imports` filtert zusätzlich Kommentare, Inline-`@import` und
+  ersetzt externe `url(...)`-Aufrufe durch `url("data:,")`; Downloads in
+  `tor.rs` und `adblock.rs` erzwingen HTTPS auch über Redirects
+  (`--proto =https`/`--proto-redir =https`).
 
 ### Windows-Build und `oxyd-cli`
 
@@ -315,10 +346,19 @@
     `security.sh`) sowie nicht mehr passende Linux-Fixtures. Die Fenster-
     Tastenkürzel und Sitzungswiederherstellung deckt seitdem `tests/desktop.py`
     nativ auf Windows ab (siehe Roadmap).
-- Release-Workflow baut eigenständig Windows-Installer und Portable-ZIP
-  ohne `needs: deb` und legt das GitHub-Release selbst an; `SHA256SUMS`
-  für die Windows-Artefakte. CEF-Download exakt gepinnt und per SHA-1/Größe
-  aus dem offiziellen Buildindex geprüft.
+  - Ergänzt: `tests/cef_version.py` (CEF-Version, Pending-Sperre und SHA-1-Prüfung
+    in `build-win.ps1`), `tests/release_assets.py` (Installer-/Release-Verträge),
+    `tests/layout.py` (lokal, ohne `SendInput`: 100/125/150-%-Skalierung,
+    Größenwechsel und Fokus), `tests/performance.py` (optionaler Benchmark) sowie
+    Release-Readiness-Fixes in `tests/research.py` (`import os` und
+    standardmäßige Diagnoseausgabe bei `#query`-Timeout) und
+    `tests/security.py` (verschärfte WebSocket-Ablehnungsprüfung).
+- Release-Workflow ruft `.github/workflows/ci.yml` mit `release_bundle: true`
+  auf, verpackt das geprüfte Bundle ohne Neubau als Windows-Installer,
+  Portable-ZIP und `SHA256SUMS`, prüft Release-Tag (kein Überschreiben
+  bestehender Releases), setzt `--prerelease` für Prerelease-Tags und
+  `persist-credentials: false` im `publish`-Job. CEF-Download exakt gepinnt
+  und per SHA-1/Größe aus dem offiziellen Buildindex geprüft.
 - Vorbereitete Windows-Basis aus der Phase vor der Umstellung: Registry-Theme,
   PowerShell-Dialoge, Loopback-IPC, Multi-Size-Icons und
   Prozess-Startzeiten per `GetProcessTimes`.
