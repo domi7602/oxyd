@@ -237,8 +237,11 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
   Nur der Veröffentlichungsjob hat Schreibrechte. Ein vorhandener Tag muss
   auf den geprüften Commit zeigen. Nur beim manuellen Start darf ein fehlender
   Tag für diesen Commit angelegt werden. Bestehende Releases werden nicht überschrieben.
-- Nächster Schritt: `0.3.0-beta.1` ist lokal vorbereitet (`CHANGELOG.md` auf
-  `2026-12-25` datiert, 17/17 lokale Checks grün); als Nächstes folgen
-  Commit/Push, Tag `v0.3.0-beta.1` sowie der CI- und Release-Workflow (inkl.
-  `cargo audit` und isoliertem Installer-Test). Danach den `README.md`-Hinweis
-  auf das veröffentlichte Release aktualisieren.
+- Stand: `0.3.0-beta.1` ist als Pre-Release auf GitHub veröffentlicht
+  (Tag `v0.3.0-beta.1` auf `6708331`). Der CI- und Release-Workflow (inkl.
+  `cargo audit`, isoliertem Installer-Test und allen Offline-Suiten) ist
+  vollständig grün durchgelaufen und hat `oxyd_0.3.0-beta.1_win64_setup.exe`,
+  `oxyd_0.3.0-beta.1_win64_portable.zip` und `SHA256SUMS` veröffentlicht; der
+  `README.md`-Hinweis zeigt auf das Release. Als Nächstes folgen die offenen
+  Sicherheits- und Alltagspunkte aus §2–§4 (Code-Signing, Auto-Update,
+  mehrtägige Win-11-Erprobung, Tor unter Zensur/Conjure-Wiederholung).

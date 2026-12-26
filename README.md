@@ -22,11 +22,11 @@ stehen im Archiv der Tags bis einschließlich `v0.2.0` (siehe `CHANGELOG.md`).
 
 ## Installieren (Windows x64)
 
-Unter [Releases](https://github.com/domi7602/oxyd/releases) stehen zwei Varianten
-(das Release-Archiv enthält bislang Versionen bis `0.2.0`; die erste
-Windows-only-Beta `0.3.0-beta.1` ist lokal vorbereitet, aber noch nicht auf
-GitHub getaggt/veröffentlicht – sie enthält ausschließlich Windows-Pakete,
-`SHA256SUMS` und weiterhin unsignierte Binaries mit SmartScreen-Hinweis):
+Unter [Releases](https://github.com/domi7602/oxyd/releases) steht mit
+[`v0.3.0-beta.1`](https://github.com/domi7602/oxyd/releases/tag/v0.3.0-beta.1)
+die aktuelle Windows-only-Beta zum Download bereit (daneben liegt im Archiv
+weiterhin `0.2.0`). Die Beta enthält ausschließlich Windows-Pakete,
+`SHA256SUMS` und weiterhin unsignierte Binaries mit SmartScreen-Hinweis:
 
 - **`oxyd_<version>_win64_setup.exe`** – Installer für den aktuellen Benutzer
   (ohne Admin-Rechte), legt auf Wunsch eine Desktop-Verknüpfung und einen
