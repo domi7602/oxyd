@@ -92,11 +92,18 @@ fn mutate_folders(edit: impl FnOnce(&mut HashMap<String, String>) -> bool) -> io
     Ok(true)
 }
 
+fn is_reserved_folder_name(name: &str) -> bool {
+    name == "__new__"
+}
+
 pub(super) fn set_folder(url: &str, folder: &str) {
     if !super::pages::persistent() {
         return;
     }
     let trimmed = folder.trim();
+    if is_reserved_folder_name(trimmed) {
+        return;
+    }
     if let Err(e) = mutate_folders(|map| {
         if trimmed.is_empty() {
             map.remove(url).is_some()
@@ -129,7 +136,7 @@ fn existing_folders_for(
         .iter()
         .filter_map(|(_, url)| folders.get(url))
         .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty() && name != "__new__")
+        .filter(|name| !name.is_empty() && !is_reserved_folder_name(name))
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -1644,5 +1651,12 @@ mod tests {
             Some("Code")
         );
         assert!(!rename_folder_entries(&mut folders, "Code", "   "));
+    }
+
+    #[test]
+    fn reservierter_ordnername_wird_nicht_als_name_gesetzt() {
+        assert!(is_reserved_folder_name("__new__"));
+        assert!(!is_reserved_folder_name("Arbeit"));
+        assert!(!is_reserved_folder_name(""));
     }
 }

@@ -1308,10 +1308,15 @@ wrap_task! {
 wrap_task! {
     struct ResetTabTask {
         browser_id: i32,
+        only_js: bool,
     }
     impl Task {
         fn execute(&self) {
-            reset_tab(self.browser_id);
+            if self.only_js {
+                reset_js_dialogs(self.browser_id);
+            } else {
+                reset_tab(self.browser_id);
+            }
         }
     }
 }
@@ -1816,14 +1821,30 @@ pub(crate) fn show_modal(
     );
 }
 
-/// Closes any open modal sheet or permission bubble belonging to `browser_id`
-/// and invokes pending callbacks safely with `DialogResult::Dismiss`.
+fn is_js_dialog_kind(kind: &str) -> bool {
+    matches!(kind, "alert" | "confirm" | "prompt" | "beforeunload")
+}
+
+/// Closes all open dialogs belonging to `browser_id` (tab close) and invokes
+/// pending callbacks with `DialogResult::Dismiss`.
 pub(crate) fn reset_tab(browser_id: i32) {
     if currently_on(ThreadId::UI) == 0 {
-        post_task(ThreadId::UI, Some(&mut ResetTabTask::new(browser_id)));
+        post_task(ThreadId::UI, Some(&mut ResetTabTask::new(browser_id, false)));
         return;
     }
     close_matching_dialogs(|e| e.browser_id == Some(browser_id));
+}
+
+/// Closes only open JavaScript dialogs (`alert`/`confirm`/`prompt`/`beforeunload`)
+/// of `browser_id` after CEF's `on_reset_dialog_state`. HTTP-Auth, Berechtigungen,
+/// Editor- und Lesezeichen-Rueckfragen desselben Tabs duerfen von einem JS-Dialog
+/// (bzw. dessen `cont()`) nicht mitgeschlossen werden.
+pub(crate) fn reset_js_dialogs(browser_id: i32) {
+    if currently_on(ThreadId::UI) == 0 {
+        post_task(ThreadId::UI, Some(&mut ResetTabTask::new(browser_id, true)));
+        return;
+    }
+    close_matching_dialogs(|e| e.browser_id == Some(browser_id) && is_js_dialog_kind(e.kind));
 }
 
 /// Shows the unified Chrome-style Bookmark Editor bubble.
@@ -2513,5 +2534,15 @@ mod tests {
             classify_window_close(["alert", "beforeunload"]),
             CloseDeferral::DeferWithoutResume
         );
+    }
+
+    #[test]
+    fn js_dialog_reset_filter_schuetzt_andere_dialogarten() {
+        for kind in ["alert", "confirm", "prompt", "beforeunload"] {
+            assert!(is_js_dialog_kind(kind), "{kind} ist ein JS-Dialog");
+        }
+        for kind in ["auth", "permission", "bookmark", "editor", "toast"] {
+            assert!(!is_js_dialog_kind(kind), "{kind} darf nicht per JS-Reset sterben");
+        }
     }
 }

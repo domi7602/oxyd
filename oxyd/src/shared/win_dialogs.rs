@@ -351,7 +351,7 @@ wrap_jsdialog_handler! {
             prune_expired_dialog_times(id);
             if !super::headless_active() {
                 let _guard = ScopedCell::set(&RESETTING_JS_BROWSER, id);
-                dialogs::reset_tab(id);
+                dialogs::reset_js_dialogs(id);
             }
         }
     }

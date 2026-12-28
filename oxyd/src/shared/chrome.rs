@@ -282,6 +282,7 @@ thread_local! {
     static PREFS: RefCell<Preferences> = RefCell::new(Preferences::load());
     static HOME: String = super::html_data_url(include_str!("../../resources/home.html"));
     static WINDOW_CLOSE: std::cell::Cell<Option<i32>> = const { std::cell::Cell::new(None) };
+    static CAN_CLOSE_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static WINDOWS: RefCell<std::collections::BTreeMap<i32, Ui>> = const { RefCell::new(std::collections::BTreeMap::new()) };
     static CURRENT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
     static NEXT_ID: std::cell::Cell<i32> = const { std::cell::Cell::new(1) };
@@ -2113,7 +2114,40 @@ fn remove_tab(id: i32) {
 }
 
 pub fn can_close() -> i32 {
-    if dialogs::defer_window_close(CURRENT.get()) {
+    // CEF ruft CanClose beim Schliessen teils reentrant auf (TryCloseBrowser ->
+    // DoClose -> weitere Close-Notification). Im inneren Aufruf nicht erneut
+    // try_close_browser starten (sonst inner 1 / outer 0 -> Fensterclose wird
+    // nach bereits gestartetem Browser-Close abgebrochen).
+    let depth = CAN_CLOSE_DEPTH.with(|d| {
+        let v = d.get();
+        d.set(v.saturating_add(1));
+        v
+    });
+    struct DepthGuard;
+    impl Drop for DepthGuard {
+        fn drop(&mut self) {
+            CAN_CLOSE_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        }
+    }
+    let _guard = DepthGuard;
+    if depth > 0 {
+        return 1;
+    }
+
+    // Laeuft der CEF-Browser-Close bereits obligatorisch (is_ready_to_be_closed),
+    // darf ein Oxyd-Modal ihn nicht mehr aufhalten – sonst bleibt CEF laut
+    // cef_browser.h im teilgeschlossenen Zustand haengen.
+    let any_ready = UI.with_borrow(|state| {
+        state.as_ref().is_some_and(|ui| {
+            ui.tabs.iter().any(|t| {
+                t.view
+                    .browser()
+                    .and_then(|b| b.host())
+                    .is_some_and(|h| h.is_ready_to_be_closed() != 0)
+            })
+        })
+    });
+    if !any_ready && dialogs::defer_window_close(CURRENT.get()) {
         return 0;
     }
     let views = UI.with_borrow(|state| {
@@ -2126,12 +2160,17 @@ pub fn can_close() -> i32 {
         let Some(browser) = view.browser() else {
             continue;
         };
-        if let Some(host) = browser.host() {
-            WINDOW_CLOSE.with(|pending| pending.set(Some(browser.identifier())));
-            if host.try_close_browser() == 0 {
-                return 0;
-            }
-            WINDOW_CLOSE.with(|pending| pending.set(None));
+        let Some(host) = browser.host() else {
+            continue;
+        };
+        if host.is_ready_to_be_closed() != 0 {
+            continue;
+        }
+        WINDOW_CLOSE.with(|pending| pending.set(Some(browser.identifier())));
+        let ready = host.try_close_browser();
+        WINDOW_CLOSE.with(|pending| pending.set(None));
+        if ready == 0 {
+            return 0;
         }
     }
     1
