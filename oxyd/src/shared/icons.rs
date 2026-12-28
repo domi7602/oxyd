@@ -76,7 +76,11 @@ macro_rules! themed {
 themed! {
     back => "back.png";
     bookmark_outline => "star.png";
+    close => "close.png";
+    clock => "clock.png";
     forward => "forward.png";
+    globe => "globe.png";
+    home => "home.png";
     menu => "menu.png";
     reload => "reload.png";
     search => "search.png";

@@ -19,7 +19,9 @@ from pathlib import Path
 import subprocess
 
 ICONS = Path(__file__).resolve().parents[1] / "oxyd" / "resources" / "icons"
-LINE_ICONS = ["back", "forward", "home", "menu", "new", "reload", "search", "shield", "star", "tabs", "stop"]
+# Die Omnibox-Icons clock/globe/close zeichnet scripts/make-omnibox-icons.py
+# (reine Stdlib, ohne Pillow); hier nur fuer die Light-Ableitung gelistet.
+LINE_ICONS = ["back", "forward", "home", "menu", "new", "reload", "search", "shield", "star", "tabs", "stop", "clock", "globe", "close"]
 # Dunkles Tintenfarbton fuer hellflaechen, nahe an theme.rs (Palette.text_muted).
 INK = (60, 66, 76)
 # Helle Linienfarbe wie bei den bestehenden Icons.

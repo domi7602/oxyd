@@ -224,7 +224,7 @@ fn suggest(query: &str) -> Vec<Suggestion> {
             } else {
                 title
             },
-            subtitle: format!("{} · {}", Kind::Bookmark.label(), pretty_url(&url)),
+            subtitle: pretty_url(&url),
             url,
             kind: Kind::Bookmark,
         });
@@ -237,7 +237,7 @@ fn suggest(query: &str) -> Vec<Suggestion> {
         }
         items.push(Suggestion {
             title: visit.title,
-            subtitle: format!("{} · {}", Kind::History.label(), pretty_url(&visit.url)),
+            subtitle: pretty_url(&visit.url),
             url: visit.url,
             kind: Kind::History,
         });
@@ -260,7 +260,7 @@ fn suggest(query: &str) -> Vec<Suggestion> {
                     } else {
                         tab.title.clone()
                     },
-                    subtitle: format!("{} · {}", kind.label(), pretty_url(&tab.url)),
+                    subtitle: pretty_url(&tab.url),
                     url: tab.url.clone(),
                     kind,
                 });
@@ -292,8 +292,7 @@ fn kind_bonus(kind: Kind) -> u32 {
 
 struct RowViews {
     panel: Panel,
-    title: LabelButton,
-    subtitle: LabelButton,
+    background: Vec<View>,
 }
 
 pub(super) struct Omnibox {
@@ -365,9 +364,9 @@ impl Omnibox {
             } else {
                 theme::palette().surface
             };
-            View::from(&row.panel).set_background_color(background);
-            View::from(&row.title).set_background_color(background);
-            View::from(&row.subtitle).set_background_color(background);
+            for view in &row.background {
+                view.set_background_color(background);
+            }
         }
     }
 
@@ -436,18 +435,61 @@ impl Omnibox {
 
 fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
     let panel = themed_panel(PanelKind::Surface)?;
-    panel.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 0,
-        between_child_spacing: 0,
+    let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: theme::SPACE_MD,
         inside_border_insets: Insets {
             top: 5,
             left: theme::SPACE_LG,
             bottom: 5,
             right: theme::SPACE_LG,
         },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        ..Default::default()
+    }))?;
+
+    // Linkes Symbol: Favicon der Seite, sonst Kategorie-Icon. Klick
+    // navigiert wie auf die Zeile – der graue Rest der Zeile bleibt nur
+    // bequemere Trefferflaeche.
+    let mut icon_delegate = SuggestionButton::new(item.url.clone(), item.kind);
+    let icon = label_button_create(Some(&mut icon_delegate), Some(&CefString::from("")))?;
+    icon.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    icon.set_focusable(0);
+    icon.set_ink_drop_enabled(0);
+    icon.set_tooltip_text(Some(&CefString::from(item.kind.label())));
+    icon.set_accessible_name(Some(&CefString::from(item.kind.label())));
+    icon.set_minimum_size(Some(&Size {
+        width: 18,
+        height: 18,
+    }));
+    icon.set_maximum_size(Some(&Size {
+        width: 18,
+        height: 18,
+    }));
+    let mut icon_view = View::from(&icon);
+    icon_view.set_background_color(theme::palette().surface);
+    if let Some(mut image) = suggestion_icon(item) {
+        icon.set_image(ButtonState::NORMAL, Some(&mut image));
+    }
+    panel.add_child_view(Some(&mut icon_view));
+
+    // Textspalte (Titel + Untertitel) nimmt den restlichen Zeilenplatz ein.
+    let text = themed_panel(PanelKind::Surface)?;
+    text.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        between_child_spacing: 0,
+        inside_border_insets: Insets {
+            top: 0,
+            left: 0,
+            bottom: 0,
+            right: 0,
+        },
         cross_axis_alignment: AxisAlignment::STRETCH,
         ..Default::default()
     }))?;
+    let mut text_view = View::from(&text);
+    text_view.set_background_color(theme::palette().surface);
+    layout.set_flex_for_view(Some(&mut text_view), 1);
 
     let mut title_delegate = SuggestionButton::new(item.url.clone(), item.kind);
     let title = label_button_create(
@@ -465,7 +507,8 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
         width: i32::MAX,
         height: 24,
     }));
-    View::from(&title).set_background_color(theme::palette().surface);
+    let mut title_view = View::from(&title);
+    title_view.set_background_color(theme::palette().surface);
 
     let mut subtitle_delegate = SuggestionButton::new(item.url.clone(), item.kind);
     let subtitle = label_button_create(
@@ -483,15 +526,74 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
         width: i32::MAX,
         height: 22,
     }));
-    View::from(&subtitle).set_background_color(theme::palette().surface);
+    let mut subtitle_view = View::from(&subtitle);
+    subtitle_view.set_background_color(theme::palette().surface);
+    text.add_child_view(Some(&mut title_view));
+    text.add_child_view(Some(&mut subtitle_view));
+    panel.add_child_view(Some(&mut text_view));
 
-    panel.add_child_view(Some(&mut View::from(&title)));
-    panel.add_child_view(Some(&mut View::from(&subtitle)));
-    Some(RowViews {
-        panel,
-        title,
-        subtitle,
-    })
+    // Rechter Rand: Verlaufseinträge lassen sich direkt wieder löschen,
+    // ohne die Verlaufsseite zu öffnen.
+    let mut background = vec![
+        View::from(&panel),
+        icon_view,
+        text_view,
+        title_view,
+        subtitle_view,
+    ];
+    if item.kind == Kind::History {
+        let mut remove_delegate = RemoveButton::new(item.url.clone());
+        let remove = label_button_create(Some(&mut remove_delegate), Some(&CefString::from("")))?;
+        remove.set_horizontal_alignment(HorizontalAlignment::CENTER);
+        remove.set_focusable(0);
+        remove.set_ink_drop_enabled(0);
+        remove.set_tooltip_text(Some(&CefString::from("Aus Verlauf entfernen")));
+        remove.set_accessible_name(Some(&CefString::from("Aus Verlauf entfernen")));
+        remove.set_minimum_size(Some(&Size {
+            width: 18,
+            height: 18,
+        }));
+        remove.set_maximum_size(Some(&Size {
+            width: 18,
+            height: 18,
+        }));
+        let mut remove_view = View::from(&remove);
+        remove_view.set_background_color(theme::palette().surface);
+        if let Some(mut image) = image_create() {
+            image.add_png(2.0, Some(crate::shared::icons::close()));
+            remove.set_image(ButtonState::NORMAL, Some(&mut image));
+        }
+        panel.add_child_view(Some(&mut remove_view));
+        background.push(remove_view);
+    }
+    Some(RowViews { panel, background })
+}
+
+/// Favicon der Seite aus dem Icon-Cache; fehlt es, das Kategorie-Icon.
+fn suggestion_icon(item: &Suggestion) -> Option<Image> {
+    let image = image_create()?;
+    // Heruntergeladene Favicons sind 32px; bei Skala 2.0 also 16 DIP.
+    if let Some(icon) = super::tabs::cached_icon(&item.url)
+        && let Some(bytes) = png_bytes(&icon)
+        && image.add_png(2.0, Some(&bytes)) != 0
+    {
+        return Some(image);
+    }
+    let image = image_create()?;
+    let kind_icon = match item.kind {
+        Kind::History => crate::shared::icons::clock(),
+        Kind::Bookmark => crate::shared::icons::bookmark_outline(),
+        Kind::Tab(_) => crate::shared::icons::tabs(),
+        Kind::Search => crate::shared::icons::search(),
+        Kind::Url => crate::shared::icons::globe(),
+    };
+    (image.add_png(2.0, Some(kind_icon)) != 0).then_some(image)
+}
+
+/// `data:image/png;base64,…` aus dem Icon-Cache zu rohen PNG-Bytes.
+fn png_bytes(data: &str) -> Option<Vec<u8>> {
+    let payload = data.strip_prefix("data:image/png;base64,")?;
+    crate::shared::adblock_resources::decode_base64(payload)
 }
 
 wrap_button_delegate! {
@@ -507,6 +609,43 @@ wrap_button_delegate! {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
             activate_url(&self.url, self.kind);
         }
+    }
+}
+
+wrap_button_delegate! {
+    struct RemoveButton { url: String, }
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(theme::palette().surface);
+            }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            remove_from_history(&self.url);
+        }
+    }
+}
+
+/// Eintrag aus dem Klartext-Verlauf entfernen und die offene Vorschlags-
+/// liste direkt neu aufbauen, damit die Zeile sofort verschwindet.
+fn remove_from_history(url: &str) {
+    let mut history = load_history();
+    if !history.iter().any(|visit| visit.url == url) {
+        return;
+    }
+    history.retain(|visit| visit.url != url);
+    if let Err(error) = save_history(&history) {
+        eprintln!("Verlauf: {error}");
+        return;
+    }
+    // Aktuellen Suchtext aus dem Adressfeld übernehmen, damit die Liste
+    // ohne Flackern neu befüllt wird; ist das Feld schon weg, schließt
+    // das Ausblenden ohnehin.
+    let text = super::address().map(|field| CefString::from(&field.text()).to_string());
+    if let Some(text) = text {
+        show_for_text(&text);
     }
 }
 
@@ -585,7 +724,7 @@ pub(super) fn submit(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, pretty_url, score, suggest};
+    use super::{Kind, png_bytes, pretty_url, score, suggest};
 
     #[test]
     fn bewertet_urls_titel_und_teiltreffer() {
@@ -610,5 +749,23 @@ mod tests {
     #[test]
     fn leerer_anfang_hat_keine_suchaktion() {
         assert!(suggest("").iter().all(|item| item.kind != Kind::Search));
+    }
+
+    #[test]
+    fn ohne_vorschlaege_kein_eintrag_ohne_urltreffer() {
+        // "zzz" trifft weder Titel noch URL der eingebauten Kandidaten.
+        let items = suggest("zzz-nichts-treffendes-12345");
+        assert!(items.len() <= 2);
+    }
+
+    #[test]
+    fn datenurl_zu_png_bytes() {
+        // "iVBORw0KGgo=" ist die PNG-Magic als base64.
+        let data = "data:image/png;base64,iVBORw0KGgo=";
+        let bytes = png_bytes(data).expect("base64 wird dekodiert");
+        assert_eq!(bytes, vec![0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+        assert!(png_bytes("data:text/html;base64,PGI+").is_none());
+        assert!(png_bytes("keine-daten-url").is_none());
+        assert!(png_bytes("data:image/png;base64,!!!").is_none());
     }
 }
