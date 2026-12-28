@@ -68,7 +68,7 @@ thread_local! {
     static DIALOG_TIMES: RefCell<HashMap<i32, Vec<Instant>>> = RefCell::new(HashMap::new());
     static DIALOG_GEN: RefCell<HashMap<i32, u64>> = RefCell::new(HashMap::new());
     static RESETTING_JS_BROWSER: Cell<Option<i32>> = const { Cell::new(None) };
-    static DISMISSING_PERMISSION_PROMPT: Cell<Option<u64>> = const { Cell::new(None) };
+    static DISMISSING_PERMISSION_PROMPT: Cell<Option<(i32, u64)>> = const { Cell::new(None) };
     static LAST_PDF_EXPORT: RefCell<HashMap<(i32, bool), Instant>> = RefCell::new(HashMap::new());
 }
 
@@ -228,7 +228,11 @@ wrap_task! {
             dialogs::show_modal(self.browser_id, spec, move |res| {
                 let reset = RESETTING_JS_BROWSER.with(|r| r.get()) == Some(key_id);
                 if is_before_unload {
-                    let ok = if reset {
+                    // Dismiss (implizites Schliessen oder Queue-Purge) darf ohne
+                    // sichtbare Nutzerbestaetigung nie „Verlassen“ ausloesen.
+                    let ok = if matches!(res, DialogResult::Dismiss) {
+                        0
+                    } else if reset {
                         fallback_ok
                     } else {
                         i32::from(matches!(res, DialogResult::Submit(_)))
@@ -536,7 +540,8 @@ wrap_permission_handler! {
                 move |res| {
                     // Wenn CEF den Prompt bereits ueber on_dismiss_permission_prompt
                     // beendet hat, den Callback nicht reentrant erneut ausloesen.
-                    if DISMISSING_PERMISSION_PROMPT.with(|p| p.get()) == Some(prompt_id) {
+                    // Pro Browser scopen: prompt_id ist nur innerhalb eines WebContents eindeutig.
+                    if DISMISSING_PERMISSION_PROMPT.with(|p| p.get()) == Some((browser_id, prompt_id)) {
                         return;
                     }
                     cb.cont(permission_prompt_result(&res));
@@ -547,12 +552,13 @@ wrap_permission_handler! {
 
         fn on_dismiss_permission_prompt(
             &self,
-            _browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             prompt_id: u64,
             _result: PermissionRequestResult,
         ) {
-            let _guard = ScopedCell::set(&DISMISSING_PERMISSION_PROMPT, prompt_id);
-            dialogs::dismiss_permission(prompt_id);
+            let browser_id = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
+            let _guard = ScopedCell::set(&DISMISSING_PERMISSION_PROMPT, (browser_id, prompt_id));
+            dialogs::dismiss_permission(prompt_id, browser_id);
         }
     }
 }
@@ -858,7 +864,12 @@ pub fn print_page_as_pdf(browser: Option<&Browser>, user_initiated: bool) {
         scale: 1.0,
         ..Default::default()
     };
-    let mut cb = PdfDoneNotice::new(!super::headless_active() && user_initiated);
+    let target_window_id = super::chrome::for_browser_view(browser.identifier())
+        .and_then(|v| v.window())
+        .map(|w| w.id())
+        .filter(|&id| id != 0);
+    let mut cb =
+        PdfDoneNotice::new(!super::headless_active() && user_initiated, target_window_id);
     let path_cef = CefString::from(path_str.as_str());
     host.print_to_pdf(Some(&path_cef), Some(&settings), Some(&mut cb));
 }
@@ -929,6 +940,7 @@ fn reveal_in_explorer(path: &Path) {
 wrap_pdf_print_callback! {
     pub struct PdfDoneNotice {
         show_dialog: bool,
+        target_window_id: Option<i32>,
     }
     impl PdfPrintCallback {
         fn on_pdf_print_finished(&self, path: Option<&CefString>, ok: ::std::os::raw::c_int) {
@@ -945,7 +957,8 @@ wrap_pdf_print_callback! {
                 let on_action: Option<Box<dyn FnOnce()>> = has_target.then(|| {
                     Box::new(move || reveal_in_explorer(&target)) as Box<dyn FnOnce()>
                 });
-                dialogs::show_toast(
+                dialogs::show_toast_targeted(
+                    self.target_window_id,
                     "check",
                     "PDF gespeichert",
                     &msg,
@@ -959,7 +972,8 @@ wrap_pdf_print_callback! {
                 } else {
                     format!("Die Seite konnte nicht als PDF gespeichert werden:\n{p}")
                 };
-                dialogs::show_toast(
+                dialogs::show_toast_targeted(
+                    self.target_window_id,
                     "warning",
                     "PDF-Export fehlgeschlagen",
                     &msg,

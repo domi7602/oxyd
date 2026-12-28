@@ -13,7 +13,7 @@ use crate::shared::{mods, session};
 use cef::*;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::hash::{BuildHasher, RandomState};
 use std::iter;
@@ -36,6 +36,9 @@ const BLUR_GRACE: Duration = Duration::from_millis(200);
 const BLUR_RECHECK_MS: i64 = 40;
 const READY_FALLBACK_MS: i64 = 80;
 const SHOW_FAILSAFE_MS: i64 = 600;
+/// Obergrenze fuer `oxyd-dialog:`-Aktions-URLs. Muss groesser sein als die
+/// laengste per HTML-`maxlength` moegliche URL-codierte Formulareingabe.
+const MAX_DIALOG_URL_LEN: usize = 256 * 1024;
 
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
@@ -49,6 +52,7 @@ thread_local! {
     );
     static DIALOGS: RefCell<HashMap<u64, DialogEntry>> = RefCell::new(HashMap::new());
     static PENDING_WINDOW_CLOSE: RefCell<HashSet<i32>> = RefCell::new(HashSet::new());
+    static MODAL_QUEUE: RefCell<VecDeque<QueuedModal>> = const { RefCell::new(VecDeque::new()) };
 }
 
 /// Outcome delivered at most once to a dialog callback.
@@ -424,7 +428,7 @@ fn default_card_size(kind: &str) -> (i32, i32) {
 }
 
 fn parse_dialog_action(raw_url: &str, expected_key: &str) -> Option<DialogAction> {
-    if expected_key.is_empty() || raw_url.len() > 16 * 1024 {
+    if expected_key.is_empty() || raw_url.len() > MAX_DIALOG_URL_LEN {
         return None;
     }
     let rest = raw_url.strip_prefix("oxyd-dialog:")?;
@@ -675,6 +679,46 @@ fn compute_dialog_bounds(
 // Core dialog host & lifecycle management
 // ---------------------------------------------------------------------------
 
+fn purge_queued_modals_where(pred: impl Fn(&QueuedModal) -> bool) {
+    let dropped = MODAL_QUEUE.with_borrow_mut(|q| drain_queued_modals_matching(q, pred));
+    for item in dropped {
+        (item.on_done)(DialogResult::Dismiss);
+    }
+}
+
+/// Laesst nach Abschluss eines Tab-Modals den naechsten wartenden Tab-Modal im
+/// selben Fenster aufsteigen (FIFO). Wird das Fenster geschlossen bzw. laeuft
+/// ein fortgesetzter Fenster-Close (`allow_next == false`), werden wartende
+/// Modale sauber mit `Dismiss` beendet statt neu geoeffnet.
+fn advance_modal_queue(parent_window_id: i32, allow_next: bool) {
+    loop {
+        let parent_alive = super::window_by_id(parent_window_id).is_some();
+        if !allow_next || !parent_alive {
+            purge_queued_modals_where(|m| m.parent_window_id == parent_window_id);
+            return;
+        }
+        let modal_already_open = DIALOGS.with_borrow(|map| {
+            map.values().any(|e| {
+                e.parent_window_id == parent_window_id
+                    && matches!(e.mode, DisplayMode::TabModal { .. })
+            })
+        });
+        if modal_already_open {
+            return;
+        }
+        let next = MODAL_QUEUE.with_borrow_mut(|q| pop_queued_modal_for_window(q, parent_window_id));
+        let Some(item) = next else {
+            return;
+        };
+        // Gepoppte Items muessen die Queue-Pruefung umgehen (bypass_queue = true):
+        // Sonst landet Q1 bei noch wartendem Q2 wieder hinten in der Queue und
+        // kein offenes Modal holt die Queue je wieder ab (Deadlock). Endet das
+        // oeffnen frueh mit Dismiss ohne neuen DIALOGS-Eintrag, laeuft die
+        // Schleife einfach mit dem naechsten wartenden Item weiter.
+        open_dialog_impl(item.params, item.on_done, true);
+    }
+}
+
 fn complete_dialog(dialog_id: u64, result: DialogResult, close_window: bool) {
     let Some(mut entry) = DIALOGS.with_borrow_mut(|map| map.remove(&dialog_id)) else {
         return;
@@ -693,18 +737,24 @@ fn complete_dialog(dialog_id: u64, result: DialogResult, close_window: bool) {
         cb(result);
     }
     if was_modal {
-        let should_resume_close = DIALOGS.with_borrow(|map| {
+        // Unbedingt konsumieren (nicht per Short-Circuit liegen lassen), damit kein
+        // veralteter Close-Marker spaeter einen unbeteiligten Dialog mitschliessst.
+        let close_pending =
+            PENDING_WINDOW_CLOSE.with_borrow_mut(|set| set.remove(&parent_window_id));
+        let no_modal_open = DIALOGS.with_borrow(|map| {
             !map.values().any(|e| {
                 e.parent_window_id == parent_window_id
                     && matches!(e.mode, DisplayMode::TabModal { .. })
             })
-        }) && PENDING_WINDOW_CLOSE.with_borrow_mut(|set| set.remove(&parent_window_id));
+        });
+        let should_resume_close = close_pending && no_modal_open;
         if should_resume_close {
             post_task(
                 ThreadId::UI,
                 Some(&mut DeferredWindowCloseTask::new(parent_window_id)),
             );
         }
+        advance_modal_queue(parent_window_id, !should_resume_close);
     }
 }
 
@@ -738,33 +788,35 @@ fn classify_window_close<'a>(open_modal_kinds: impl IntoIterator<Item = &'a str>
 /// For non-`beforeunload` modals, remembers the close request and automatically
 /// resumes `window.close()` once the modal finishes.
 pub(crate) fn defer_window_close(window_id: i32) -> bool {
-    let (decision, modal_window) = DIALOGS.with_borrow(|map| {
+    let (decision, modal_window, hidden_dialog_id) = DIALOGS.with_borrow(|map| {
         let decision = classify_window_close(map.values().filter_map(|e| {
             (e.parent_window_id == window_id && matches!(e.mode, DisplayMode::TabModal { .. }))
                 .then_some(e.kind)
         }));
-        let modal_window = map.values().find_map(|e| {
-            (e.parent_window_id == window_id && matches!(e.mode, DisplayMode::TabModal { .. }))
-                .then(|| e.window.clone())
-                .flatten()
+        let found = map.iter().find(|(_, e)| {
+            e.parent_window_id == window_id && matches!(e.mode, DisplayMode::TabModal { .. })
         });
-        (decision, modal_window)
+        let modal_window = found.and_then(|(_, e)| e.window.clone());
+        let hidden_dialog_id = found.filter(|(_, e)| e.hidden_for_tab_switch).map(|(id, _)| *id);
+        (decision, modal_window, hidden_dialog_id)
     });
     match decision {
         CloseDeferral::AllowClose => false,
-        CloseDeferral::DeferAndResumeAfterModal => {
-            PENDING_WINDOW_CLOSE.with_borrow_mut(|set| {
-                set.insert(window_id);
-            });
-            if let Some(win) = modal_window
-                && win.is_closed() == 0
-            {
-                win.activate();
+        CloseDeferral::DeferAndResumeAfterModal | CloseDeferral::DeferWithoutResume => {
+            if decision == CloseDeferral::DeferAndResumeAfterModal {
+                PENDING_WINDOW_CLOSE.with_borrow_mut(|set| {
+                    set.insert(window_id);
+                });
             }
-            true
-        }
-        CloseDeferral::DeferWithoutResume => {
-            if let Some(win) = modal_window
+            if let Some(did) = hidden_dialog_id {
+                // Ein verborgenes Hintergrund-Modal wuerde das Fenster-Close sonst
+                // unsichtbar blockieren (activate() auf verstecktem HWND ist
+                // wirkungslos). Als UI-Task auf seinen Tab holen und zeigen.
+                post_task(
+                    ThreadId::UI,
+                    Some(&mut SurfaceHiddenModalTask::new(did, window_id)),
+                );
+            } else if let Some(win) = modal_window
                 && win.is_closed() == 0
             {
                 win.activate();
@@ -791,6 +843,7 @@ struct OpenParams {
     mode: DisplayMode,
     prompt_id: Option<u64>,
     is_toast: bool,
+    target_window_id: Option<i32>,
     title: String,
     subtitle: String,
     message: String,
@@ -804,32 +857,111 @@ struct OpenParams {
     auto_dismiss_ms: u32,
 }
 
-fn open_dialog(params: OpenParams, on_done: impl FnOnce(DialogResult) + 'static) {
-    let fallback_log = || {
-        if matches!(params.kind, "error" | "alert" | "toast") {
-            if params.message.is_empty() {
-                eprintln!("Oxyd: {}", params.title);
-            } else {
-                eprintln!("Oxyd: {}: {}", params.title, params.message);
+struct QueuedModal {
+    parent_window_id: i32,
+    browser_id: Option<i32>,
+    kind: &'static str,
+    params: OpenParams,
+    on_done: Box<dyn FnOnce(DialogResult)>,
+}
+
+/// Reine FIFO-/Purge-Operationen auf der Modal-Warteschlange (in Unit-Tests ohne
+/// CEF-Handles pruefbar). Callbacks werden von den Aufrufern stets ausserhalb des
+/// `MODAL_QUEUE`-Borrows aufgerufen.
+fn pop_queued_modal_for_window(q: &mut VecDeque<QueuedModal>, parent_window_id: i32) -> Option<QueuedModal> {
+    let index = q.iter().position(|m| m.parent_window_id == parent_window_id)?;
+    q.remove(index)
+}
+
+fn drain_queued_modals_matching(
+    q: &mut VecDeque<QueuedModal>,
+    pred: impl Fn(&QueuedModal) -> bool,
+) -> Vec<QueuedModal> {
+    let mut removed = Vec::new();
+    let mut index = 0;
+    while index < q.len() {
+        if pred(&q[index]) {
+            if let Some(item) = q.remove(index) {
+                removed.push(item);
             }
+        } else {
+            index += 1;
         }
-    };
+    }
+    removed
+}
+
+/// Normal-FIFO fuer wartende Tab-Modals; `beforeunload` wird vor anderen
+/// wartenden Modals einsortiert (FIFO unter `beforeunload`), damit ein
+/// Fenster-/Tab-Close nicht hinter beliebigen Prompts verhungert.
+fn push_queued_modal(q: &mut VecDeque<QueuedModal>, item: QueuedModal) {
+    if item.kind == "beforeunload" {
+        let pos = q
+            .iter()
+            .position(|m| m.kind != "beforeunload")
+            .unwrap_or(q.len());
+        q.insert(pos, item);
+    } else {
+        q.push_back(item);
+    }
+}
+
+/// Tabspezifische Bubbles (ohne Blur-Dismiss) und Tab-Modals mit bekanntem
+/// Eigentuemer-Tab gehoeren genau diesem Tab und werden im Hintergrund-Tab
+/// verborgen. Ausnahmen bleiben fensterbezogen sichtbar: Toasts, `beforeunload`
+/// (Close-/Navigationsentscheidung des Nutzers) und fensterzentrierte Dialoge.
+fn owner_tab_for_tab_visibility(mode: DisplayMode, kind: &str, is_toast: bool) -> Option<i32> {
+    if is_toast || kind == "beforeunload" {
+        return None;
+    }
+    match mode {
+        DisplayMode::Bubble {
+            browser_id: Some(bid),
+            dismiss_on_blur: false,
+            ..
+        } => Some(bid),
+        DisplayMode::TabModal {
+            browser_id: Some(bid),
+        } => Some(bid),
+        _ => None,
+    }
+}
+
+fn log_dialog_fallback(kind: &str, title: &str, message: &str) {
+    if matches!(kind, "error" | "alert" | "toast") {
+        if message.is_empty() {
+            eprintln!("Oxyd: {title}");
+        } else {
+            eprintln!("Oxyd: {title}: {message}");
+        }
+    }
+}
+
+fn open_dialog(params: OpenParams, on_done: impl FnOnce(DialogResult) + 'static) {
+    open_dialog_impl(params, Box::new(on_done), false);
+}
+
+fn open_dialog_impl(
+    params: OpenParams,
+    on_done: Box<dyn FnOnce(DialogResult)>,
+    bypass_queue: bool,
+) {
     if currently_on(ThreadId::UI) == 0 {
         eprintln!(
             "Oxyd: dialogs::open_dialog muss auf dem CEF-UI-Thread aufgerufen werden ({})",
             params.kind
         );
-        fallback_log();
+        log_dialog_fallback(params.kind, &params.title, &params.message);
         on_done(DialogResult::Dismiss);
         return;
     }
     if crate::shared::headless_active() {
-        fallback_log();
+        log_dialog_fallback(params.kind, &params.title, &params.message);
         on_done(DialogResult::Dismiss);
         return;
     }
 
-    let (parent_window, target_browser_view, browser_id) = match params.mode {
+    let (mut parent_window, target_browser_view, browser_id) = match params.mode {
         DisplayMode::TabModal {
             browser_id: Some(bid),
         } => {
@@ -851,13 +983,44 @@ fn open_dialog(params: OpenParams, on_done: impl FnOnce(DialogResult) + 'static)
             browser_id: None, ..
         } => (super::active_window(), None, None),
     };
+    if let Some(wid) = params.target_window_id
+        && let Some(w) = super::window_by_id(wid).filter(|w| w.is_closed() == 0)
+    {
+        parent_window = Some(w);
+    }
 
-    let Some(parent_window) = parent_window else {
-        fallback_log();
+    let Some(parent_window) = parent_window.filter(|w| w.is_closed() == 0) else {
+        log_dialog_fallback(params.kind, &params.title, &params.message);
         on_done(DialogResult::Dismiss);
         return;
     };
     let parent_window_id = parent_window.id();
+
+    // README-Garantie: Es werden nie mehrere modale Dialoge uebereinandergestapelt.
+    // Zusaetzliche Tab-Modale im selben Fenster warten FIFO in MODAL_QUEUE, bis der
+    // aktuelle Tab-Modal beantwortet ist (Bubbles und Toasts bleiben unabhaengig).
+    if !bypass_queue && matches!(params.mode, DisplayMode::TabModal { .. }) {
+        let modal_already_open = DIALOGS.with_borrow(|map| {
+            map.values().any(|e| {
+                e.parent_window_id == parent_window_id
+                    && matches!(e.mode, DisplayMode::TabModal { .. })
+            })
+        });
+        let queued_for_window = MODAL_QUEUE.with_borrow(|q| {
+            q.iter().any(|m| m.parent_window_id == parent_window_id)
+        });
+        if modal_already_open || queued_for_window {
+            let item = QueuedModal {
+                parent_window_id,
+                browser_id,
+                kind: params.kind,
+                params,
+                on_done,
+            };
+            MODAL_QUEUE.with_borrow_mut(|q| push_queued_modal(q, item));
+            return;
+        }
+    }
 
     if matches!(
         params.mode,
@@ -867,20 +1030,21 @@ fn open_dialog(params: OpenParams, on_done: impl FnOnce(DialogResult) + 'static)
         }
     ) {
         close_matching_dialogs(|e| {
-            matches!(
-                e.mode,
-                DisplayMode::Bubble {
-                    dismiss_on_blur: true,
-                    ..
-                }
-            )
+            e.parent_window_id == parent_window_id
+                && matches!(
+                    e.mode,
+                    DisplayMode::Bubble {
+                        dismiss_on_blur: true,
+                        ..
+                    }
+                )
         });
     }
     if params.is_toast {
-        close_matching_dialogs(|e| e.is_toast);
+        close_matching_dialogs(|e| e.is_toast && e.parent_window_id == parent_window_id);
     }
     if let Some(pid) = params.prompt_id {
-        close_matching_dialogs(|e| e.prompt_id == Some(pid));
+        close_matching_dialogs(|e| e.browser_id == browser_id && e.prompt_id == Some(pid));
     }
 
     let dialog_id = NEXT_DIALOG_ID.fetch_add(1, Ordering::Relaxed);
@@ -930,7 +1094,7 @@ fn open_dialog(params: OpenParams, on_done: impl FnOnce(DialogResult) + 'static)
         None,
         Some(&mut bv_delegate),
     ) else {
-        fallback_log();
+        log_dialog_fallback(params.kind, &params.title, &params.message);
         on_done(DialogResult::Dismiss);
         return;
     };
@@ -960,7 +1124,7 @@ fn open_dialog(params: OpenParams, on_done: impl FnOnce(DialogResult) + 'static)
                 hidden_for_tab_switch: false,
                 measured_size: None,
                 resolved_size: None,
-                on_done: Some(Box::new(on_done)),
+                on_done: Some(on_done),
             },
         );
     });
@@ -1040,20 +1204,13 @@ fn show_or_resize_dialog(dialog_id: u64, measured: (i32, i32)) {
         let rect = compute_dialog_bounds(entry.mode, entry.parent_window_id, &parent, measured);
         entry.resolved_size = Some((rect.width, rect.height));
 
-        // Per-tab non-blur bubbles (permission prompts) stay hidden if their
-        // originating tab is currently in the background.
-        let is_background_tab_bubble = matches!(
-            entry.mode,
-            DisplayMode::Bubble {
-                browser_id: Some(_),
-                dismiss_on_blur: false,
-                ..
-            }
-        ) && entry.browser_id.is_some()
+        // Tab-gebundene Oberflaechen (Permission-Bubbles und Tab-Modals ausser
+        // beforeunload) bleiben verborgen, wenn ihr Tab im Hintergrund ist.
+        let is_background_tab_item = owner_tab_for_tab_visibility(entry.mode, entry.kind, entry.is_toast).is_some()
             && super::active_browser_id(entry.parent_window_id) != entry.browser_id;
 
         if !entry.shown {
-            if is_background_tab_bubble {
+            if is_background_tab_item {
                 entry.hidden_for_tab_switch = true;
                 return RevealPlan::HideForBackgroundTab { window, rect };
             }
@@ -1108,20 +1265,10 @@ fn show_or_resize_dialog(dialog_id: u64, measured: (i32, i32)) {
         RevealPlan::ShowBrowserModal {
             window,
             browser_view,
-            mut target_browser_view,
+            target_browser_view,
             size,
         } => {
-            browser_view.invalidate_layout();
-            window.size_to_preferred_size();
-            window.set_size(Some(&size));
-            window.layout();
-            window.show_as_browser_modal_dialog(Some(&mut target_browser_view));
-            window.size_to_preferred_size();
-            window.set_size(Some(&size));
-            window.layout();
-            apply_win11_rounded_corners(&window);
-            window.activate();
-            browser_view.request_focus();
+            present_browser_modal(&window, &browser_view, &target_browser_view, &size, true);
         }
         RevealPlan::ShowWindow {
             window,
@@ -1154,6 +1301,39 @@ fn show_or_resize_dialog(dialog_id: u64, measured: (i32, i32)) {
             window.set_bounds(Some(&rect));
             window.layout();
         }
+    }
+}
+
+/// Praesentiert ein Tab-Modal als Browser-Modal-Dialog in der richtigen Groesse.
+/// Bei `activate == false` (Nachzeigen nach Tab-Wechsel auf den Eigentuemer-Tab)
+/// wird kein zusaetzlicher Fensterfokus erzwungen.
+fn present_browser_modal(
+    window: &Window,
+    browser_view: &BrowserView,
+    target_browser_view: &BrowserView,
+    size: &Size,
+    activate: bool,
+) {
+    let window = window.clone();
+    let browser_view = browser_view.clone();
+    let mut target_browser_view = target_browser_view.clone();
+    browser_view.invalidate_layout();
+    window.size_to_preferred_size();
+    window.set_size(Some(size));
+    window.layout();
+    // Erst Show() (macht HWND sichtbar), dann ShowAsBrowserModalDialog (setzt
+    // shown_as_browser_modal_ wieder auf true und bindet Modal). Umgekehrt reicht
+    // nach Hide() nicht aus, weil ShowAsBrowserModalDialog selbst kein Show()
+    // aufruft und Show() allein das Modal-Flag zuruecksetzen wuerde.
+    window.show();
+    window.show_as_browser_modal_dialog(Some(&mut target_browser_view));
+    window.size_to_preferred_size();
+    window.set_size(Some(size));
+    window.layout();
+    apply_win11_rounded_corners(&window);
+    if activate {
+        window.activate();
+        browser_view.request_focus();
     }
 }
 
@@ -1297,10 +1477,11 @@ wrap_task! {
 wrap_task! {
     struct DismissPermissionTask {
         prompt_id: u64,
+        browser_id: i32,
     }
     impl Task {
         fn execute(&self) {
-            dismiss_permission(self.prompt_id);
+            dismiss_permission(self.prompt_id, self.browser_id);
         }
     }
 }
@@ -1366,6 +1547,116 @@ wrap_task! {
             {
                 window.close();
             }
+        }
+    }
+}
+
+/// Zeigt ein per Tab-Wechsel verborgenes Modal wieder an (idempotent gegen
+/// bereits sichtbare Fenster). Tab-Modals laufen IMMER ueber `present_browser_modal`
+/// (`show_as_browser_modal_dialog`), niemals ueber `Window::show()` (das wuerde in
+/// CEF `shown_as_browser_modal_` auf false setzen und die Modal-Sperre aufheben).
+fn present_dialog_entry_now(dialog_id: u64, activate: bool) {
+    enum Plan {
+        RevealFresh((i32, i32)),
+        ShowAgain {
+            win: Window,
+            browser_view: Option<BrowserView>,
+            target: Option<BrowserView>,
+            mode: DisplayMode,
+            parent_window_id: i32,
+            size: (i32, i32),
+        },
+    }
+    let plan = DIALOGS.with_borrow_mut(|map| {
+        let e = map.get_mut(&dialog_id)?;
+        e.hidden_for_tab_switch = false;
+        let size = e.measured_size.unwrap_or_else(|| default_card_size(e.kind));
+        if !e.shown {
+            return Some(Plan::RevealFresh(size));
+        }
+        Some(Plan::ShowAgain {
+            win: e.window.clone()?,
+            browser_view: e.browser_view.clone(),
+            target: e.target_browser_view.clone(),
+            mode: e.mode,
+            parent_window_id: e.parent_window_id,
+            size,
+        })
+    });
+    match plan {
+        Some(Plan::RevealFresh(size)) => show_or_resize_dialog(dialog_id, size),
+        Some(Plan::ShowAgain {
+            win,
+            browser_view,
+            target,
+            mode,
+            parent_window_id,
+            size,
+        }) => {
+            if win.is_closed() != 0 {
+                return;
+            }
+            if let (Some(bv), Some(target)) = (browser_view.as_ref(), target) {
+                let s = Size {
+                    width: size.0,
+                    height: size.1,
+                };
+                present_browser_modal(&win, bv, &target, &s, activate);
+            } else {
+                let rect = super::window_by_id(parent_window_id)
+                    .map(|p| compute_dialog_bounds(mode, parent_window_id, &p, size))
+                    .unwrap_or_else(|| win.bounds());
+                win.set_bounds(Some(&rect));
+                win.layout();
+                win.show();
+                apply_win11_rounded_corners(&win);
+                if activate {
+                    win.activate();
+                    if let Some(bv) = browser_view {
+                        bv.request_focus();
+                    }
+                }
+            }
+        }
+        None => {}
+    }
+}
+
+fn surface_modal_for_close(dialog_id: u64, window_id: i32) {
+    let owner = DIALOGS.with_borrow(|map| {
+        map.get(&dialog_id)
+            .and_then(|e| owner_tab_for_tab_visibility(e.mode, e.kind, e.is_toast))
+    });
+    if let Some(bid) = owner
+        && super::active_browser_id(window_id) != Some(bid)
+    {
+        super::in_window(window_id, || super::activate_tab_by_browser_id(bid));
+    }
+    // Als Task nach dem Tab-Wechsel zeigen (laeuft dann auch nach view.request_focus()
+    // aus switch()). Idempotent, falls on_tab_activated bereits einen Task plante.
+    let mut task = PresentDialogEntryTask::new(dialog_id);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
+wrap_task! {
+    struct PresentDialogEntryTask {
+        dialog_id: u64,
+    }
+    impl Task {
+        fn execute(&self) {
+            present_dialog_entry_now(self.dialog_id, true);
+        }
+    }
+}
+
+wrap_task! {
+    struct SurfaceHiddenModalTask {
+        dialog_id: u64,
+        window_id: i32,
+    }
+    impl Task {
+        fn execute(&self) {
+            surface_modal_for_close(self.dialog_id, self.window_id);
         }
     }
 }
@@ -1751,6 +2042,7 @@ pub(crate) fn show_permission(
             },
             prompt_id,
             is_toast: false,
+            target_window_id: None,
             title: title.to_owned(),
             subtitle: String::new(),
             message: message.to_owned(),
@@ -1767,15 +2059,20 @@ pub(crate) fn show_permission(
     );
 }
 
-/// Closes an open permission bubble identified by `prompt_id` and resolves its
-/// pending callback with `DialogResult::Dismiss`.
+/// Closes an open permission bubble identified by (`prompt_id`, `browser_id`)
+/// and resolves its pending callback with `DialogResult::Dismiss`. Prompt-IDs
+/// sind nur innerhalb eines WebContents eindeutig (Tab A und Tab B koennen beide
+/// `prompt_id == 1` haben), daher immer mit `browser_id` filtern.
 #[allow(dead_code)]
-pub(crate) fn dismiss_permission(prompt_id: u64) {
+pub(crate) fn dismiss_permission(prompt_id: u64, browser_id: i32) {
     if currently_on(ThreadId::UI) == 0 {
-        post_task(ThreadId::UI, Some(&mut DismissPermissionTask::new(prompt_id)));
+        post_task(
+            ThreadId::UI,
+            Some(&mut DismissPermissionTask::new(prompt_id, browser_id)),
+        );
         return;
     }
-    close_matching_dialogs(|e| e.prompt_id == Some(prompt_id));
+    close_matching_dialogs(|e| e.browser_id == Some(browser_id) && e.prompt_id == Some(prompt_id));
 }
 
 /// Shows a tab-modal (`browser_id: Some(id)`) or centered window-modal
@@ -1804,6 +2101,7 @@ pub(crate) fn show_modal(
             kind: spec.kind.as_str(),
             mode: DisplayMode::TabModal { browser_id },
             prompt_id: None,
+            target_window_id: None,
             is_toast: false,
             title: spec.title,
             subtitle: spec.subtitle,
@@ -1832,6 +2130,9 @@ pub(crate) fn reset_tab(browser_id: i32) {
         post_task(ThreadId::UI, Some(&mut ResetTabTask::new(browser_id, false)));
         return;
     }
+    // Zuerst wartende Modale dieses Tabs entfernen, damit complete_dialog beim
+    // Schliessen offener Modale keinen neuen Modal dieses Tabs mehr hochholt.
+    purge_queued_modals_where(|m| m.browser_id == Some(browser_id));
     close_matching_dialogs(|e| e.browser_id == Some(browser_id));
 }
 
@@ -1844,6 +2145,9 @@ pub(crate) fn reset_js_dialogs(browser_id: i32) {
         post_task(ThreadId::UI, Some(&mut ResetTabTask::new(browser_id, true)));
         return;
     }
+    purge_queued_modals_where(|m| {
+        m.browser_id == Some(browser_id) && is_js_dialog_kind(m.kind)
+    });
     close_matching_dialogs(|e| e.browser_id == Some(browser_id) && is_js_dialog_kind(e.kind));
 }
 
@@ -1869,6 +2173,7 @@ pub(crate) fn show_bookmark_editor(
                 dismiss_on_blur: true,
             },
             prompt_id: None,
+            target_window_id: None,
             is_toast: false,
             title: title_header.to_owned(),
             subtitle: String::new(),
@@ -1908,6 +2213,7 @@ pub(crate) fn show_folder_prompt(
                 dismiss_on_blur: true,
             },
             prompt_id: None,
+            target_window_id: None,
             is_toast: false,
             title: title_header.to_owned(),
             subtitle: String::new(),
@@ -1945,6 +2251,7 @@ pub(crate) fn show_workspace_prompt(
                 dismiss_on_blur: true,
             },
             prompt_id: None,
+            target_window_id: None,
             is_toast: false,
             title: "In Arbeitsbereich speichern".into(),
             subtitle: String::new(),
@@ -1976,6 +2283,20 @@ pub(crate) fn show_toast(
     auto_dismiss_ms: u32,
     on_action: Option<Box<dyn FnOnce()>>,
 ) {
+    show_toast_targeted(None, icon, title, message, action_label, auto_dismiss_ms, on_action);
+}
+
+/// Shows a toast in a specific target window (`None` = currently active window).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn show_toast_targeted(
+    target_window_id: Option<i32>,
+    icon: &str,
+    title: &str,
+    message: &str,
+    action_label: Option<&str>,
+    auto_dismiss_ms: u32,
+    on_action: Option<Box<dyn FnOnce()>>,
+) {
     open_dialog(
         OpenParams {
             kind: "toast",
@@ -1986,6 +2307,7 @@ pub(crate) fn show_toast(
             },
             prompt_id: None,
             is_toast: true,
+            target_window_id,
             title: title.to_owned(),
             subtitle: String::new(),
             message: message.to_owned(),
@@ -2048,8 +2370,8 @@ pub(crate) fn save_file(
 // Lifecycle hooks invoked from chrome.rs
 // ---------------------------------------------------------------------------
 
-/// Updates per-tab bubble visibility and dismisses transient bubbles when the
-/// user switches tabs in `window_id`.
+/// Updates per-tab bubble and tab-modal visibility and dismisses transient
+/// bubbles when the user switches tabs in `window_id`.
 pub(crate) fn on_tab_activated(window_id: i32, browser_id: i32) {
     if currently_on(ThreadId::UI) == 0 {
         post_task(
@@ -2070,20 +2392,16 @@ pub(crate) fn on_tab_activated(window_id: i32, browser_id: i32) {
             )
     });
 
-    let parent = super::window_by_id(window_id);
     let mut to_hide = Vec::new();
-    let mut to_show = Vec::new();
+    let mut to_present_ids = Vec::new();
 
     DIALOGS.with_borrow_mut(|map| {
-        for entry in map.values_mut() {
+        for (dialog_id, entry) in map.iter_mut() {
             if entry.parent_window_id != window_id {
                 continue;
             }
-            let DisplayMode::Bubble {
-                browser_id: Some(owner_bid),
-                dismiss_on_blur: false,
-                ..
-            } = entry.mode
+            let Some(owner_bid) =
+                owner_tab_for_tab_visibility(entry.mode, entry.kind, entry.is_toast)
             else {
                 continue;
             };
@@ -2100,15 +2418,10 @@ pub(crate) fn on_tab_activated(window_id: i32, browser_id: i32) {
                 }
             } else if entry.hidden_for_tab_switch {
                 entry.hidden_for_tab_switch = false;
-                entry.shown = true;
-                entry.shown_at = Some(Instant::now());
-                let size = entry
-                    .measured_size
-                    .unwrap_or_else(|| default_card_size(entry.kind));
-                let rect = parent.as_ref().map(|p| {
-                    compute_dialog_bounds(entry.mode, entry.parent_window_id, p, size)
-                });
-                to_show.push((win, rect));
+                // entry.shown bleibt unveraendert: present_dialog_entry_now laeuft
+                // als UI-Task nach switch() und zeigt den Modal entweder zum ersten
+                // Mal ueber show_or_resize_dialog oder als Browser-Modal erneut an.
+                to_present_ids.push(*dialog_id);
             }
         }
     });
@@ -2118,15 +2431,8 @@ pub(crate) fn on_tab_activated(window_id: i32, browser_id: i32) {
             win.hide();
         }
     }
-    for (win, rect) in to_show {
-        if win.is_closed() == 0 {
-            if let Some(rect) = rect {
-                win.set_bounds(Some(&rect));
-                win.layout();
-            }
-            win.show();
-            apply_win11_rounded_corners(&win);
-        }
+    for id in to_present_ids {
+        post_task(ThreadId::UI, Some(&mut PresentDialogEntryTask::new(id)));
     }
 }
 
@@ -2182,6 +2488,7 @@ pub(crate) fn on_window_closed(window_id: i32) {
     PENDING_WINDOW_CLOSE.with_borrow_mut(|set| {
         set.remove(&window_id);
     });
+    purge_queued_modals_where(|m| m.parent_window_id == window_id);
     close_matching_dialogs(|e| e.parent_window_id == window_id);
 }
 
@@ -2544,5 +2851,143 @@ mod tests {
         for kind in ["auth", "permission", "bookmark", "editor", "toast"] {
             assert!(!is_js_dialog_kind(kind), "{kind} darf nicht per JS-Reset sterben");
         }
+    }
+
+    fn test_modal_item(
+        parent_window_id: i32,
+        browser_id: Option<i32>,
+        kind: &'static str,
+        mode: DisplayMode,
+    ) -> QueuedModal {
+        let params = OpenParams {
+            kind,
+            mode,
+            prompt_id: None,
+            target_window_id: None,
+            is_toast: false,
+            title: String::new(),
+            subtitle: String::new(),
+            message: String::new(),
+            icon: String::new(),
+            primary_label: None,
+            secondary_label: None,
+            danger_label: None,
+            action_label: None,
+            show_close: true,
+            fields: json!({}),
+            auto_dismiss_ms: 0,
+        };
+        QueuedModal {
+            parent_window_id,
+            browser_id,
+            kind,
+            params,
+            on_done: Box::new(|_| {}),
+        }
+    }
+
+    #[test]
+    fn modal_queue_ist_fifo_pro_fenster_und_nicht_fensteruebergreifend() {
+        let mut q = VecDeque::new();
+        let m = DisplayMode::TabModal { browser_id: Some(10) };
+        q.push_back(test_modal_item(1, Some(10), "alert", m));
+        q.push_back(test_modal_item(2, Some(20), "confirm", m));
+        q.push_back(test_modal_item(1, Some(10), "auth", m));
+        q.push_back(test_modal_item(1, Some(11), "prompt", m));
+
+        // Fenster 1 liefert nur eigene Modale in FIFO-Reihenfolge; Fenster 2 bleibt liegen.
+        let first = pop_queued_modal_for_window(&mut q, 1).expect("erstes Modal");
+        assert_eq!(first.kind, "alert");
+        let second = pop_queued_modal_for_window(&mut q, 1).expect("zweites Modal");
+        assert_eq!(second.kind, "auth");
+        assert!(pop_queued_modal_for_window(&mut q, 99).is_none());
+        assert_eq!(q.len(), 2);
+        assert_eq!(q.front().map(|m| m.kind), Some("confirm"));
+        assert_eq!(q.get(1).map(|m| m.kind), Some("prompt"));
+    }
+
+    #[test]
+    fn modal_queue_purge_sammelt_treffer_und_loest_callbacks_mit_dismiss() {
+        let mut q = VecDeque::new();
+        let m = DisplayMode::TabModal { browser_id: Some(10) };
+        q.push_back(test_modal_item(1, Some(10), "alert", m));
+        q.push_back(test_modal_item(1, Some(20), "auth", m));
+        q.push_back(test_modal_item(1, Some(10), "prompt", m));
+
+        let mut drained = drain_queued_modals_matching(&mut q, |m| m.browser_id == Some(10));
+        assert_eq!(q.len(), 1);
+        assert_eq!(q.front().map(|m| m.kind), Some("auth"));
+        assert_eq!(drained.len(), 2);
+
+        // Callbacks erst nach dem Queue-Borrow aufrufen (kein RefCell-Panic).
+        let seen = Rc::new(RefCell::new(Vec::new()));
+        for (idx, item) in drained.iter_mut().enumerate() {
+            let sink = seen.clone();
+            item.on_done = Box::new(move |r| sink.borrow_mut().push((idx, r)));
+        }
+        assert!(seen.borrow().is_empty());
+        for item in drained {
+            (item.on_done)(DialogResult::Dismiss);
+        }
+        assert_eq!(
+            *seen.borrow(),
+            vec![(0, DialogResult::Dismiss), (1, DialogResult::Dismiss)]
+        );
+    }
+
+    #[test]
+    fn tab_sichtbarkeit_gehoert_zu_bubbles_und_modals_nicht_zu_toasts() {
+        let bid_tab_modal = DisplayMode::TabModal { browser_id: Some(7) };
+        let win_modal = DisplayMode::TabModal { browser_id: None };
+        let perm_bubble = DisplayMode::Bubble {
+            anchor: Anchor::Permission,
+            browser_id: Some(7),
+            dismiss_on_blur: false,
+        };
+        let popover = DisplayMode::Bubble {
+            anchor: Anchor::Bookmark,
+            browser_id: Some(7),
+            dismiss_on_blur: true,
+        };
+        assert_eq!(owner_tab_for_tab_visibility(bid_tab_modal, "alert", false), Some(7));
+        assert_eq!(owner_tab_for_tab_visibility(perm_bubble, "permission", false), Some(7));
+        assert_eq!(owner_tab_for_tab_visibility(win_modal, "alert", false), None);
+        assert_eq!(owner_tab_for_tab_visibility(popover, "bookmark", false), None);
+        // Toasts und beforeunload werden beim Tab-Wechsel nicht im Hintergrund verborgen.
+        assert_eq!(owner_tab_for_tab_visibility(bid_tab_modal, "alert", true), None);
+        assert_eq!(owner_tab_for_tab_visibility(perm_bubble, "permission", true), None);
+        assert_eq!(owner_tab_for_tab_visibility(bid_tab_modal, "beforeunload", false), None);
+    }
+
+    #[test]
+    fn modal_queue_bevorzugt_beforeunload_und_legt_mehrere_fair_ab() {
+        let m = DisplayMode::TabModal { browser_id: Some(10) };
+        let mut q = VecDeque::new();
+        push_queued_modal(&mut q, test_modal_item(1, Some(10), "auth", m));
+        push_queued_modal(&mut q, test_modal_item(1, Some(10), "alert", m));
+        push_queued_modal(&mut q, test_modal_item(1, Some(10), "beforeunload", m));
+        push_queued_modal(&mut q, test_modal_item(1, Some(10), "beforeunload", m));
+
+        // Beide beforeunload stehen vorn (FIFO untereinander), danach auth und alert in FIFO.
+        assert_eq!(q[0].kind, "beforeunload");
+        assert_eq!(q[1].kind, "beforeunload");
+        assert_eq!(q[2].kind, "auth");
+        assert_eq!(q[3].kind, "alert");
+        assert_eq!(q.len(), 4);
+    }
+
+    #[test]
+    fn lange_dialogaktion_bleibt_innerhalb_des_url_limits() {
+        let key = "0123456789abcdef";
+        // ~20 KiB Nutzdaten: frueher (> 16 KiB) verworfen, jetzt unter 256 KiB gueltig.
+        let big_value = "x".repeat(20 * 1024);
+        let url = format!("oxyd-dialog:{key}/submit?value={big_value}");
+        assert!(matches!(
+            parse_dialog_action(&url, key),
+            Some(DialogAction::Submit(_))
+        ));
+        assert!(parse_dialog_action(&url, "falscher-key").is_none());
+        let too_big = format!("oxyd-dialog:{key}/submit?value={}", "y".repeat(MAX_DIALOG_URL_LEN));
+        assert!(parse_dialog_action(&too_big, key).is_none());
     }
 }

@@ -411,10 +411,19 @@ unter Windows 11):**
   aufrufenden Seite. Gegen Alert-Spam-Schleifen werden maximal 5 sichtbare
   `alert`/`confirm`/`prompt`-Dialoge pro 10 Sekunden und Browser gezeigt
   (weitere werden unterdrückt); `beforeunload` wird zusätzlich von Chromium
-  geregelt. Es werden nie mehrere modale Dialoge übereinandergestapelt. Bei CEFs
+  geregelt. Modale Tab-Dialoge werden nie übereinandergestapelt: Weitere
+  Tab-Modals desselben Fensters (z. B. eine HTTP-Anmeldung parallel zu einem
+  Editor-Dialog) warten in einer FIFO-Warteschlange (`beforeunload` bevorzugt)
+  und werden erst nach Beantwortung des sichtbaren Modals geöffnet. Tab-Modals
+  (außer `beforeunload`) gehören zu ihrem Tab und werden beim Tab-Wechsel tablokal
+  aus- und beim Zurückwechseln wieder eingeblendet (auch aus einem Hintergrund-Tab
+  kommende Modals erscheinen nicht über dem falschen Tab; versucht man das Fenster
+  trotz eines im Hintergrund verborgenen Modals zu schließen, wird der blockierende
+  Dialog wieder sichtbar gemacht). Bei CEFs
   `on_reset_dialog_state` (das nach **jedem** normal geschlossenen Dialog sowie
   bei echten Abbrüchen kommt) werden veraltete Dialoge explizit mit sicherem
-  Standardwert beendet und offene Dialoge gezielt geschlossen. Das Schließen ist
+  Standardwert beendet und veraltete offene JS-Dialoge gezielt geschlossen
+  (HTTP-Anmeldung und Berechtigungen bleiben davon ausgenommen). Das Schließen ist
   an die Browser-ID des Dialogs gebunden: Ein Reset in Tab B schließt **nicht**
   den `beforeunload`- oder Berechtigungsdialog von Tab A. Das Fenster-Schließen
   mit offenem modalem Dialog bleibt wie unter Windows üblich verzögert: Sobald
@@ -426,7 +435,9 @@ unter Windows 11):**
   **Blockieren** als dauerhaftes `DENY` gespeichert; **× / Esc** ist nur
   `DISMISS` und ein Reset durch CEF `IGNORE` — ohne Nutzerentscheidung wird
   also nichts im Profil festgeschrieben. Beim Tab-Wechsel wird die Bubble
-  tab-bezogen aus- und wieder eingeblendet. Kamera-/Mikrofon-Zugriff
+  tab-bezogen aus- und wieder eingeblendet. Berechtigungs-Prompts werden pro
+  Browser-ID und Prompt-ID dedupliziert (Prompt-IDs sind nur innerhalb eines
+  Tabs eindeutig; fremde Tabs oder parallele Medienanfragen bleiben unberührt). Kamera-/Mikrofon-Zugriff
   (`getUserMedia`) wird im Tor-Modus grundsätzlich abgelehnt. Hängenbleiben von
   `Notification.requestPermission()` gehört damit der Vergangenheit an; beim
   **Standort** kann CEF/Chromium unter Windows zusätzlich auf den

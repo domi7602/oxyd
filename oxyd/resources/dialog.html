@@ -197,6 +197,13 @@
     scrollbar-width: thin;
     scrollbar-color: var(--line) transparent;
   }
+
+  #form-hint {
+    margin: 8px 0 0;
+    font-size: 12px;
+    line-height: 1.4;
+    color: var(--danger);
+  }
   :root[data-kind="toast"] #dialog-message {
     font-size: 12.5px;
     color: var(--muted);
@@ -417,17 +424,17 @@
   <div id="fields" class="fields" hidden>
     <div id="row-value" class="field" hidden>
       <label id="label-value" for="field-value"></label>
-      <input id="field-value" type="text" autocomplete="off">
+      <input id="field-value" type="text" autocomplete="off" maxlength="16384">
     </div>
 
     <div id="row-title" class="field" hidden>
       <label for="field-title">Name</label>
-      <input id="field-title" type="text" autocomplete="off">
+      <input id="field-title" type="text" autocomplete="off" maxlength="1024">
     </div>
 
     <div id="row-url" class="field" hidden>
       <label for="field-url">URL</label>
-      <input id="field-url" type="text" autocomplete="off" spellcheck="false">
+      <input id="field-url" type="text" autocomplete="off" spellcheck="false" maxlength="16384">
     </div>
 
     <div id="row-folder" class="field" hidden>
@@ -437,19 +444,21 @@
 
     <div id="row-new-folder" class="field" hidden>
       <label for="field-new-folder">Neuer Ordner</label>
-      <input id="field-new-folder" type="text" placeholder="Ordnername eingeben" autocomplete="off">
+      <input id="field-new-folder" type="text" placeholder="Ordnername eingeben" autocomplete="off" maxlength="64">
     </div>
 
     <div id="row-user" class="field" hidden>
       <label for="field-user">Benutzername</label>
-      <input id="field-user" type="text" autocomplete="username" spellcheck="false">
+      <input id="field-user" type="text" autocomplete="username" spellcheck="false" maxlength="2048">
     </div>
 
     <div id="row-pass" class="field" hidden>
       <label for="field-pass">Passwort</label>
-      <input id="field-pass" type="password" autocomplete="current-password">
+      <input id="field-pass" type="password" autocomplete="current-password" maxlength="8192">
     </div>
   </div>
+
+  <p id="form-hint" role="status" hidden></p>
 
   <div id="toast-actions" class="toast-actions" hidden>
     <button id="btn-action" class="btn" type="button" hidden></button>
@@ -473,6 +482,7 @@
   const subtitleEl = document.getElementById('dialog-subtitle');
   const messageEl = document.getElementById('dialog-message');
   const fieldsBox = document.getElementById('fields');
+  const formHint = document.getElementById('form-hint');
   const toastActions = document.getElementById('toast-actions');
   const footer = document.getElementById('footer');
 
@@ -658,16 +668,25 @@
 
   function sendAction(action, params) {
     if (!state.key || state.submitted) return;
+    let url = 'oxyd-dialog:' + encodeURIComponent(state.key) + '/' + action;
+    if (params) {
+      const qs = params.toString().replace(/\+/g, '%20');
+      if (qs) url += '?' + qs;
+    }
+    // Rein ASCII (percent-encodiert), daher Zeichenlaenge == Byte-Länge.
+    // Unter der 256-KiB-Grenze in Rust bleiben, ohne Buttons je zu sperren.
+    if (url.length > 240 * 1024) {
+      formHint.textContent = 'Eingabe ist zu lang für die Übertragung. Bitte kürzen.';
+      formHint.hidden = false;
+      return;
+    }
+    formHint.textContent = '';
+    formHint.hidden = true;
     state.submitted = true;
     clearAutoDismiss();
     if (state.readyRafId) {
       cancelAnimationFrame(state.readyRafId);
       state.readyRafId = 0;
-    }
-    let url = 'oxyd-dialog:' + encodeURIComponent(state.key) + '/' + action;
-    if (params) {
-      const qs = params.toString().replace(/\+/g, '%20');
-      if (qs) url += '?' + qs;
     }
     location.href = url;
   }
@@ -846,6 +865,8 @@
 
     root.dataset.kind = kind;
     applyTheme(p);
+    formHint.textContent = '';
+    formHint.hidden = true;
 
     if (kind === 'toast') {
       card.setAttribute('role', 'status');

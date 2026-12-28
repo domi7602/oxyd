@@ -750,6 +750,34 @@ pub(super) fn move_selection(delta: i32) {
     });
 }
 
+/// Stellt nach einem Theme-Wechsel das Auswahl-Highlight wieder her, das die
+/// einzelnen on_theme_changed-Callbacks zunaechst auf `surface` setzen.
+fn refresh_selection_colors() {
+    UI.with_borrow(|ui| {
+        if let Some(ui) = ui {
+            ui.omnibox.refresh_selection();
+        }
+    });
+}
+
+wrap_task! {
+    struct OmniboxSelectionRefreshTask {
+        window_id: i32,
+    }
+    impl Task {
+        fn execute(&self) {
+            super::in_window(self.window_id, refresh_selection_colors);
+        }
+    }
+}
+
+/// Plant das Wiederherstellen der Auswahlmarkierung als UI-Task, damit es NACH
+/// `apply_theme` und dem danach laufenden `window.theme_changed()` greift.
+pub(super) fn schedule_refresh_selection_colors(window_id: i32) {
+    let mut task = OmniboxSelectionRefreshTask::new(window_id);
+    post_task(ThreadId::UI, Some(&mut task));
+}
+
 pub(super) fn submit(text: &str) {
     let selected = UI.with_borrow(|ui| {
         let omnibox = &ui?.omnibox;

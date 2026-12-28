@@ -481,6 +481,7 @@ pub fn persist_session_cookies() -> bool {
 pub fn apply_theme(window: &Window) {
     theme::apply_field_colors(window, PREFS.with_borrow(|p| p.cool));
     dialogs::refresh_theme();
+    omnibox::schedule_refresh_selection_colors(window.id());
 }
 
 pub fn home_url() -> String {
@@ -1849,6 +1850,21 @@ fn sleep_background() {
         }
     }
     refresh_tabs();
+}
+
+/// Aktiviert im bereits per `in_window` gesetzten Fenster den Tab, der zu
+/// `browser_id` gehoert (ueber den normalen `switch`-Pfad inkl. Modal-Hooks).
+pub(crate) fn activate_tab_by_browser_id(browser_id: i32) {
+    let index = UI.with_borrow(|state| {
+        state.as_ref().and_then(|ui| {
+            ui.tabs
+                .iter()
+                .position(|t| t.view.browser().is_some_and(|b| b.identifier() == browser_id))
+        })
+    });
+    if let Some(index) = index {
+        switch(index);
+    }
 }
 
 fn switch(index: usize) {

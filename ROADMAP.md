@@ -79,13 +79,15 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
   Tab-Modals und verankerte Bubbles sowie native Windows-Dateidialoge:
   - `alert`/`confirm`/`prompt`/`beforeunload` sowie HTTP-Anmeldung,
     Editor-Speicherrückfragen und Fehlerhinweise laufen als nicht-blockierende
-    Tab-Modals (Spam-Bremse 5 sichtbare / 10 s, kein Stapeln modaler Dialoge,
-    Generationsverwurf mit explizitem `cont()` nach `on_reset_dialog_state`;
-    CEF ruft diesen Hook nach jedem Dialog-Close, deshalb bleibt die
-    Spam-Historie aktiv).
+    Tab-Modals (Spam-Bremse 5 sichtbare / 10 s, kein Stapeln modaler Dialoge:
+    FIFO-Warteschlange pro Fenster für weitere Tab-Modals mit `beforeunload`-
+    Priorität, tablokale Sichtbarkeit beim Tabwechsel, Generationsverwurf mit
+    explizitem `cont()` nach `on_reset_dialog_state`; CEF ruft diesen Hook nach
+    jedem Dialog-Close, deshalb bleibt die Spam-Historie aktiv).
   - Berechtigungen (Benachrichtigungen, Kamera/Mikrofon, Standort,
     Zwischenablage) erscheinen als verankerte Chrome-ähnliche Bubble
-    (`Zulassen`/`Blockieren`/`×`, pro Tab mit Sichtbarkeitswechsel) und
+    (`Zulassen`/`Blockieren`/`×`, pro Tab mit Sichtbarkeitswechsel und
+    Browser-/Prompt-ID-Dedup) und
     antworten im Headless grundsätzlich nicht-blockierend. Lesezeichen-Editor
     und Arbeitsbereich-Speichern nutzen ebenfalls verankerte Bubbles.
   - Datei-Öffnen/-Speichern (Editor, Lesezeichen-Import/-Export, Theme-Import)

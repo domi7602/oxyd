@@ -44,6 +44,15 @@ A) Echtes sichtbares Fenster (RuntimeStyle::ALLOY, moderne Oxyd-Dialoge via CDP 
   11. In einer eigenen Session (Lifecycle): externe Navigation bei offenem Alert wartet auf
       die Dialogantwort und laeuft dann durch; Fenster-WM_CLOSE bei offenem Modal verzoegert
       den Close stabil und beendet nach #btn-primary komplett ohne Taskkill und ohne Restprozesse.
+  12. In einer eigenen Session (Modal-Queue, Tab-Sichtbarkeit, Eingabegrenzen, WM_CLOSE;
+      komplett ohne SendInput): Tab-Modals werden beim Tabwechsel tablokal aus-/eingeblendet
+      (bleiben offen, nicht im Hintergrund-Tab sichtbar). Zwei weitere alert() aus Tab B und
+      Tab C warten FIFO hinter Modals A (kein Stapeln, Reihenfolge A -> B -> C, danach auch
+      bei >1 Queue-Eintrag kein Steckenbleiben). prompt() nimmt 16.384 CJK-Zeichen (an
+      maxlength-Grenze, maximale URL-Kodierlaenge) vollstaendig an; ueberlange programmatische
+      Eingaben zeigen einen sichtbaren Hinweis und sperren die Buttons nicht. Ein auf einem
+      Hintergrund-Tab verborgener Modal wird bei Fenster-WM_CLOSE wieder sichtbar gemacht,
+      haelt den Close und beendet nach OK ohne Taskkill.
 B) Headless-Modus (oxyd-cli up):
    - alert()/confirm() haengen nicht (confirm -> false), beforeunload blockiert `goto`
      nicht (Ziel-URL wird erreicht) und Berechtigungen antworten sofort mit "denied".
@@ -1280,6 +1289,240 @@ def phase_dialog_lifecycle(tmp: Path) -> None:
     assert not leftovers, f'Restprozesse nach Lifecycle-Dialogtest: {leftovers}'
 
 
+def visible_modal_window_flags(root_pid: int, main_hwnd: int) -> list[bool]:
+    """IsWindowVisible aller Modal-Rahmen (Chrome_WidgetWin_1 ausser Hauptfenster)."""
+    user32.IsWindowVisible.argtypes = [wintypes.HWND]
+    user32.IsWindowVisible.restype = wintypes.BOOL
+    user32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetClassNameW.restype = ctypes.c_int
+    flags: list[bool] = []
+
+    def cb(h, _lp):
+        p = wintypes.DWORD()
+        user32.GetWindowThreadProcessId(h, ctypes.byref(p))
+        if p.value == root_pid and int(h) != main_hwnd:
+            cls = ctypes.create_unicode_buffer(64)
+            user32.GetClassNameW(h, cls, 64)
+            if cls.value == 'Chrome_WidgetWin_1':
+                flags.append(bool(user32.IsWindowVisible(h)))
+        return True
+
+    user32.EnumWindows(d.WNDENUMPROC(cb), 0)
+    return flags
+
+
+def tab_strip_ws(port: str) -> str:
+    t = next(x for x in d.all_targets(port) if x.get('title') == 'Oxyd Tab-Leiste')
+    return t['webSocketDebuggerUrl']
+
+
+def phase_modal_queue_and_tab_visibility(tmp: Path) -> None:
+    """Tablokale Modal-Sichtbarkeit, FIFO-Queue (>1 Item), Eingabegrenzen und WM_CLOSE ohne SendInput."""
+    site = SiteServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{site.server_port}/'
+    env = prepare_env(tmp / 'modal-queue-env')
+    env['OXYD_PROFILE'] = 'uitest'
+    started_after = time.time()
+    b = d.Browser(env, 'dialogs-modal-queue')
+    t_a = t_b = t_c = None
+    cleaned_up = False
+
+    def strip_active_is(index: int) -> bool | None:
+        return cdp_eval_gesture(
+            tab_strip_ws(b.port),
+            f"!!(document.querySelectorAll('.tab')[{index}] && document.querySelector('.tab.active') === document.querySelectorAll('.tab')[{index}])",
+        ) or None
+
+    def one_modal_with_flags(exclude_ids: set[str], expected_visible: bool) -> bool | None:
+        targets = dialog_targets(b.port)
+        return (
+            len(targets) == 1
+            and targets[0]['id'] not in exclude_ids
+            and visible_modal_window_flags(b.proc.pid, b.hwnd) == [expected_visible]
+        ) or None
+
+    try:
+        d.wait_until('CDP und Fenster (Modal-Queue)', lambda: d.all_targets(b.port) or None, timeout=30)
+        b.wait_ready()
+        port = b.port
+        first_tab = d.user_tabs(port)[0]
+        t_a = Cdp(first_tab['webSocketDebuggerUrl'])
+        c1 = Cdp(first_tab['webSocketDebuggerUrl'])
+        try:
+            c1.call('Page.navigate', {'url': url})
+            d.wait_until('Seite Modal-Queue geladen', lambda: c1.eval('document.readyState') == 'complete' or None, timeout=10)
+        finally:
+            c1.close()
+
+        # 1) Modal A in Tab A oeffnen; ueber echte Tab-Leisten-Buttons Tab B und Tab C oeffnen.
+        t_alert_a, box_a = run_async(t_a, "alert('Modal A im ersten Tab'); 'A-done'", timeout=20)
+        dlg_a = wait_dialog(port, b.proc.pid, 'alert', timeout=10)
+        d.wait_until(
+            'Modal A initial sichtbar',
+            lambda: visible_modal_window_flags(b.proc.pid, b.hwnd) == [True] or None,
+            timeout=5,
+        )
+        cdp_eval_gesture(tab_strip_ws(port), "document.getElementById('add').click(); 'clicked'")
+        d.wait_until('Tab B geoeffnet', lambda: len(d.user_tabs(port)) == 2 or None, timeout=10)
+        d.wait_until('Tab B aktiv', lambda: strip_active_is(1), timeout=10)
+        d.wait_until(
+            'Modal A im Hintergrund verborgen',
+            lambda: one_modal_with_flags(set(), False),
+            timeout=5,
+        )
+
+        # 2) ZWEI Modale aus Tab B und Tab C warten hinter Modal A in der Queue.
+        tabs_now = d.user_tabs(port)
+        second_tab = next(x for x in tabs_now if x['id'] != first_tab['id'])
+        t_b = Cdp(second_tab['webSocketDebuggerUrl'])
+        t_alert_b, box_b = run_async(t_b, "alert('Modal B aus Warteschlange 1'); 'B-done'", timeout=20)
+        time.sleep(0.4)
+        assert len(dialog_targets(port)) == 1, f'Modal B wurde statt Queue gezeigt: {dialog_targets(port)}'
+
+        cdp_eval_gesture(tab_strip_ws(port), "document.getElementById('add').click(); 'clicked'")
+        d.wait_until('Tab C geoeffnet', lambda: len(d.user_tabs(port)) == 3 or None, timeout=10)
+        d.wait_until('Tab C aktiv', lambda: strip_active_is(2), timeout=10)
+        third_tab = next(x for x in d.user_tabs(port) if x['id'] not in (first_tab['id'], second_tab['id']))
+        t_c = Cdp(third_tab['webSocketDebuggerUrl'])
+        t_alert_c, box_c = run_async(t_c, "alert('Modal C aus Warteschlange 2'); 'C-done'", timeout=20)
+        time.sleep(1.2)
+        open_targets = dialog_targets(port)
+        assert len(open_targets) == 1 and open_targets[0]['id'] == dlg_a['id'], (
+            f'Wartende Modale wurden statt Queue gezeigt/gestapelt: {open_targets}'
+        )
+        assert visible_modal_window_flags(b.proc.pid, b.hwnd) == [False], 'Modal-Fenster unerwartet sichtbar'
+        assert_no_legacy_dialogs(b.proc.pid, 'Modal-Queue zwei wartende')
+
+        # 3) FIFO: A -> B -> C (insbesondere darf das 2. Queue-Item nach Pop nicht stecken bleiben).
+        cdp_eval_gesture(tab_strip_ws(port), "document.querySelectorAll('.tab .open')[0].click(); 'ok'")
+        d.wait_until('Tab A wieder aktiv', lambda: strip_active_is(0), timeout=10)
+        d.wait_until(
+            'Modal A wieder sichtbar',
+            lambda: one_modal_with_flags(set(), True) and dialog_targets(port)[0]['id'] == dlg_a['id'] or None,
+            timeout=5,
+        )
+        dialog_click(port, dlg_a, 'btn-primary', wait_closed=True)
+        assert wait_result(t_alert_a, box_a, 'alert A') == 'A-done'
+
+        d.wait_until('Queue-Item 1 (B) geoeffnet und im Hintergrund verborgen', lambda: one_modal_with_flags({dlg_a['id']}, False), timeout=10)
+        cdp_eval_gesture(tab_strip_ws(port), "document.querySelectorAll('.tab .open')[1].click(); 'ok'")
+        d.wait_until('Tab B fuer Queue-Item 1 aktiv', lambda: strip_active_is(1), timeout=10)
+        dlg_b = wait_dialog(port, b.proc.pid, 'alert', timeout=10)
+        assert 'Modal B aus Warteschlange 1' in dlg_b['info']['message'], f'FIFO verletzt (nicht B): {dlg_b["info"]}'
+        assert len(dialog_targets(port)) == 1, 'Queue-Item C wurde parallel mit B gezeigt'
+        d.wait_until('Modal B sichtbar', lambda: visible_modal_window_flags(b.proc.pid, b.hwnd) == [True] or None, timeout=5)
+        dialog_click(port, dlg_b, 'btn-primary', wait_closed=True)
+        assert wait_result(t_alert_b, box_b, 'alert B') == 'B-done'
+
+        d.wait_until('Queue-Item 2 (C) nach B geoeffnet (kein Queue-Deadlock)', lambda: one_modal_with_flags({dlg_a['id'], dlg_b['id']}, False), timeout=10)
+        cdp_eval_gesture(tab_strip_ws(port), "document.querySelectorAll('.tab .open')[2].click(); 'ok'")
+        d.wait_until('Tab C fuer Queue-Item 2 aktiv', lambda: strip_active_is(2), timeout=10)
+        dlg_c = wait_dialog(port, b.proc.pid, 'alert', timeout=10)
+        assert 'Modal C aus Warteschlange 2' in dlg_c['info']['message'], f'Falscher 3. Modal-Text: {dlg_c["info"]}'
+        d.wait_until('Modal C sichtbar', lambda: visible_modal_window_flags(b.proc.pid, b.hwnd) == [True] or None, timeout=5)
+        dialog_click(port, dlg_c, 'btn-primary', wait_closed=True)
+        assert wait_result(t_alert_c, box_c, 'alert C') == 'C-done'
+        wait_no_dialogs(port, timeout=4)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach FIFO-Queue mit 2 wartenden')
+
+        # 4) Echte maxlength-Grenze (16.384 CJK-Zeichen = worst-case 9x URL-Kodierung) vollstaendig.
+        t_lp, box_lp = run_async(t_c, "prompt('CJK Grenze', '')", timeout=15)
+        dlg_lp = wait_dialog(port, b.proc.pid, 'prompt', timeout=10)
+        max_len = cdp_eval_gesture(dlg_lp['ws_url'], "document.getElementById('field-value').maxLength")
+        assert max_len == 16384, f'Unerwartetes maxlength auf #field-value: {max_len}'
+        cdp_eval_gesture(
+            dlg_lp['ws_url'],
+            "document.getElementById('field-value').value = '中'.repeat(16384); 'filled'",
+        )
+        dialog_click(port, dlg_lp, 'btn-primary', wait_closed=True)
+        long_val = wait_result(t_lp, box_lp, 'prompt 16384 CJK')
+        assert long_val == '中' * 16384, (
+            f'CJK-Grenzeingabe nicht vollstaendig: Typ={type(long_val).__name__} '
+            f'Laenge={len(long_val) if isinstance(long_val, str) else None}'
+        )
+
+        # 5) Ueberlange programmatische Eingabe (>240 KiB URL): sichtbarer Hinweis, kein Button-Lock.
+        t_g, box_g = run_async(t_c, "prompt('Grenztest Hinweis', '')", timeout=15)
+        dlg_g = wait_dialog(port, b.proc.pid, 'prompt', timeout=10)
+        cdp_eval_gesture(
+            dlg_g['ws_url'],
+            "document.getElementById('field-value').value = '中'.repeat(40000); 'filled'",
+        )
+        dialog_click(port, dlg_g, 'btn-primary', wait_closed=False)
+        time.sleep(0.4)
+        assert any(t.get('id') == dlg_g['id'] for t in dialog_targets(port)), 'Dialog nach Ueberlaengen-Guard verschwunden'
+        hint_visible = cdp_eval_gesture(
+            dlg_g['ws_url'],
+            "(() => { const h = document.getElementById('form-hint'); return !!h && !h.hidden && h.textContent.length > 0; })()",
+        )
+        assert hint_visible, 'Kein sichtbarer Hinweis beim Ueberlaengen-Guard'
+        cdp_eval_gesture(dlg_g['ws_url'], "document.getElementById('field-value').value = 'kurz-ok'; 'fixed'")
+        dialog_click(port, dlg_g, 'btn-primary', wait_closed=True)
+        assert wait_result(t_g, box_g, 'prompt nach Ueberlaengen-Guard') == 'kurz-ok', 'Buttons blieben nach Guard gesperrt'
+        wait_no_dialogs(port, timeout=4)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach Prompt-Grenzen')
+
+        # 6) Auf Hintergrund-Tab verborgenes Modal + WM_CLOSE: Modal wird wieder sichtbar,
+        #    Fenster-Close wartet und beendet nach OK von selbst ohne Taskkill.
+        cdp_eval_gesture(tab_strip_ws(port), "document.querySelectorAll('.tab .open')[0].click(); 'ok'")
+        d.wait_until('Tab A fuer verstecktes Modal aktiv', lambda: strip_active_is(0), timeout=10)
+        t_wc, box_wc = run_async(t_a, "alert('Modal beim WM_CLOSE im Hintergrund'); 'wc-done'", timeout=20)
+        dlg_wc = wait_dialog(port, b.proc.pid, 'alert', timeout=10)
+        d.wait_until('Modal A2 initial sichtbar', lambda: visible_modal_window_flags(b.proc.pid, b.hwnd) == [True] or None, timeout=5)
+        cdp_eval_gesture(tab_strip_ws(port), "document.querySelectorAll('.tab .open')[1].click(); 'ok'")
+        d.wait_until('Tab B fuer verstecktes Modal aktiv', lambda: strip_active_is(1), timeout=10)
+        d.wait_until(
+            'Modal A2 im Hintergrund verborgen',
+            lambda: one_modal_with_flags(set(), False),
+            timeout=5,
+        )
+        user32.PostMessageW(wintypes.HWND(b.hwnd), WM_CLOSE, 0, 0)
+        time.sleep(0.8)
+        assert b.proc.poll() is None, 'Browser schloss trotz offenem verborgenem Modal ohne Antwort'
+        d.wait_until(
+            'Verborgenes blockierendes Modal bei WM_CLOSE wieder sichtbar',
+            lambda: visible_modal_window_flags(b.proc.pid, b.hwnd) == [True] or None,
+            timeout=5,
+        )
+        assert_no_legacy_dialogs(b.proc.pid, 'WM_CLOSE mit zuvor verborgenem Modal')
+        dlg_wc_now = find_ready_dialog(port, b.proc.pid, 'alert')
+        assert dlg_wc_now and dlg_wc_now['id'] == dlg_wc['id'], f'Modal beim WM_CLOSE vertauscht: {dlg_wc_now}'
+        dialog_click(port, dlg_wc_now, 'btn-primary', wait_closed=False)
+        t_wc.join(timeout=8)
+        assert not t_wc.is_alive(), f'Alert-Thread beim WM_CLOSE nicht beendet: {box_wc}'
+        b.proc.wait(timeout=5)
+        assert b.proc.poll() is not None, 'Browser nach OK auf wieder sichtbarem Modal nicht geschlossen'
+        assert box_wc.get('r') == 'wc-done', f'Unerwartetes Alert-Ergebnis: {box_wc}'
+        b.close_clean()
+        cleaned_up = True
+    except Exception:
+        if not cleaned_up:
+            try:
+                b.kill_hard()
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+    finally:
+        if t_a:
+            t_a.close()
+        if t_b:
+            t_b.close()
+        if t_c:
+            t_c.close()
+        site.shutdown()
+        site.server_close()
+
+    leftovers = d.leftover_test_processes(BUNDLE / 'oxyd.exe', started_after)
+    assert not leftovers, f'Restprozesse nach Modal-Queue-Test: {leftovers}'
+    print(
+        'OK: Tab-Modals tablokal beim Tabwechsel, 2 wartende Modale FIFO ohne Deadlock/Stapeln, '
+        '16.384-CJK-Prompt vollstaendig, Ueberlaenge mit Hinweis ohne Button-Lock, '
+        'WM_CLOSE zeigt verstecktes Modal und schliesst sauber nach OK',
+        flush=True,
+    )
+
+
 def phase_headless() -> None:
     with tempfile.TemporaryDirectory(prefix='oxyd-headless-dialogs-', ignore_cleanup_errors=True) as tmp_s:
         tmp = Path(tmp_s)
@@ -1344,6 +1587,7 @@ def main() -> int:
         tmp = Path(stack.enter_context(tempfile.TemporaryDirectory(ignore_cleanup_errors=True)))
         phase_window(tmp)
         phase_dialog_lifecycle(tmp)
+        phase_modal_queue_and_tab_visibility(tmp)
     phase_headless()
     print('\nALLE DIALOG- UND ALLTAGS-TESTS GRUEN (offline)')
     return 0
