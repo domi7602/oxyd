@@ -450,7 +450,8 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
 
     // Linkes Symbol: Favicon der Seite, sonst Kategorie-Icon. Klick
     // navigiert wie auf die Zeile – der graue Rest der Zeile bleibt nur
-    // bequemere Trefferflaeche.
+    // bequemere Trefferflaeche. Alle Icons werden einheitlich auf 16x16 DIP
+    // skaliert (Favicons sind je nach Seite 16, 32 oder nicht-quadratisch).
     let mut icon_delegate = SuggestionButton::new(item.url.clone(), item.kind);
     let icon = label_button_create(Some(&mut icon_delegate), Some(&CefString::from("")))?;
     icon.set_horizontal_alignment(HorizontalAlignment::CENTER);
@@ -459,12 +460,12 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
     icon.set_tooltip_text(Some(&CefString::from(item.kind.label())));
     icon.set_accessible_name(Some(&CefString::from(item.kind.label())));
     icon.set_minimum_size(Some(&Size {
-        width: 18,
-        height: 18,
+        width: 20,
+        height: 20,
     }));
     icon.set_maximum_size(Some(&Size {
-        width: 18,
-        height: 18,
+        width: 20,
+        height: 20,
     }));
     let mut icon_view = View::from(&icon);
     icon_view.set_background_color(theme::palette().surface);
@@ -489,7 +490,6 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
     }))?;
     let mut text_view = View::from(&text);
     text_view.set_background_color(theme::palette().surface);
-    layout.set_flex_for_view(Some(&mut text_view), 1);
 
     let mut title_delegate = SuggestionButton::new(item.url.clone(), item.kind);
     let title = label_button_create(
@@ -531,6 +531,7 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
     text.add_child_view(Some(&mut title_view));
     text.add_child_view(Some(&mut subtitle_view));
     panel.add_child_view(Some(&mut text_view));
+    layout.set_flex_for_view(Some(&mut text_view), 1);
 
     // Rechter Rand: Verlaufseinträge lassen sich direkt wieder löschen,
     // ohne die Verlaufsseite zu öffnen.
@@ -550,17 +551,18 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
         remove.set_tooltip_text(Some(&CefString::from("Aus Verlauf entfernen")));
         remove.set_accessible_name(Some(&CefString::from("Aus Verlauf entfernen")));
         remove.set_minimum_size(Some(&Size {
-            width: 18,
-            height: 18,
+            width: 20,
+            height: 20,
         }));
         remove.set_maximum_size(Some(&Size {
-            width: 18,
-            height: 18,
+            width: 20,
+            height: 20,
         }));
         let mut remove_view = View::from(&remove);
         remove_view.set_background_color(theme::palette().surface);
-        if let Some(mut image) = image_create() {
-            image.add_png(2.0, Some(crate::shared::icons::close()));
+        if let Some(mut image) =
+            scaled_png_image(crate::shared::icons::close(), SUGGESTION_ICON_DIP)
+        {
             remove.set_image(ButtonState::NORMAL, Some(&mut image));
         }
         panel.add_child_view(Some(&mut remove_view));
@@ -569,17 +571,38 @@ fn suggestion_row(item: &Suggestion) -> Option<RowViews> {
     Some(RowViews { panel, background })
 }
 
+const SUGGESTION_ICON_DIP: f32 = 16.0;
+
+/// Groesste Pixel-Kantenlaenge aus dem PNG-IHDR-Header (24 Byte reichen aus).
+fn png_max_dimension(bytes: &[u8]) -> Option<u32> {
+    if bytes.len() < 24 || &bytes[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
+    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
+    (w > 0 && h > 0).then_some(w.max(h))
+}
+
+fn icon_scale_for_dip(bytes: &[u8], target_dip: f32) -> f32 {
+    png_max_dimension(bytes)
+        .map(|px| px as f32 / target_dip)
+        .unwrap_or(1.0)
+}
+
+fn scaled_png_image(bytes: &[u8], target_dip: f32) -> Option<Image> {
+    let image = image_create()?;
+    let scale = icon_scale_for_dip(bytes, target_dip);
+    (image.add_png(scale, Some(bytes)) != 0).then_some(image)
+}
+
 /// Favicon der Seite aus dem Icon-Cache; fehlt es, das Kategorie-Icon.
 fn suggestion_icon(item: &Suggestion) -> Option<Image> {
-    let image = image_create()?;
-    // Heruntergeladene Favicons sind 32px; bei Skala 2.0 also 16 DIP.
     if let Some(icon) = super::tabs::cached_icon(&item.url)
         && let Some(bytes) = png_bytes(&icon)
-        && image.add_png(2.0, Some(&bytes)) != 0
+        && let Some(image) = scaled_png_image(&bytes, SUGGESTION_ICON_DIP)
     {
         return Some(image);
     }
-    let image = image_create()?;
     let kind_icon = match item.kind {
         Kind::History => crate::shared::icons::clock(),
         Kind::Bookmark => crate::shared::icons::bookmark_outline(),
@@ -587,7 +610,7 @@ fn suggestion_icon(item: &Suggestion) -> Option<Image> {
         Kind::Search => crate::shared::icons::search(),
         Kind::Url => crate::shared::icons::globe(),
     };
-    (image.add_png(2.0, Some(kind_icon)) != 0).then_some(image)
+    scaled_png_image(kind_icon, SUGGESTION_ICON_DIP)
 }
 
 /// `data:image/png;base64,…` aus dem Icon-Cache zu rohen PNG-Bytes.
@@ -623,6 +646,23 @@ wrap_button_delegate! {
     }
     impl ButtonDelegate {
         fn on_button_pressed(&self, _button: Option<&mut Button>) {
+            // Loeschen + Neuaufbau der Liste erst nach dem C++-Button-Stack
+            // ausfuehren (Muster wie BookmarkActionTask), damit kein View
+            // waehrend seines eigenen Callback-Frames abgebaut wird.
+            let mut task = RemoveHistoryTask::new(self.url.clone());
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                remove_from_history(&self.url);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct RemoveHistoryTask {
+        url: String,
+    }
+    impl Task {
+        fn execute(&self) {
             remove_from_history(&self.url);
         }
     }
@@ -724,7 +764,9 @@ pub(super) fn submit(text: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Kind, png_bytes, pretty_url, score, suggest};
+    use super::{
+        Kind, icon_scale_for_dip, png_bytes, png_max_dimension, pretty_url, score, suggest,
+    };
 
     #[test]
     fn bewertet_urls_titel_und_teiltreffer() {
@@ -767,5 +809,34 @@ mod tests {
         assert!(png_bytes("data:text/html;base64,PGI+").is_none());
         assert!(png_bytes("keine-daten-url").is_none());
         assert!(png_bytes("data:image/png;base64,!!!").is_none());
+    }
+
+    #[test]
+    fn skaliert_icons_einheitlich_auf_ziel_dip() {
+        // Echtes 40x40-Line-Icon -> 2.5x bei 16 DIP Zielgroesse.
+        let clock = crate::shared::icons::clock();
+        assert_eq!(png_max_dimension(clock), Some(40));
+        assert_eq!(icon_scale_for_dip(clock, 16.0), 2.5);
+
+        let mut hdr = Vec::new();
+        hdr.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        hdr.extend_from_slice(&13u32.to_be_bytes());
+        hdr.extend_from_slice(b"IHDR");
+        hdr.extend_from_slice(&16u32.to_be_bytes());
+        hdr.extend_from_slice(&16u32.to_be_bytes());
+        hdr.resize(33, 0);
+        assert_eq!(png_max_dimension(&hdr), Some(16));
+        assert_eq!(icon_scale_for_dip(&hdr, 16.0), 1.0);
+
+        // Nicht-quadratisches Favicon 32x12: laengste Seite bestimmt die Skala.
+        hdr[16..20].copy_from_slice(&32u32.to_be_bytes());
+        hdr[20..24].copy_from_slice(&12u32.to_be_bytes());
+        assert_eq!(png_max_dimension(&hdr), Some(32));
+        assert_eq!(icon_scale_for_dip(&hdr, 16.0), 2.0);
+
+        assert!(png_max_dimension(b"nicht png mit genug laenge 123456").is_none());
+        assert!(png_max_dimension(&hdr[..20]).is_none());
+        hdr[16..24].fill(0);
+        assert!(png_max_dimension(&hdr).is_none());
     }
 }

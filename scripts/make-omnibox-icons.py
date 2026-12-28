@@ -9,7 +9,7 @@ wie ueblich in ``oxyd/resources/icons/`` (helle Linien) sowie in
 ``icons/light/`` (dunkle Linien fuer das helle Thema).
 
 Aufruf:
-    python3 scripts/make-omnibox-icons.py
+    python scripts/make-omnibox-icons.py
 """
 
 import math
@@ -85,13 +85,6 @@ def _coverage_segment(canvas, x1, y1, x2, y2, width, feather=1.0):
                 a = min(1.0, max(0.0, (reach - d) / feather))
             if a > canvas[y][x]:
                 canvas[y][x] = a
-
-
-def _stroke(canvas, width_units=3):
-    """Zeichnet die gesammelte Abdeckung als Linie der gegebenen Staerke."""
-    # Die Form-Funktionen fuellen direkt mit der Linienstaerke; dieser
-    # Hook bleibt fuer spaetere Varianten.
-    return width_units
 
 
 def _save(canvas, path, rgb):
