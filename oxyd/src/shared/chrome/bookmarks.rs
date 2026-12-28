@@ -3,6 +3,7 @@
 //! Die Lesezeichenleiste ist eine kleine interne CEF-BrowserView. Damit
 //! unterstuetzt sie natives Drag-and-drop; das Rechtsklick-Menü wird ueber eine
 //! interne Aktion an Rust gemeldet und native gezeichnet.
+use super::dialogs::{self, Anchor, DialogResult};
 use super::theme;
 use super::{PREFS, Preferences, UI, active, current_url, navigate};
 use cef::*;
@@ -118,6 +119,104 @@ fn cleanup_folder_key(map: &mut HashMap<String, String>, old_url: &str, new_url:
         map.insert(new_url.to_owned(), folder);
     }
     true
+}
+
+fn existing_folders_for(
+    entries: &[(String, String)],
+    folders: &HashMap<String, String>,
+) -> Vec<String> {
+    let mut names: Vec<String> = entries
+        .iter()
+        .filter_map(|(_, url)| folders.get(url))
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty() && name != "__new__")
+        .collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn resolve_submitted_folder(fields: &HashMap<String, String>) -> String {
+    let raw_folder = fields.get("folder").map(String::as_str).unwrap_or("");
+    let raw_new = fields
+        .get("new_folder")
+        .map(String::as_str)
+        .unwrap_or("")
+        .trim();
+    let chosen = if raw_folder == "__new__" || !raw_new.is_empty() {
+        raw_new
+    } else {
+        raw_folder.trim()
+    };
+    if chosen == "__new__" {
+        String::new()
+    } else {
+        chosen.chars().take(64).collect()
+    }
+}
+
+fn rename_folder_entries(
+    map: &mut HashMap<String, String>,
+    old_name: &str,
+    new_name: &str,
+) -> bool {
+    let trimmed: String = new_name.trim().chars().take(64).collect();
+    if trimmed.is_empty() || trimmed == "__new__" || trimmed == old_name {
+        return false;
+    }
+    let mut changed = false;
+    for value in map.values_mut() {
+        if value == old_name {
+            value.clone_from(&trimmed);
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn apply_bookmark_edit(
+    entries: &mut Entries,
+    original_url: &str,
+    new_title: Option<&str>,
+    new_url: Option<&str>,
+) -> Option<String> {
+    let pos = entries.iter().position(|(_, link)| link == original_url)?;
+    let final_url = match new_url.map(str::trim) {
+        Some(candidate)
+            if !candidate.is_empty()
+                && allowed(candidate)
+                && !candidate.chars().any(char::is_control) =>
+        {
+            match url::Url::parse(candidate) {
+                Ok(parsed) => {
+                    let normalized = parsed.to_string();
+                    let duplicate = normalized != original_url
+                        && entries
+                            .iter()
+                            .enumerate()
+                            .any(|(i, (_, link))| i != pos && link == &normalized);
+                    if duplicate {
+                        original_url.to_owned()
+                    } else {
+                        normalized
+                    }
+                }
+                Err(_) => original_url.to_owned(),
+            }
+        }
+        _ => original_url.to_owned(),
+    };
+    if let Some(title) = new_title.map(str::trim)
+        && !title.is_empty()
+    {
+        entries[pos].0 = title.to_owned();
+    } else if entries[pos].0.trim().is_empty() {
+        entries[pos].0 = final_url.clone();
+    }
+    if final_url != original_url {
+        entries[pos].1 = final_url.clone();
+    }
+    Some(final_url)
 }
 
 fn update_folder_key(old_url: &str, new_url: Option<&str>) {
@@ -312,27 +411,37 @@ pub(super) fn prompt_import_html(window_id: i32) {
     if !super::pages::persistent() {
         return;
     }
-    std::thread::spawn(move || {
-        let Some(file) = crate::shared::dialog::pick_open_html_file("Lesezeichen importieren (HTML)") else {
-            return;
-        };
-        let Some(bytes) = crate::shared::read_bounded(&file, 32 * 1024 * 1024) else {
-            eprintln!("Oxyd: Konnte Lesezeichen-Datei nicht lesen: {}", file.display());
-            return;
-        };
-        let Ok(content) = String::from_utf8(bytes) else {
-            eprintln!("Oxyd: Lesezeichen-Datei ist kein UTF-8: {}", file.display());
-            return;
-        };
-        let parsed = parse_netscape_html(&content);
-        if parsed.is_empty() {
-            return;
-        }
-        post_task(
-            ThreadId::UI,
-            Some(&mut ImportBookmarksTask::new(window_id, parsed)),
-        );
-    });
+    dialogs::open_file(
+        "Lesezeichen importieren (HTML)",
+        "",
+        &[".html", ".htm"],
+        move |picked| {
+            let Some(file) = picked else {
+                return;
+            };
+            std::thread::spawn(move || {
+                let Some(bytes) = crate::shared::read_bounded(&file, 32 * 1024 * 1024) else {
+                    eprintln!(
+                        "Oxyd: Konnte Lesezeichen-Datei nicht lesen: {}",
+                        file.display()
+                    );
+                    return;
+                };
+                let Ok(content) = String::from_utf8(bytes) else {
+                    eprintln!("Oxyd: Lesezeichen-Datei ist kein UTF-8: {}", file.display());
+                    return;
+                };
+                let parsed = parse_netscape_html(&content);
+                if parsed.is_empty() {
+                    return;
+                }
+                post_task(
+                    ThreadId::UI,
+                    Some(&mut ImportBookmarksTask::new(window_id, parsed)),
+                );
+            });
+        },
+    );
 }
 
 wrap_task! {
@@ -373,20 +482,24 @@ pub(super) fn prompt_export_html() {
     if !super::pages::persistent() {
         return;
     }
-    let items = entries();
-    let folders = load_folders();
-    std::thread::spawn(move || {
-        let Some(file) = crate::shared::dialog::pick_save_html_file(
-            "Lesezeichen exportieren (HTML)",
-            "oxyd-lesezeichen.html",
-        ) else {
-            return;
-        };
-        let html = export_netscape_html(&items, &folders);
-        if let Err(e) = std::fs::write(&file, html) {
-            eprintln!("Oxyd: Lesezeichen-Export fehlgeschlagen: {e}");
-        }
-    });
+    dialogs::save_file(
+        "Lesezeichen exportieren (HTML)",
+        "oxyd-lesezeichen.html",
+        &[".html", ".htm"],
+        |picked| {
+            let Some(file) = picked else {
+                return;
+            };
+            let items = entries();
+            let folders = load_folders();
+            std::thread::spawn(move || {
+                let html = export_netscape_html(&items, &folders);
+                if let Err(e) = std::fs::write(&file, html) {
+                    eprintln!("Oxyd: Lesezeichen-Export fehlgeschlagen: {e}");
+                }
+            });
+        },
+    );
 }
 
 pub(super) fn entries() -> Vec<(String, String)> {
@@ -896,8 +1009,100 @@ fn handle_action(window_id: i32, action: &BookmarkAction) {
             };
             save(parsed.to_string(), title, false);
         }
-        BookmarkAction::Toggle => toggle(),
+        BookmarkAction::Toggle => on_star_click(window_id),
     }
+}
+
+fn on_star_click(window_id: i32) {
+    let Some(view) = active() else { return };
+    let url = current_url(&view);
+    if !allowed(&url) {
+        return;
+    }
+    let already_saved = bookmark_index(&url).is_some();
+    let header = if already_saved {
+        "Lesezeichen bearbeiten"
+    } else {
+        save(url.clone(), current_title(), false);
+        "Lesezeichen hinzugefügt"
+    };
+    open_bookmark_editor(window_id, &url, Anchor::Bookmark, header);
+}
+
+fn open_bookmark_editor(window_id: i32, original_url: &str, anchor: Anchor, header: &str) {
+    let current_state = UI.with_borrow(|ui| {
+        let ui = ui.as_ref()?;
+        let (title, url) = ui
+            .bookmarks
+            .entries
+            .iter()
+            .find(|(_, link)| link == original_url)?;
+        Some((title.clone(), url.clone(), ui.bookmarks.entries.clone()))
+    });
+    let Some((initial_title, url, all_entries)) = current_state else {
+        return;
+    };
+    let folder_map = if super::pages::persistent() {
+        load_folders()
+    } else {
+        HashMap::new()
+    };
+    let current_folder = folder_map.get(&url).cloned().unwrap_or_default();
+    let folders = existing_folders_for(&all_entries, &folder_map);
+    let initial_url = url.clone();
+
+    dialogs::show_bookmark_editor(
+        anchor,
+        header,
+        &initial_title,
+        Some(&initial_url),
+        &current_folder,
+        folders,
+        true,
+        move |result| {
+            super::in_window(window_id, || match result {
+                DialogResult::Submit(fields) => {
+                    let new_title = fields.get("title").map(String::as_str);
+                    let new_url = fields.get("url").map(String::as_str);
+                    let target_folder = resolve_submitted_folder(&fields);
+                    let mut updated_url = None;
+                    if let Err(e) = change(|items| {
+                        updated_url = apply_bookmark_edit(items, &url, new_title, new_url);
+                    }) {
+                        eprintln!("Lesezeichen: {e}");
+                        return;
+                    }
+                    if let Some(final_url) = updated_url {
+                        if final_url != url {
+                            update_folder_key(&url, Some(&final_url));
+                        }
+                        if super::pages::persistent() {
+                            set_folder(&final_url, &target_folder);
+                        }
+                        refresh_all_bars();
+                        sync_preferences();
+                    }
+                }
+                DialogResult::Danger => {
+                    let mut removed = false;
+                    if let Err(e) = change(|items| {
+                        let before = items.len();
+                        items.retain(|(_, link)| link != &url);
+                        removed = items.len() != before;
+                    }) {
+                        eprintln!("Lesezeichen: {e}");
+                        return;
+                    }
+                    if removed {
+                        update_folder_key(&url, None);
+                        refresh_all_bars();
+                        sync_preferences();
+                    }
+                }
+                DialogResult::Secondary | DialogResult::Dismiss | DialogResult::Action => {}
+            });
+        },
+    );
 }
 
 fn post_action(window_id: i32, action: BookmarkAction) {
@@ -924,16 +1129,16 @@ fn show_context_menu(window_id: i32, index: usize, x: i32, y: i32) {
         let Some(window) = active().and_then(|view| view.window()) else {
             return;
         };
-        let Some(mut model) =
-            menu_model_create(Some(&mut BookmarkContextMenuActions::new(window_id, index)))
-        else {
+        let anchor = Anchor::Point(origin.x + x, origin.y + y);
+        let Some(mut model) = menu_model_create(Some(&mut BookmarkContextMenuActions::new(
+            window_id, index, anchor,
+        ))) else {
             return;
         };
         model.add_item(1, Some(&CefString::from("Öffnen")));
         model.add_item(2, Some(&CefString::from("In neuem Tab öffnen")));
         model.add_separator();
-        model.add_item(3, Some(&CefString::from("Umbenennen")));
-        model.add_item(4, Some(&CefString::from("URL bearbeiten")));
+        model.add_item(3, Some(&CefString::from("Bearbeiten…")));
         model.add_item(5, Some(&CefString::from("Adresse kopieren")));
         if super::pages::persistent() {
             model.add_item(7, Some(&CefString::from("Ordner setzen…")));
@@ -959,15 +1164,18 @@ fn show_context_menu(window_id: i32, index: usize, x: i32, y: i32) {
     });
 }
 
-fn handle_context_command(window_id: i32, index: usize, command_id: i32) {
+fn handle_context_command(window_id: i32, index: usize, anchor: Anchor, command_id: i32) {
     super::in_window(window_id, || match command_id {
         1 => post_action(window_id, BookmarkAction::Open(index)),
         2 => post_action(window_id, BookmarkAction::New(index)),
-        3 => edit_with_zenity(window_id, index, false),
-        4 => edit_with_zenity(window_id, index, true),
+        3 => {
+            if let Some((_, url)) = entry(index) {
+                open_bookmark_editor(window_id, &url, anchor, "Lesezeichen bearbeiten");
+            }
+        }
         5 => copy_url(window_id, index),
         6 => post_action(window_id, BookmarkAction::Delete(index)),
-        7 => edit_folder_with_zenity(window_id, index),
+        7 => prompt_set_folder(window_id, index),
         8 => prompt_import_html(window_id),
         9 => prompt_export_html(),
         _ => {}
@@ -1028,9 +1236,12 @@ fn show_folder_menu(window_id: i32, folder_name: &str, x: i32, y: i32) {
         if members.is_empty() {
             return;
         }
+        let rename_id = (members.len() + 1) as i32;
         let Some(mut model) = menu_model_create(Some(&mut FolderMenuActions::new(
             window_id,
+            folder_name.to_owned(),
             members.iter().map(|(i, _, _)| *i).collect(),
+            rename_id,
         ))) else {
             return;
         };
@@ -1039,6 +1250,8 @@ fn show_folder_menu(window_id: i32, folder_name: &str, x: i32, y: i32) {
             let short: String = label.chars().take(60).collect();
             model.add_item((pos + 1) as i32, Some(&CefString::from(short.as_str())));
         }
+        model.add_separator();
+        model.add_item(rename_id, Some(&CefString::from("Ordner umbenennen…")));
         for (kind, color) in theme::menu_colors() {
             model.set_color_at(-1, kind, color);
         }
@@ -1056,10 +1269,18 @@ fn show_folder_menu(window_id: i32, folder_name: &str, x: i32, y: i32) {
 wrap_menu_model_delegate! {
     struct FolderMenuActions {
         window_id: i32,
+        folder_name: String,
         indices: Vec<usize>,
+        rename_id: i32,
     }
     impl MenuModelDelegate {
         fn execute_command(&self, _model: Option<&mut MenuModel>, id: i32, _flags: EventFlags) {
+            if id == self.rename_id {
+                super::in_window(self.window_id, || {
+                    prompt_rename_folder(self.window_id, self.folder_name.clone());
+                });
+                return;
+            }
             if let Ok(pos) = usize::try_from(id - 1)
                 && let Some(&index) = self.indices.get(pos)
             {
@@ -1069,23 +1290,7 @@ wrap_menu_model_delegate! {
     }
 }
 
-wrap_task! {
-    struct SetFolderTask {
-        window_id: i32,
-        url: String,
-        folder: String,
-    }
-    impl Task {
-        fn execute(&self) {
-            super::in_window(self.window_id, || {
-                set_folder(&self.url, &self.folder);
-                refresh_all_bars();
-            });
-        }
-    }
-}
-
-fn edit_folder_with_zenity(window_id: i32, index: usize) {
+fn prompt_set_folder(window_id: i32, index: usize) {
     if !super::pages::persistent() {
         return;
     }
@@ -1093,45 +1298,46 @@ fn edit_folder_with_zenity(window_id: i32, index: usize) {
         return;
     };
     let current = load_folders().get(&url).cloned().unwrap_or_default();
-    std::thread::spawn(move || {
-        let Some(value) = crate::shared::dialog::prompt_text(
-            "Lesezeichen-Ordner",
-            "Ordnername (leer lassen zum Entfernen):",
-            &current,
-        ) else {
-            return;
-        };
-        post_task(
-            ThreadId::UI,
-            Some(&mut SetFolderTask::new(window_id, url, value)),
-        );
-    });
+    dialogs::show_folder_prompt(
+        Anchor::Bookmark,
+        "Lesezeichen-Ordner",
+        &current,
+        move |result| {
+            let DialogResult::Submit(fields) = result else {
+                return;
+            };
+            let value = fields.get("value").map(String::as_str).unwrap_or("");
+            super::in_window(window_id, || {
+                set_folder(&url, value);
+                refresh_all_bars();
+            });
+        },
+    );
 }
 
-fn edit_with_zenity(window_id: i32, index: usize, edit_url: bool) {
-    let Some((title, url)) = entry(index) else {
+fn prompt_rename_folder(window_id: i32, old_name: String) {
+    if !super::pages::persistent() {
         return;
-    };
-    std::thread::spawn(move || {
-        let value = if edit_url {
-            crate::shared::dialog::prompt_text("URL bearbeiten", "URL", &url)
-        } else {
-            crate::shared::dialog::prompt_text("Lesezeichen umbenennen", "Name", &title)
-        };
-        let Some(value) = value else { return };
-        if value.is_empty() {
-            return;
-        }
-        let action = if edit_url {
-            BookmarkAction::Edit { index, url: value }
-        } else {
-            BookmarkAction::Rename {
-                index,
-                title: value,
-            }
-        };
-        post_action(window_id, action);
-    });
+    }
+    let initial_name = old_name.clone();
+    dialogs::show_folder_prompt(
+        Anchor::Bookmark,
+        "Ordner umbenennen",
+        &initial_name,
+        move |result| {
+            let DialogResult::Submit(fields) = result else {
+                return;
+            };
+            let new_name = fields.get("value").map(String::as_str).unwrap_or("");
+            super::in_window(window_id, || {
+                match mutate_folders(|map| rename_folder_entries(map, &old_name, new_name)) {
+                    Ok(true) => refresh_all_bars(),
+                    Ok(false) => {}
+                    Err(e) => eprintln!("Oxyd: Lesezeichen-Ordner: {e}"),
+                }
+            });
+        },
+    );
 }
 
 wrap_task! {
@@ -1236,10 +1442,11 @@ wrap_menu_model_delegate! {
     struct BookmarkContextMenuActions {
         window_id: i32,
         index: usize,
+        anchor: Anchor,
     }
     impl MenuModelDelegate {
         fn execute_command(&self, _model: Option<&mut MenuModel>, id: i32, _flags: EventFlags) {
-            handle_context_command(self.window_id, self.index, id);
+            handle_context_command(self.window_id, self.index, self.anchor, id);
         }
     }
 }
@@ -1367,5 +1574,75 @@ mod tests {
         ));
         assert!(!map.contains_key("https://b.example/"));
         assert_eq!(map.get("https://b-neu.example/").map(String::as_str), Some("Dev"));
+    }
+
+    #[test]
+    fn lesezeichen_editor_aktualisiert_titel_url_und_ordner() {
+        let mut entries = vec![
+            ("Alt".to_owned(), "https://a.example/".to_owned()),
+            ("Zwei".to_owned(), "https://b.example/".to_owned()),
+        ];
+        assert_eq!(
+            apply_bookmark_edit(
+                &mut entries,
+                "https://a.example/",
+                Some("  Neu  "),
+                Some("https://a-neu.example/path")
+            )
+            .as_deref(),
+            Some("https://a-neu.example/path")
+        );
+        assert_eq!(entries[0].0, "Neu");
+        assert_eq!(entries[0].1, "https://a-neu.example/path");
+
+        // Ungueltige oder doppelte URL bleibt unveraendert.
+        assert_eq!(
+            apply_bookmark_edit(
+                &mut entries,
+                "https://a-neu.example/path",
+                Some("Behalten"),
+                Some("javascript:alert(1)")
+            )
+            .as_deref(),
+            Some("https://a-neu.example/path")
+        );
+        assert_eq!(entries[0].0, "Behalten");
+        assert_eq!(
+            apply_bookmark_edit(
+                &mut entries,
+                "https://a-neu.example/path",
+                None,
+                Some("https://b.example/")
+            )
+            .as_deref(),
+            Some("https://a-neu.example/path")
+        );
+
+        let mut fields = HashMap::new();
+        fields.insert("folder".to_owned(), "__new__".to_owned());
+        fields.insert("new_folder".to_owned(), "  Projekte  ".to_owned());
+        assert_eq!(resolve_submitted_folder(&fields), "Projekte");
+
+        fields.insert("folder".to_owned(), "Arbeit".to_owned());
+        fields.insert("new_folder".to_owned(), String::new());
+        assert_eq!(resolve_submitted_folder(&fields), "Arbeit");
+
+        fields.insert("folder".to_owned(), String::new());
+        assert_eq!(resolve_submitted_folder(&fields), "");
+
+        let mut folders = HashMap::new();
+        folders.insert("https://a-neu.example/path".to_owned(), "Dev".to_owned());
+        folders.insert("https://b.example/".to_owned(), "Arbeit".to_owned());
+        folders.insert("https://orphan.example/".to_owned(), "Alt".to_owned());
+        assert_eq!(
+            existing_folders_for(&entries, &folders),
+            vec!["Arbeit".to_owned(), "Dev".to_owned()]
+        );
+        assert!(rename_folder_entries(&mut folders, "Dev", "Code"));
+        assert_eq!(
+            folders.get("https://a-neu.example/path").map(String::as_str),
+            Some("Code")
+        );
+        assert!(!rename_folder_entries(&mut folders, "Code", "   "));
     }
 }

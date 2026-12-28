@@ -60,40 +60,61 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
 
 ## 3 · Windows-Desktop-Alltag und UI
 
-**Status: Fenster-UI und native Dialoge/Berechtigungen/Drucken automatisiert abgedeckt; Multi-Tage-Alltagsnutzung und Multi-Monitor/DPI offen.**
+**Status: Fenster-UI, moderne Dialoge/Bubbles, Berechtigungen und Drucken automatisiert abgedeckt; Multi-Tage-Alltagsnutzung und Multi-Monitor/DPI offen.**
 
-- Umgesetzt: PowerShell/`System.Windows.Forms`-Dialoge für Oxyd-Menüs statt
-  `zenity`, native in-process Win32-Dialoge für Webseiten (`win_dialogs.rs`),
-  Systemthema über die Windows-Registry (`AppsUseLightTheme`),
+- Umgesetzt: Themed Chrome-ähnliche Bubbles und Tab-Modals (`chrome/dialogs.rs`
+  + `dialog.html`, folgen Hell-/Dunkelmodus und Mods) sowie native
+  Windows-Dateidialoge direkt im Prozess (`BrowserHost::run_file_dialog`) statt
+  bisheriger PowerShell-/WinForms- und Win32-`MessageBox`-Dialoge, Systemthema
+  über die Windows-Registry (`AppsUseLightTheme`),
   Explorer-Integration für Downloads/Ordner, Windows-Pfade (`%APPDATA%`,
   `%LOCALAPPDATA%`), Laufwerks-pfad-Argumente und `scripts\build-win.ps1` inkl.
   `vswhere`-CMake-Erkennung.
-- **Native Dialoge, Berechtigungen, Downloads und PDF-Druck (`win_dialogs.rs`):**
+- **Moderne Dialoge, Berechtigungen, Downloads und PDF-Druck (`chrome/dialogs.rs`
+  & `win_dialogs.rs`):**
   CEF-Alloy bringt unter Windows keine eigenen Chrome-Dialoge mit (ohne eigenen
   Handler fror `alert()` dauerhaft ein und `Notification.requestPermission()`
-  blieb unbeantwortet). Oxyd beantwortet `alert`/`confirm`/`prompt`/`beforeunload`
-  jetzt mit eigenen Win32-Dialogen (Spam-Bremse 5 sichtbare / 10 s, kein
-  Stapeln modaler Dialoge, Generationsverwurf mit explizitem `cont()` nach
-  `on_reset_dialog_state`; CEF ruft diesen Hook nach jedem Dialog-Close, deshalb
-  bleibt die Spam-Historie aktiv; offene eigene Dialoge werden bei Reset per
-  `WM_COMMAND` statt ignoriertem `WM_CLOSE` geschlossen). Berechtigungen
-  (Benachrichtigungen, Kamera/Mikrofon, Standort, Zwischenablage) fragt Oxyd per
-  `Ja`/`Nein`-Dialog ab und antwortet im Headless grundsätzlich nicht-blockierend.
-  Downloads landen ohne Dialog direkt in `%USERPROFILE%\Downloads`
-  (Pfad-/Gerätenamen-Schutz, Kollisionszähler).
-  Drucken (`Strg+P` und per Shim auch `window.print()`) exportiert als PDF nach
-  `%USERPROFILE%\Downloads` statt das in Alloy unter Windows leere bzw.
-  einfrierende CEF-Druckfenster aufzurufen. Der `window.print()`-Shim wird in
-  `on_context_created` synchron vor Seitenskripten in jedem Frame installiert,
-  ist nicht überschreibbar und nutzt ein per Kommandozeilen-Switch übergebenes
-  128-Bit-Token. `Strg+P` meldet den PDF-Pfad im Dialog (max. 1× / 2 s);
-  Webseiten-Aufrufe schreiben **still** (kein Popup-Spam, max. 1× / 15 s inkl.
-  IO-Atomardrosselung vor `post_task`), im Headless ohne Dateischreiben.
-  `oxyd-print:` wird immer lokal abgelehnt, nie Netzwerk/DNS/Tor.
-  **Bewusste Grenzen von CEF-Alloy:**
-  Kein direkter Druckerauswahldialog (PDF stattdessen mit Betrachter drucken);
-  Passwortmanager/Autofill-Speicherung aus Webseiten heraus ist CEF-Chrome-
-  Runtime-only; Geolocation kann zusätzlich vom Windows-Standortdienst abhängen.
+  blieb unbeantwortet). Oxyd ersetzt alle früheren Win32- und
+  PowerShell-/WinForms-Abfragen durch eigene, gethemte Chrome-ähnliche
+  Tab-Modals und verankerte Bubbles sowie native Windows-Dateidialoge:
+  - `alert`/`confirm`/`prompt`/`beforeunload` sowie HTTP-Anmeldung,
+    Editor-Speicherrückfragen und Fehlerhinweise laufen als nicht-blockierende
+    Tab-Modals (Spam-Bremse 5 sichtbare / 10 s, kein Stapeln modaler Dialoge,
+    Generationsverwurf mit explizitem `cont()` nach `on_reset_dialog_state`;
+    CEF ruft diesen Hook nach jedem Dialog-Close, deshalb bleibt die
+    Spam-Historie aktiv).
+  - Berechtigungen (Benachrichtigungen, Kamera/Mikrofon, Standort,
+    Zwischenablage) erscheinen als verankerte Chrome-ähnliche Bubble
+    (`Zulassen`/`Blockieren`/`×`, pro Tab mit Sichtbarkeitswechsel) und
+    antworten im Headless grundsätzlich nicht-blockierend. Lesezeichen-Editor
+    und Arbeitsbereich-Speichern nutzen ebenfalls verankerte Bubbles.
+  - Datei-Öffnen/-Speichern (Editor, Lesezeichen-Import/-Export, Theme-Import)
+    nutzt in-process native Windows-Dateidialoge (`BrowserHost::run_file_dialog`)
+    ohne externes `powershell.exe`.
+  - Downloads landen ohne Dialog direkt in `%USERPROFILE%\Downloads`
+    (Pfad-/Gerätenamen-Schutz, Kollisionszähler).
+  - Drucken (`Strg+P` und per Shim auch `window.print()`) exportiert als PDF nach
+    `%USERPROFILE%\Downloads` statt das in Alloy unter Windows leere bzw.
+    einfrierende CEF-Druckfenster aufzurufen. Der `window.print()`-Shim wird in
+    `on_context_created` synchron vor Seitenskripten in jedem Frame installiert,
+    ist nicht überschreibbar und nutzt ein per Kommandozeilen-Switch übergebenes
+    128-Bit-Token. `Strg+P` meldet den PDF-Pfad in einer nicht-blockierenden
+    Toast-Bubble mit **„Ordner öffnen“** (max. 1× / 2 s); Webseiten-Aufrufe
+    schreiben **still** (kein Popup-Spam, max. 1× / 15 s inkl.
+    IO-Atomardrosselung vor `post_task`), im Headless ohne Dateischreiben.
+    `oxyd-print:` wird immer lokal abgelehnt, nie Netzwerk/DNS/Tor.
+  - **Bewusste Grenzen von CEF-Alloy und Standard-Spotify-CEF-Builds:**
+    - **DRM / Widevine & Codecs:** CEF lädt das Widevine CDM automatisch nach,
+      sodass offene Codecs (**VP9/AV1 + Opus**) ohne VMP laufen. Kommerzielle,
+      VMP-geschützte H.264/AAC-Streamingdienste (**Netflix, Disney+, Prime
+      Video, Spotify Web**) sind auf Standard-Spotify-CEF-Builds nicht
+      unterstützt (erfordert `proprietary_codecs` + eine Unternehmens-Widevine-
+      VMP-Lizenz für signierte Host-`.sig`-Dateien). Für DRM-gesperrte Seiten
+      steht im **…**-Menü die Aktion **„Im Standardbrowser öffnen“** zur
+      Verfügung.
+    - Kein direkter Druckerauswahldialog (PDF stattdessen mit Betrachter drucken);
+      Passwortmanager/Autofill-Speicherung aus Webseiten heraus ist CEF-Chrome-
+      Runtime-only; Geolocation kann zusätzlich vom Windows-Standortdienst abhängen.
 - **Automatisierte UI-Abdeckung auf Windows umgesetzt (`tests/desktop.py` und
   `tests/dialogs.py`):**
   Beide öffnen das echte sichtbare Desktopfenster (nicht headless) mit isoliertem
@@ -113,25 +134,25 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
     vorher aktiven Tab wieder her, sauberes Schließen löscht das Journal und
     hinterlässt keine Restprozesse.
   - **`tests/dialogs.py`** prüft im sichtbaren Fenster (isoliertes `USERPROFILE`,
-    offline): `alert` (kein Einfrieren), `confirm` Ja/Nein, `prompt` Eingabe und
-    Abbrechen, Notification-Berechtigung Ja/Nein auf zwei Origins, Kamera-Anfrage
-    mit Nein (`NotAllowedError`, kein Stream; ohne Webcam sofortiger Gerätefehler
-    statt Hängen), Download direkt im Downloads-Ordner, **Strg+P** per
-    `SendInput` -> PDF, **`window.print()`** -> stille PDF ohne Einfrieren/Popup
-    (aktiv schon vor Inline-Skript, auch im iframe, nicht überschreibbar,
-    `Image`-Override abgefangen; gefälschte `oxyd-print:`-URLs ohne Token und
-    eine Schleife weiterer Aufrufe werden durch Token/15-s-Bremse abgewehrt),
-    **Alert-Spam** (7 Alerts: sichtbare Dialoge werden gezählt, max. 5, Rest
-    ohne weiteres Klicken) und **beforeunload** nach CDP-Mausklick-Aktivierung
-    (Abbrechen bleibt, OK navigiert). Eine eigene Browser-Session prüft externe
-    Navigation bei offenem Alert und Fenster-WM_CLOSE mit offenem Modal
-    (verzögertes, danach selbst fortgesetztes Schließen ohne Taskkill/Reste).
-    Die **Browser-ID-Bindung** des aktiven Dialogs wird per Unit-Test geprüft:
-    Ein Reset für Browser B darf Browser As Modal nicht schließen (kein
-    Cross-Tab-Auto-Leave und keine fremde Permission-Persistenz).
-    Zusätzlich prüft der Headless-Teil nicht-blockierende Antworten für
-    `alert`/`confirm`, `beforeunload` und Berechtigungen sowie `window.print()`
-    als No-op ohne PDF-Schreiben.
+    offline): `alert` (kein Einfrieren), `confirm` OK/Abbrechen, `prompt` Eingabe
+    und Abbrechen, Notification-Berechtigung Zulassen/Blockieren auf zwei Origins,
+    Kamera-Anfrage mit Blockieren (`NotAllowedError`, kein Stream; ohne Webcam
+    sofortiger Gerätefehler statt Hängen), Download direkt im Downloads-Ordner,
+    **Strg+P** per `SendInput` -> PDF + Toast-Bubble, **`window.print()`** ->
+    stille PDF ohne Einfrieren/Popup (aktiv schon vor Inline-Skript, auch im
+    iframe, nicht überschreibbar, `Image`-Override abgefangen; gefälschte
+    `oxyd-print:`-URLs ohne Token und eine Schleife weiterer Aufrufe werden durch
+    Token/15-s-Bremse abgewehrt), **Alert-Spam** (7 Alerts: sichtbare Dialoge
+    werden gezählt, max. 5, Rest ohne weiteres Klicken) und **beforeunload** nach
+    CDP-Mausklick-Aktivierung (Abbrechen bleibt, OK navigiert). Eine eigene
+    Browser-Session prüft externe Navigation bei offenem Alert und
+    Fenster-WM_CLOSE mit offenem Modal (verzögertes, danach selbst fortgesetztes
+    Schließen ohne Taskkill/Reste). Die **Browser-ID-Bindung** des aktiven
+    Dialogs wird per Unit-Test geprüft: Ein Reset für Browser B darf Browser As
+    Modal nicht schließen (kein Cross-Tab-Auto-Leave und keine fremde
+    Permission-Persistenz). Zusätzlich prüft der Headless-Teil nicht-blockierende
+    Antworten für `alert`/`confirm`, `beforeunload` und Berechtigungen sowie
+    `window.print()` als No-op ohne PDF-Schreiben.
   - Beide Suiten laufen in der Windows-CI (offline).
 - `python tests/layout.py` prüft im sichtbaren Testfenster die Verwaltungsnavigation
   bei 100/125/150 % erzwungener CEF-Skalierung, Größenwechsel und Fokus nach
@@ -141,6 +162,10 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
     Multi-Monitor/DPI-Verhalten).
   - Passwortmanager/Autofill aus Webseiten wäre nur über einen Wechsel bzw. eine
     Integration der CEF-Chrome-Runtime denkbar – aktuell ehrlich dokumentiert.
+  - Kommerzielles Streaming-DRM (Netflix, Disney+, Prime Video, Spotify Web)
+    wäre nur über eigene `proprietary_codecs`-CEF-Builds, Code-Signing und eine
+    Unternehmens-Widevine-VMP-Lizenz möglich – aktuell ehrlich dokumentiert
+    (Workaround im Menü: **„Im Standardbrowser öffnen“**).
 
 ## 4 · Tor-Modus unter Windows
 

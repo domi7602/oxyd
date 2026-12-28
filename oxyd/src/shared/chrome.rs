@@ -1,5 +1,6 @@
 //! One compact toolbar shared by all desktop tabs. CEF Views run on the UI thread.
 mod bookmarks;
+pub(crate) mod dialogs;
 pub(crate) mod editor;
 mod omnibox;
 pub(crate) mod pages;
@@ -58,6 +59,7 @@ const TAB_SEARCH: i32 = 43;
 const CLEAR_DOWNLOADS: i32 = 44;
 const IMPORT_BOOKMARKS: i32 = 45;
 const EXPORT_BOOKMARKS: i32 = 46;
+const OPEN_EXTERNAL: i32 = 47;
 const FIRST_DOWNLOAD: i32 = 80;
 const FIRST_TAB: i32 = 100;
 // Freie Menü-IDs zwischen Download-Fortschritt (50–53), Shield (60–72) und Downloads (80+).
@@ -366,12 +368,118 @@ pub(super) fn for_browser_view(id: i32) -> Option<BrowserView> {
     })
 }
 
+pub(super) fn active_window() -> Option<Window> {
+    UI.with_borrow(|ui| {
+        let ui = ui?;
+        ui.tabs
+            .get(ui.current)
+            .or_else(|| ui.tabs.first())
+            .and_then(|tab| tab.view.window())
+            .or_else(|| ui.toolbar.panel.window())
+    })
+    .or_else(|| {
+        WINDOWS.with_borrow(|all| {
+            all.values().find_map(|ui| {
+                ui.tabs
+                    .get(ui.current)
+                    .or_else(|| ui.tabs.first())
+                    .and_then(|tab| tab.view.window())
+                    .or_else(|| ui.toolbar.panel.window())
+            })
+        })
+    })
+}
+
+pub(super) fn window_by_id(window_id: i32) -> Option<Window> {
+    WINDOWS.with_borrow(|all| {
+        let ui = all.get(&window_id)?;
+        ui.tabs
+            .get(ui.current)
+            .or_else(|| ui.tabs.first())
+            .and_then(|tab| tab.view.window())
+            .or_else(|| ui.toolbar.panel.window())
+    })
+}
+
+pub(super) fn active_browser_id(window_id: i32) -> Option<i32> {
+    WINDOWS.with_borrow(|all| {
+        let ui = all.get(&window_id)?;
+        ui.tabs
+            .get(ui.current)?
+            .view
+            .browser()
+            .map(|browser| browser.identifier())
+    })
+}
+
+pub(super) fn active_browser_host() -> Option<BrowserHost> {
+    active()
+        .and_then(|view| view.browser())
+        .and_then(|browser| browser.host())
+        .or_else(|| {
+            WINDOWS.with_borrow(|all| {
+                all.values().find_map(|ui| {
+                    ui.tabs
+                        .get(ui.current)
+                        .or_else(|| ui.tabs.first())
+                        .and_then(|tab| tab.view.browser())
+                        .and_then(|browser| browser.host())
+                })
+            })
+        })
+}
+
+pub(super) fn permission_anchor(window_id: i32) -> Option<Rect> {
+    WINDOWS.with_borrow(|all| {
+        let ui = all.get(&window_id)?;
+        let sec = ui.toolbar.security.bounds_in_screen();
+        if sec.width > 0 && sec.height > 0 {
+            Some(sec)
+        } else {
+            Some(ui.toolbar.address.bounds_in_screen())
+        }
+    })
+}
+
+pub(super) fn bookmark_anchor(window_id: i32) -> Option<Rect> {
+    WINDOWS.with_borrow(|all| {
+        let ui = all.get(&window_id)?;
+        Some(ui.toolbar.bookmark.bounds_in_screen())
+    })
+}
+
+pub(super) fn tabstrip_anchor(window_id: i32) -> Option<Rect> {
+    WINDOWS.with_borrow(|all| {
+        let ui = all.get(&window_id)?;
+        let tabs = ui.toolbar.tabs.bounds_in_screen();
+        if tabs.width > 0 && tabs.height > 0 {
+            Some(tabs)
+        } else {
+            Some(ui.tabstrip.bounds_in_screen())
+        }
+    })
+}
+
+pub(super) fn toast_anchor(window_id: i32) -> Option<Rect> {
+    WINDOWS.with_borrow(|all| {
+        let ui = all.get(&window_id)?;
+        if ui.toolbar.downloads.is_visible() != 0 {
+            let dl = ui.toolbar.downloads.bounds_in_screen();
+            if dl.width > 0 && dl.height > 0 {
+                return Some(dl);
+            }
+        }
+        Some(ui.toolbar.menu.bounds_in_screen())
+    })
+}
+
 pub fn persist_session_cookies() -> bool {
     PREFS.with_borrow(|p| p.keep_session_cookies)
 }
 
 pub fn apply_theme(window: &Window) {
     theme::apply_field_colors(window, PREFS.with_borrow(|p| p.cool));
+    dialogs::refresh_theme();
 }
 
 pub fn home_url() -> String {
@@ -1791,10 +1899,13 @@ fn switch(index: usize) {
     sync_window_icon();
     let url = current_url(&view);
     display_url(&url);
-    if let Some(browser) = view.browser()
-        && let Some(host) = browser.host()
-    {
-        remember_zoom(browser.identifier(), &url, host.zoom_level());
+    if let Some(browser) = view.browser() {
+        if let Some(host) = browser.host() {
+            remember_zoom(browser.identifier(), &url, host.zoom_level());
+        }
+        if let Some(window) = view.window() {
+            dialogs::on_tab_activated(window.id(), browser.identifier());
+        }
     }
     view.request_focus();
     pages::refresh();
@@ -1953,6 +2064,7 @@ pub fn handle_close(id: i32) -> bool {
 }
 
 fn remove_tab(id: i32) {
+    dialogs::reset_tab(id);
     let Some((index, current, len)) = tab_position(id) else {
         return;
     };
@@ -2001,6 +2113,9 @@ fn remove_tab(id: i32) {
 }
 
 pub fn can_close() -> i32 {
+    if dialogs::defer_window_close(CURRENT.get()) {
+        return 0;
+    }
     let views = UI.with_borrow(|state| {
         state
             .as_ref()
@@ -2023,6 +2138,7 @@ pub fn can_close() -> i32 {
 }
 
 pub fn clear(id: i32) {
+    dialogs::on_window_closed(id);
     let old = WINDOWS.with_borrow_mut(|all| all.remove(&id));
     drop(old);
     recovery::checkpoint();
@@ -2112,6 +2228,12 @@ pub fn command(id: i32) {
         PRINT => {
             if let Some(browser) = active().and_then(|v| v.browser()) {
                 super::win_dialogs::print_page_as_pdf(Some(&browser), true);
+            }
+        }
+        OPEN_EXTERNAL => {
+            if let Some(view) = active() {
+                let url = current_url(&view);
+                let _ = dialogs::open_in_default_browser(&url);
             }
         }
         BLOCKER_SITE => {
@@ -2399,6 +2521,15 @@ fn menu(button: &Button, action: Action) {
             Some(&CefString::from(format!("Zoom {pct}%    Strg+0").as_str())),
         );
         model.add_item(PRINT, Some(&CefString::from("Drucken    Strg+P")));
+        let external_url = active().map(|v| current_url(&v)).unwrap_or_default();
+        model.add_item(
+            OPEN_EXTERNAL,
+            Some(&CefString::from("Im Standardbrowser öffnen")),
+        );
+        model.set_enabled(
+            OPEN_EXTERNAL,
+            dialogs::is_external_browser_url(&external_url) as i32,
+        );
         model.add_separator();
         model.add_item(SETTINGS, Some(&CefString::from("Einstellungen")));
         for (id, label, on) in [
@@ -3350,6 +3481,7 @@ pub fn sync_overlays() {
             ui.tabs_menu.sync(&window, &tabs_button, tab_count);
         }
     });
+    dialogs::on_window_bounds_changed(CURRENT.get());
 }
 
 pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {

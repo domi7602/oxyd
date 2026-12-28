@@ -443,6 +443,9 @@ pub fn configure(cl: &CommandLine) {
     ] {
         flag(name);
     }
+    // Under CEF's Chrome bootstrap runtime, CefRequestHandler::GetAuthCredentials
+    // is bypassed unless Chrome's built-in login prompt is disabled (CEF #3603).
+    flag("disable-chrome-login-prompt");
     if !super::headless_requested(cl) {
         // GlicActorUi (Chromiums KI-Actor-Overlay) installiert in CEF-
         // Chrome-Style-Fenstern einen Contents-Controller, der beim Anhaengen
@@ -501,27 +504,75 @@ pub fn status() -> String {
     }
 }
 
-pub fn open(use_tor: bool, url: Option<&str>) {
-    let target = url.map(str::to_owned);
-    std::thread::spawn(move || {
-        if use_tor
-            && target.as_deref().is_some_and(onion)
-            && !crate::shared::dialog::confirm(
-                "Oxyd",
-                "Diese Adresse benötigt Tor. In einem privaten Tor-Fenster öffnen?",
-                "Tor öffnen",
-                "Abbrechen",
-            )
-        {
-            return;
+wrap_task! {
+    struct ShowErrorModalTask {
+        title: String,
+        message: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            let spec = super::chrome::dialogs::ModalSpec::error(
+                self.title.clone(),
+                self.message.clone(),
+            );
+            super::chrome::dialogs::show_modal(None, spec, |_| {});
         }
+    }
+}
+
+wrap_task! {
+    struct ConfirmOnionTask {
+        target: String,
+    }
+    impl Task {
+        fn execute(&self) {
+            confirm_open_onion(self.target.clone());
+        }
+    }
+}
+
+fn show_session_error(message: String) {
+    if super::headless_active() {
+        eprintln!("Oxyd: {message}");
+        return;
+    }
+    if currently_on(ThreadId::UI) != 0 {
+        let spec = super::chrome::dialogs::ModalSpec::error("Oxyd", message);
+        super::chrome::dialogs::show_modal(None, spec, |_| {});
+    } else {
+        let mut task = ShowErrorModalTask::new("Oxyd".to_owned(), message.clone());
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            eprintln!("Oxyd: {message}");
+        }
+    }
+}
+
+fn confirm_open_onion(target: String) {
+    if super::headless_active() {
+        return;
+    }
+    let mut spec = super::chrome::dialogs::ModalSpec::confirm(
+        "Tor-Fenster öffnen?",
+        "Diese Adresse benötigt Tor. In einem privaten Tor-Fenster öffnen?",
+        "In Tor öffnen",
+        "Abbrechen",
+    );
+    spec.icon = "shield".into();
+    super::chrome::dialogs::show_modal(None, spec, move |res| {
+        if matches!(res, super::chrome::dialogs::DialogResult::Submit(_)) {
+            spawn_session_process(true, Some(target));
+        }
+    });
+}
+
+fn spawn_session_process(use_tor: bool, target: Option<String>) {
+    std::thread::spawn(move || {
         let exe = match current_executable() {
             Ok(exe) => exe,
             Err(error) => {
-                crate::shared::dialog::alert_error(
-                    "Oxyd",
-                    &format!("Private Sitzung konnte nicht gestartet werden: {error}"),
-                );
+                show_session_error(format!(
+                    "Private Sitzung konnte nicht gestartet werden: {error}"
+                ));
                 return;
             }
         };
@@ -570,19 +621,33 @@ pub fn open(use_tor: bool, url: Option<&str>) {
                 } else {
                     format!("Private Sitzung konnte nicht gestartet werden (Status {status}).")
                 };
-                crate::shared::dialog::alert_error("Oxyd", &message);
+                show_session_error(message);
             }
             Err(error) => {
-                let extra = detail
-                    .map(|d| format!(" ({d})"))
-                    .unwrap_or_default();
-                crate::shared::dialog::alert_error(
-                    "Oxyd",
-                    &format!("Private Sitzung konnte nicht gestartet werden: {error}{extra}"),
-                );
+                let extra = detail.map(|d| format!(" ({d})")).unwrap_or_default();
+                show_session_error(format!(
+                    "Private Sitzung konnte nicht gestartet werden: {error}{extra}"
+                ));
             }
         }
     });
+}
+
+pub fn open(use_tor: bool, url: Option<&str>) {
+    let target = url.map(str::to_owned);
+    if use_tor
+        && let Some(onion_url) = target.as_deref().filter(|u| onion(u))
+    {
+        let onion_url = onion_url.to_owned();
+        if currently_on(ThreadId::UI) != 0 {
+            confirm_open_onion(onion_url);
+        } else {
+            let mut task = ConfirmOnionTask::new(onion_url);
+            post_task(ThreadId::UI, Some(&mut task));
+        }
+        return;
+    }
+    spawn_session_process(use_tor, target);
 }
 
 pub fn onion(url: &str) -> bool {
@@ -664,9 +729,102 @@ pub(crate) fn blocked(url: &str) -> bool {
     onion(url)
 }
 
+fn clean_auth_text(raw: &str, max_chars: usize) -> String {
+    raw.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_chars)
+        .collect()
+}
+
+fn format_auth_display(is_proxy: bool, host: &str, port: i32, realm: &str) -> (String, String) {
+    let clean_host = clean_auth_text(host, 256);
+    let base_host = if clean_host.is_empty() {
+        "unbekannter Server".to_owned()
+    } else if port > 0 && (is_proxy || !matches!(port, 80 | 443)) {
+        if clean_host.contains(':') && !clean_host.starts_with('[') {
+            format!("[{clean_host}]:{port}")
+        } else {
+            format!("{clean_host}:{port}")
+        }
+    } else {
+        clean_host
+    };
+    let host_label = if is_proxy {
+        format!("Proxy {base_host}")
+    } else {
+        base_host
+    };
+    let realm_label = clean_auth_text(realm, 240);
+    (host_label, realm_label)
+}
+
+wrap_task! {
+    struct AuthPromptTask {
+        browser_id: i32,
+        host: String,
+        realm: String,
+        callback: AuthCallback,
+    }
+    impl Task {
+        fn execute(&self) {
+            if super::headless_active() {
+                self.callback.cancel();
+                return;
+            }
+            let callback = self.callback.clone();
+            let spec =
+                super::chrome::dialogs::ModalSpec::auth(self.host.as_str(), self.realm.as_str());
+            super::chrome::dialogs::show_modal(Some(self.browser_id), spec, move |res| {
+                match res {
+                    super::chrome::dialogs::DialogResult::Submit(map) => {
+                        let user = map.get("username").map(String::as_str).unwrap_or("");
+                        let pass = map.get("password").map(String::as_str).unwrap_or("");
+                        let user = CefString::from(user);
+                        let pass = CefString::from(pass);
+                        callback.cont(Some(&user), Some(&pass));
+                    }
+                    _ => callback.cancel(),
+                }
+            });
+        }
+    }
+}
+
 wrap_request_handler! {
     pub struct NetworkPolicy;
     impl RequestHandler {
+        fn auth_credentials(
+            &self,
+            browser: Option<&mut Browser>,
+            _origin_url: Option<&CefString>,
+            is_proxy: ::std::os::raw::c_int,
+            host: Option<&CefString>,
+            port: ::std::os::raw::c_int,
+            realm: Option<&CefString>,
+            _scheme: Option<&CefString>,
+            callback: Option<&mut AuthCallback>,
+        ) -> ::std::os::raw::c_int {
+            if super::headless_active() {
+                return 0;
+            }
+            let (Some(browser), Some(callback)) = (browser, callback) else {
+                return 0;
+            };
+            let host_raw = host.map(CefString::to_string).unwrap_or_default();
+            let realm_raw = realm.map(CefString::to_string).unwrap_or_default();
+            let (host_label, realm_label) =
+                format_auth_display(is_proxy != 0, &host_raw, port, &realm_raw);
+            let mut task = AuthPromptTask::new(
+                browser.identifier(),
+                host_label,
+                realm_label,
+                callback.clone(),
+            );
+            i32::from(post_task(ThreadId::UI, Some(&mut task)) != 0)
+        }
         fn on_before_browse(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>,
             request: Option<&mut Request>, gesture: i32, _redirect: i32) -> i32 {
             let Some(request) = request else { return 0 };
@@ -1025,7 +1183,7 @@ wrap_response_filter! {
 
 #[cfg(test)]
 mod tests {
-    use super::{extensions_disabled, has_scheme, has_scheme_family};
+    use super::{extensions_disabled, format_auth_display, has_scheme, has_scheme_family};
 
     #[test]
     fn url_schemes_are_case_insensitive() {
@@ -1062,5 +1220,29 @@ mod tests {
     #[test]
     fn desktop_sessions_keep_extensions_enabled() {
         assert!(!extensions_disabled(false, false));
+    }
+
+    #[test]
+    fn auth_display_formats_host_port_proxy_and_realm_safely() {
+        assert_eq!(
+            format_auth_display(false, "example.com", 443, "Admin"),
+            ("example.com".to_owned(), "Admin".to_owned())
+        );
+        assert_eq!(
+            format_auth_display(false, "127.0.0.1", 8080, "Geschuetzt"),
+            ("127.0.0.1:8080".to_owned(), "Geschuetzt".to_owned())
+        );
+        assert_eq!(
+            format_auth_display(false, "::1", 8443, ""),
+            ("[::1]:8443".to_owned(), String::new())
+        );
+        assert_eq!(
+            format_auth_display(true, "proxy.local", 80, "Corp\r\nRealm"),
+            ("Proxy proxy.local:80".to_owned(), "Corp  Realm".to_owned())
+        );
+        assert_eq!(
+            format_auth_display(false, " \t ", 0, "\0"),
+            ("unbekannter Server".to_owned(), String::new())
+        );
     }
 }

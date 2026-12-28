@@ -154,7 +154,7 @@ python tests/layout.py               # lokal (nicht in CI), ohne SendInput: 100/
 Lokal während der Läufe nicht an Maus oder Tastatur fassen. Beide laufen komplett
 offline gegen `127.0.0.1`; `tests/dialogs.py` isoliert zusätzlich `USERPROFILE`,
 sodass Downloads und PDF-Dateien garantiert im Temp-Ordner landen (kein echter
-Druckauftrag, kein Mikrofon-/Kamerazugriff ohne „Nein“). `tests/layout.py`
+Druckauftrag, Kamera-Anfragen werden im Test immer blockiert). `tests/layout.py`
 nutzt kein `SendInput` (nur `SetWindowPos` und Browser-lokales CDP).
 
 Die Push-CI auf GitHub Actions läuft ebenfalls auf `windows-latest` und führt
@@ -393,33 +393,41 @@ Beenden. Nach einem Absturz erscheint ein Hinweis zur Sitzungswiederherstellung
 (auch im **…**-Menü). URLs können Suchparameter enthalten; private und
 Tor-Sitzungen werden nicht gespeichert.
 
-**Dialoge, Berechtigungen, Downloads und Drucken (Alltagsverhalten unter
-Windows 11):**
+**Dialoge, Berechtigungen, Downloads, Drucken und Medien/DRM (Alltagsverhalten
+unter Windows 11):**
 
+- **Moderne Dialoge, Bubbles und Dateidialoge:** Oxyd verwendet eigene, zum
+  Hell-/Dunkelmodus und aktiven Mods passende **Chrome-ähnliche Bubbles und
+  Tab-Modals** (abgerundete, rahmenlose Fenster ohne Fokus- oder Thread-Blockade)
+  für Lesezeichen-Editor, Arbeitsbereiche, HTTP-Anmeldung, Editor-Rückfragen,
+  Fehlerhinweise, Berechtigungen und Webseiten-Dialoge sowie **native
+  Windows-Dateidialoge** direkt im Browserprozess (Editor „Speichern unter“,
+  Lesezeichen-Import/-Export, Theme-Import). Die früheren Win32-`MessageBox`- und
+  PowerShell-/WinForms-Dialoge sind vollständig abgelöst.
 - **JavaScript-Dialoge (`alert`, `confirm`, `prompt`, `beforeunload`):** Oxyds
   Inhalts-Tabs laufen mit CEF `RuntimeStyle::ALLOY` und bringen keine
   Chrome-Dialogfenster mit – ohne eigenen Handler blieb `alert()` dauerhaft
-  hängen. Oxyd zeigt dafür eigene native Win32-Dialoge (in-process, ohne
-  PowerShell-Prozess), mit Ortsangabe der aufrufenden Seite. Gegen
-  Alert-Spam-Schleifen werden maximal 5 sichtbare `alert`/`confirm`/`prompt`-
-  Dialoge pro 10 Sekunden und Browser gezeigt (weitere werden unterdrückt);
-  `beforeunload` wird zusätzlich von Chromium geregelt. Es werden nie mehrere
-  modale Dialoge übereinandergestapelt. Bei CEFs `on_reset_dialog_state` (das nach
-  **jedem** normal geschlossenen Dialog sowie bei echten Abbrüchen kommt) werden
-  veraltete geplante Dialoge explizit mit sicherem Standardwert beendet und
-  bereits sichtbare eigene Dialoge gezielt geschlossen (Win32-`MB_OK`/`MB_YESNO`
-  brauchen dafür `WM_COMMAND` statt `WM_CLOSE`). Das Schließen ist an die
-  Browser-ID des Dialogs gebunden: Ein Reset in Tab B schließt **nicht** den
-  `beforeunload`- oder Berechtigungsdialog von Tab A. Das Fenster-Schließen mit
-  offenem modalem Dialog bleibt wie unter Windows üblich verzögert: Sobald der
-  Nutzer den Dialog beantwortet, setzt CEF das Schließen von selbst fort.
+  hängen. Oxyd zeigt dafür eigene, gethemte Tab-Modals mit Ortsangabe der
+  aufrufenden Seite. Gegen Alert-Spam-Schleifen werden maximal 5 sichtbare
+  `alert`/`confirm`/`prompt`-Dialoge pro 10 Sekunden und Browser gezeigt
+  (weitere werden unterdrückt); `beforeunload` wird zusätzlich von Chromium
+  geregelt. Es werden nie mehrere modale Dialoge übereinandergestapelt. Bei CEFs
+  `on_reset_dialog_state` (das nach **jedem** normal geschlossenen Dialog sowie
+  bei echten Abbrüchen kommt) werden veraltete Dialoge explizit mit sicherem
+  Standardwert beendet und offene Dialoge gezielt geschlossen. Das Schließen ist
+  an die Browser-ID des Dialogs gebunden: Ein Reset in Tab B schließt **nicht**
+  den `beforeunload`- oder Berechtigungsdialog von Tab A. Das Fenster-Schließen
+  mit offenem modalem Dialog bleibt wie unter Windows üblich verzögert: Sobald
+  der Nutzer den Dialog beantwortet, setzt CEF das Schließen von selbst fort.
 - **Berechtigungen (Benachrichtigungen, Kamera, Mikrofon, Standort, Zwischenablage):**
-  Fragt die Seite mit einer nativen Rückfrage (`Ja`/`Nein`), wobei ablehnen im
-  Zweifel die sichere Vorgabe ist. **Ja** wird als `ACCEPT`, echtes **Nein** als
-  dauerhaftes `DENY` gespeichert; **Esc/Abbruch** ist nur `DISMISS` und ein Reset
-  durch CEF `IGNORE` — ohne Nutzerentscheidung wird also nichts im Profil
-  festgeschrieben. Kamera/Mikrofon-Zugriff (`getUserMedia`) wird im Tor-Modus
-  grundsätzlich abgelehnt. Hängenbleiben von
+  Fragt die Seite über eine verankerte, Chrome-ähnliche **Berechtigungs-Bubble**
+  unter der Adressleiste (`Zulassen` / `Blockieren` / `×`), wobei Ablehnen im
+  Zweifel die sichere Vorgabe ist. **Zulassen** wird als `ACCEPT`,
+  **Blockieren** als dauerhaftes `DENY` gespeichert; **× / Esc** ist nur
+  `DISMISS` und ein Reset durch CEF `IGNORE` — ohne Nutzerentscheidung wird
+  also nichts im Profil festgeschrieben. Beim Tab-Wechsel wird die Bubble
+  tab-bezogen aus- und wieder eingeblendet. Kamera-/Mikrofon-Zugriff
+  (`getUserMedia`) wird im Tor-Modus grundsätzlich abgelehnt. Hängenbleiben von
   `Notification.requestPermission()` gehört damit der Vergangenheit an; beim
   **Standort** kann CEF/Chromium unter Windows zusätzlich auf den
   Windows-Standortdienst warten (Geräteabhängigkeit von CEF-Alloy).
@@ -436,11 +444,12 @@ Windows 11):**
 - **Drucken:** CEFs `PrintHandler` ist in CEF für Linux vorgesehen und greift unter
   Windows-Alloy nicht; natives Drucken erzeugte dort nur ein leeres Dialogfenster
   (oder fror die Seite ein). Oxyd speichert deshalb **Strg+P** (Menü/Tastenkürzel,
-  max. 1× pro 2 s) als PDF nach `%USERPROFILE%\Downloads` und meldet den Pfad im
-  Dialog. **Webseiten-`window.print()`** wird synchron in `on_context_created`
+  max. 1× pro 2 s) als PDF nach `%USERPROFILE%\Downloads` und meldet den Pfad in
+  einer nicht-blockierenden Toast-Bubble (mit **„Ordner öffnen“**).
+  **Webseiten-`window.print()`** wird synchron in `on_context_created`
   **vor dem ersten Seitenskript in jedem Hauptframe/iframe** durch einen Shim
   ersetzt (nicht überschreibbar; Token und `Image`-Konstruktor bleiben in der
-  Closure). Diese Aufrufe schreiben **stille PDFs ohne modalen Popup-Dialog**
+  Closure). Diese Aufrufe schreiben **stille PDFs ohne Popup**
   (Dateiname vom Host, z. B. `beispiel.de.pdf`, max. 1× pro 15 s), damit eine
   Webseite damit keinen Dialog-Spam erzeugen kann. Beide Wege laufen über ein
   lokales `oxyd-print:`-Pseudo-Protokoll mit zufälligem Sitzungs-Token, das nur
@@ -448,6 +457,17 @@ Windows 11):**
   schon auf dem IO-Thread vor dem UI-Task). **Direktes Ausdrucken auf einem Drucker
   über Oxyd gibt es damit aktuell nicht** – die gespeicherte PDF lässt sich mit
   einem PDF-Betrachter ausdrucken.
+- **DRM / Widevine und Codecs (ehrliche CEF-Grenze):** CEF lädt das
+  **Widevine CDM** in normalen Profilen automatisch nach; damit funktionieren
+  DRM-Streams mit offenen Codecs (**VP9/AV1 + Opus**) ohne VMP. Kommerzielle,
+  **VMP-geschützte H.264/AAC-Streamingdienste** (**Netflix, Disney+, Prime
+  Video, Spotify Web**) werden auf den Standard-Spotify-CEF-Builds jedoch
+  **nicht unterstützt**: Diese Builds enthalten aus Patentgründen kein
+  `proprietary_codecs` (kein H.264/AAC), und zusätzlich verlangen die Anbieter
+  unter Windows signierte **Widevine-VMP-Dateien**, für die eine
+  Unternehmenslizenz bei Google erforderlich ist. Für DRM-gesperrte Seiten
+  bietet das **…**-Menü die Aktion **„Im Standardbrowser öffnen“** (nur für
+  `http://`/`https://`-Adressen).
 - **Passwortmanager und Autofill (ehrliche CEF-Grenze):** Passwortmanager und
   Autofill sind in CEF **Chrome-Runtime**-Funktionen. Oxyds Menüpunkte öffnen die
   Manager-Seiten (`chrome://password-manager`, …) in separaten

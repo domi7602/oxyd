@@ -4,8 +4,8 @@
 //! Editor-Seite ersetzt. Der Inhalt wird beim Speichern über den CEF-Message-
 //! Router an Rust übergeben. Tokenprüfung und Frame-Prüfung verhindern, dass
 //! Webseiten Dateien schreiben können.
+use super::dialogs::{self, DialogResult, ModalSpec};
 use super::{active, theme};
-use crate::shared::dialog;
 use cef::wrapper::message_router::{
     BrowserSideCallback, BrowserSideHandler, BrowserSideRouter, MessageRouterBrowserSide,
     MessageRouterBrowserSideHandlerCallbacks, MessageRouterConfig, MessageRouterRendererSide,
@@ -15,7 +15,7 @@ use cef::*;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Read, Write};
@@ -38,6 +38,8 @@ thread_local! {
     static RENDERED: RefCell<HashMap<i32, u64>> = RefCell::new(HashMap::new());
     static NAVIGATION: RefCell<HashMap<i32, u64>> = RefCell::new(HashMap::new());
     static CONFIRMED_NAVIGATION: RefCell<HashMap<i32, (String, Instant)>> = RefCell::new(HashMap::new());
+    static CONFIRMED_CLOSE: RefCell<HashSet<i32>> = RefCell::new(HashSet::new());
+    static PROMPTING: RefCell<HashSet<i32>> = RefCell::new(HashSet::new());
     static RELOAD_PENDING: RefCell<HashMap<i32, (String, Instant)>> = RefCell::new(HashMap::new());
     static RELOAD_STARTED: RefCell<HashMap<i32, ()>> = RefCell::new(HashMap::new());
     static RELOAD_BROWSING: RefCell<HashMap<i32, ()>> = RefCell::new(HashMap::new());
@@ -241,7 +243,10 @@ impl BrowserSideHandler for EditorQueryHandler {
             }
             Some("saveas") => {
                 let Some(content) = value.get("content").and_then(Value::as_str) else {
-                    callback.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).failure(1, "Dateiinhalt fehlt.");
+                    callback
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .failure(1, "Dateiinhalt fehlt.");
                     return true;
                 };
                 let default = DOCUMENTS.with_borrow(|documents| {
@@ -251,18 +256,36 @@ impl BrowserSideHandler for EditorQueryHandler {
                         .map(|name| name.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "Notiz.md".to_owned())
                 });
-                let Some(path) = dialog::pick_save_text_file("Datei speichern unter", &default)
-                else {
-                    callback
-                        .lock()
-                        .unwrap_or_else(|poisoned| poisoned.into_inner())
-                        .failure(1, "Speichern abgebrochen.");
-                    return true;
-                };
-                match save_document(id, token, &path, content) {
-                    Ok(()) => callback.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).success_str("ok"),
-                    Err(error) => callback.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).failure(1, &error),
-                }
+                let token = token.to_owned();
+                let content = content.to_owned();
+                super::for_browser(id, || {
+                    dialogs::save_file(
+                        "Datei speichern unter",
+                        &default,
+                        &[".md", ".markdown", ".txt"],
+                        move |picked| {
+                            let Some(path) = picked else {
+                                callback
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .failure(1, "Speichern abgebrochen.");
+                                return;
+                            };
+                            match super::for_browser(id, || {
+                                save_document(id, &token, &path, &content)
+                            }) {
+                                Ok(()) => callback
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .success_str("ok"),
+                                Err(error) => callback
+                                    .lock()
+                                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                    .failure(1, &error),
+                            }
+                        },
+                    );
+                });
             }
             _ => callback
                 .lock()
@@ -697,7 +720,126 @@ fn allow_unload(id: i32) {
     );
 }
 
+#[derive(Clone)]
+enum UnsavedAction {
+    Close { path: PathBuf },
+    Reload { current: String },
+    Navigate { target: String },
+}
+
+wrap_task! {
+    struct OpenEditorConfirmTask {
+        id: i32,
+        action: UnsavedAction,
+    }
+    impl Task {
+        fn execute(&self) {
+            show_unsaved_modal(self.id, self.action.clone());
+        }
+    }
+}
+
+wrap_task! {
+    struct ReplayCloseTask {
+        id: i32,
+    }
+    impl Task {
+        fn execute(&self) {
+            super::for_browser(self.id, || {
+                if let Some(browser) = super::for_browser_view(self.id).and_then(|v| v.browser()) {
+                    super::close_user_tab(&browser);
+                }
+            });
+        }
+    }
+}
+
+fn schedule_unsaved_prompt(id: i32, action: UnsavedAction) {
+    let inserted = PROMPTING.with_borrow_mut(|prompting| prompting.insert(id));
+    if !inserted {
+        return;
+    }
+    let mut task = OpenEditorConfirmTask::new(id, action);
+    if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+        PROMPTING.with_borrow_mut(|prompting| {
+            prompting.remove(&id);
+        });
+    }
+}
+
+fn show_unsaved_modal(id: i32, action: UnsavedAction) {
+    let still_pending = PROMPTING.with_borrow(|prompting| prompting.contains(&id))
+        && DOCUMENTS.with_borrow(|documents| {
+            documents.get(&id).is_some_and(|document| document.dirty)
+        })
+        && super::for_browser_view(id).is_some();
+    if !still_pending {
+        PROMPTING.with_borrow_mut(|prompting| {
+            prompting.remove(&id);
+        });
+        return;
+    }
+
+    let message = match &action {
+        UnsavedAction::Close { path } => format!(
+            "„{}“ hat ungespeicherte Änderungen. Trotzdem schließen?",
+            path.display()
+        ),
+        UnsavedAction::Reload { .. } => {
+            "Die aktuelle Datei hat ungespeicherte Änderungen. Trotzdem neu laden?".to_owned()
+        }
+        UnsavedAction::Navigate { .. } => {
+            "Die aktuelle Datei hat ungespeicherte Änderungen. Trotzdem fortfahren?".to_owned()
+        }
+    };
+    let spec = ModalSpec::confirm(
+        "Ungespeicherte Änderungen",
+        message,
+        "Verwerfen",
+        "Abbrechen",
+    );
+
+    dialogs::show_modal(Some(id), spec, move |result| {
+        PROMPTING.with_borrow_mut(|prompting| {
+            prompting.remove(&id);
+        });
+        if !matches!(result, DialogResult::Submit(_)) {
+            return;
+        }
+        let Some(view) = super::for_browser_view(id) else {
+            return;
+        };
+        allow_unload(id);
+        match action {
+            UnsavedAction::Close { .. } => {
+                CONFIRMED_CLOSE.with_borrow_mut(|confirmed| {
+                    confirmed.insert(id);
+                });
+                let mut task = ReplayCloseTask::new(id);
+                post_task(ThreadId::UI, Some(&mut task));
+            }
+            UnsavedAction::Reload { current } => {
+                mark_reload(id, &current);
+                if let Some(browser) = view.browser() {
+                    browser.reload();
+                }
+            }
+            UnsavedAction::Navigate { target } => {
+                CONFIRMED_NAVIGATION.with_borrow_mut(|confirmed| {
+                    confirmed.insert(id, (target.clone(), Instant::now()));
+                });
+                super::for_browser(id, || {
+                    super::navigate(&view, &target);
+                });
+            }
+        }
+    });
+}
+
 pub(crate) fn confirm_close(id: i32) -> bool {
+    if CONFIRMED_CLOSE.with_borrow(|confirmed| confirmed.contains(&id)) {
+        return true;
+    }
     let document = DOCUMENTS.with_borrow(|documents| {
         documents
             .get(&id)
@@ -706,19 +848,8 @@ pub(crate) fn confirm_close(id: i32) -> bool {
     let Some((true, path)) = document else {
         return true;
     };
-    let confirmed = dialog::confirm(
-        "Ungespeicherte Änderungen",
-        &format!(
-            "„{}“ hat ungespeicherte Änderungen. Trotzdem schließen?",
-            path.display()
-        ),
-        "Schließen",
-        "Abbrechen",
-    );
-    if confirmed {
-        allow_unload(id);
-    }
-    confirmed
+    schedule_unsaved_prompt(id, UnsavedAction::Close { path });
+    false
 }
 
 pub(crate) fn confirm_reload(browser: &Browser) -> bool {
@@ -784,34 +915,15 @@ fn confirm_navigation_inner(browser: &Browser, target: &str, reload: bool) -> bo
         }
         return true;
     }
-    let (title, text, ok_label) = if reload {
-        (
-            "Ungespeicherte Änderungen",
-            "Die aktuelle Datei hat ungespeicherte Änderungen. Trotzdem neu laden?",
-            "Neu laden",
-        )
+    let action = if reload {
+        UnsavedAction::Reload { current }
     } else {
-        (
-            "Ungespeicherte Änderungen",
-            "Die aktuelle Datei hat ungespeicherte Änderungen. Trotzdem fortfahren?",
-            "Fortfahren",
-        )
+        UnsavedAction::Navigate {
+            target: target.to_owned(),
+        }
     };
-    if !dialog::confirm(title, text, ok_label, "Abbrechen") {
-        return false;
-    }
-    allow_unload(id);
-    if reload {
-        // Erst beim tatsächlichen Reload-Commit wird das Dokument verworfen
-        // und frisch eingelesen. Ein abgebrochener beforeunload-Dialog lässt
-        // den speicherbaren Editor-Zustand unverändert.
-        mark_reload(id, &current);
-    } else {
-        CONFIRMED_NAVIGATION.with_borrow_mut(|confirmed| {
-            confirmed.insert(id, (target.to_owned(), Instant::now()));
-        });
-    }
-    true
+    schedule_unsaved_prompt(id, action);
+    false
 }
 
 fn mark_reload(id: i32, url: &str) {
@@ -914,6 +1026,12 @@ pub(crate) fn forget(id: i32) {
     RENDERED.with_borrow_mut(|rendered| {
         rendered.remove(&id);
     });
+    CONFIRMED_CLOSE.with_borrow_mut(|confirmed| {
+        confirmed.remove(&id);
+    });
+    PROMPTING.with_borrow_mut(|prompting| {
+        prompting.remove(&id);
+    });
 }
 
 pub(crate) fn navigation_cancelled(id: i32) {
@@ -925,6 +1043,12 @@ pub(crate) fn navigation_cancelled(id: i32) {
 pub(crate) fn closed(id: i32) {
     NAVIGATION.with_borrow_mut(|navigation| {
         navigation.remove(&id);
+    });
+    CONFIRMED_CLOSE.with_borrow_mut(|confirmed| {
+        confirmed.remove(&id);
+    });
+    PROMPTING.with_borrow_mut(|prompting| {
+        prompting.remove(&id);
     });
     navigation_cancelled(id);
     clear_reload(id);
@@ -1093,5 +1217,32 @@ mod tests {
             paths.remove(token);
         });
         fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn confirmed_close_bypasses_dirty_check_and_cleans_up_state() {
+        let id = 900_004;
+        let token = "test-close-token";
+        let path = std::env::temp_dir().join(format!(
+            "oxyd-editor-close-{}-{}.md",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        insert_test_document(id, token, &path, "entwurf");
+
+        CONFIRMED_CLOSE.with_borrow_mut(|confirmed| {
+            confirmed.insert(id);
+        });
+        assert!(confirm_close(id));
+
+        PROMPTING.with_borrow_mut(|prompting| {
+            prompting.insert(id);
+        });
+        forget(id);
+        assert!(CONFIRMED_CLOSE.with_borrow(|confirmed| !confirmed.contains(&id)));
+        assert!(PROMPTING.with_borrow(|prompting| !prompting.contains(&id)));
+        TOKEN_PATHS.with_borrow_mut(|paths| {
+            paths.remove(token);
+        });
     }
 }

@@ -1,0 +1,1084 @@
+<!doctype html>
+<html lang="de">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'">
+<title>Oxyd Dialog</title>
+<style>
+  __PALETTE__
+  :root {
+    --bg: #151921;
+    --field: #171c25;
+    --on-accent: #331d16;
+    --ring: color-mix(in srgb, var(--accent) 40%, transparent);
+    --tint: color-mix(in srgb, var(--accent) 14%, transparent);
+    --danger-tint: color-mix(in srgb, var(--danger) 14%, transparent);
+    --success-tint: color-mix(in srgb, var(--success) 15%, transparent);
+    --warning-tint: color-mix(in srgb, var(--warning) 16%, transparent);
+    --card-w: 420px;
+  }
+  :root.dark {
+    color-scheme: dark;
+    --bg: #151921;
+    --strip: #141820;
+    --toolbar: #222731;
+    --field: #171c25;
+    --surface: #222731;
+    --hover: #343d4c;
+    --line: #394150;
+    --fg: #f0f3f8;
+    --muted: #b1bdcf;
+    --accent: #ffac77;
+    --on-accent: #331d16;
+    --success: #7fc98a;
+    --warning: #e0b36a;
+    --danger: #e07a7a;
+  }
+  :root.light {
+    color-scheme: light;
+    --bg: #f5f7fa;
+    --strip: #e5eaf2;
+    --toolbar: #ffffff;
+    --field: #f0f3f8;
+    --surface: #ffffff;
+    --hover: #e9eef6;
+    --line: #dae1eb;
+    --fg: #1b273b;
+    --muted: #526179;
+    --accent: #b5481b;
+    --on-accent: #ffffff;
+    --success: #2f7d4f;
+    --warning: #9a6b12;
+    --danger: #c0392b;
+  }
+  :root.cool { --accent: #92caff; --on-accent: #102942 }
+  :root.light.cool { --accent: #1769ad; --on-accent: #ffffff }
+  :root.tor { --accent: #b693fa; --on-accent: #291b43 }
+  :root.light.tor { --accent: #6b3fa0; --on-accent: #ffffff }
+  :root[data-kind="permission"] { --card-w: 368px }
+  :root[data-kind="bookmark"] { --card-w: 384px }
+  :root[data-kind="folder"], :root[data-kind="workspace"] { --card-w: 376px }
+  :root[data-kind="auth"] { --card-w: 400px }
+  :root[data-kind="toast"] { --card-w: 368px }
+
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  ::selection { color: var(--on-accent); background: var(--accent) }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background: var(--surface);
+    color: var(--fg);
+  }
+  body {
+    font: 13.5px/1.45 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+
+  #card {
+    width: var(--card-w);
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 18px 20px 16px;
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 8px;
+  }
+  :root[data-kind="toast"] #card {
+    padding: 14px 16px;
+    gap: 10px;
+  }
+
+  .header {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    min-width: 0;
+  }
+  .icon-badge {
+    width: 34px;
+    height: 34px;
+    flex: none;
+    display: grid;
+    place-items: center;
+    border-radius: 9px;
+    background: var(--tint);
+    color: var(--accent);
+  }
+  .icon-badge.tone-success {
+    background: var(--success-tint);
+    color: var(--success);
+  }
+  .icon-badge.tone-warning {
+    background: var(--warning-tint);
+    color: var(--warning);
+  }
+  .icon-badge.tone-danger {
+    background: var(--danger-tint);
+    color: var(--danger);
+  }
+  .icon-badge svg {
+    width: 18px;
+    height: 18px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .heading {
+    flex: 1;
+    min-width: 0;
+    padding-top: 1px;
+  }
+  #dialog-title {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    line-height: 1.32;
+    letter-spacing: -0.01em;
+    color: var(--fg);
+    overflow-wrap: anywhere;
+  }
+  :root[data-kind="toast"] #dialog-title {
+    font-size: 14px;
+  }
+  #dialog-subtitle {
+    margin: 2px 0 0;
+    font-size: 12px;
+    line-height: 1.38;
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+
+  #btn-close {
+    flex: none;
+    width: 28px;
+    height: 28px;
+    margin: -4px -6px 0 2px;
+    padding: 0;
+    display: grid;
+    place-items: center;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    background: transparent;
+    color: var(--muted);
+    cursor: default;
+  }
+  #btn-close:hover {
+    background: var(--hover);
+    color: var(--fg);
+  }
+  #btn-close svg {
+    width: 15px;
+    height: 15px;
+    fill: none;
+    stroke: currentColor;
+    stroke-width: 1.9;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  #dialog-message {
+    margin: 0;
+    font-size: 13px;
+    line-height: 1.5;
+    color: color-mix(in srgb, var(--fg) 86%, var(--muted));
+    max-height: 240px;
+    overflow-y: auto;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    user-select: text;
+    scrollbar-width: thin;
+    scrollbar-color: var(--line) transparent;
+  }
+  :root[data-kind="toast"] #dialog-message {
+    font-size: 12.5px;
+    color: var(--muted);
+    max-height: 120px;
+  }
+
+  .fields {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+    min-width: 0;
+  }
+  .field label {
+    font-size: 12px;
+    font-weight: 550;
+    color: var(--muted);
+  }
+  .field input,
+  .field select {
+    width: 100%;
+    height: 36px;
+    padding: 0 11px;
+    border: 1px solid var(--line);
+    border-radius: 8px;
+    background: var(--field);
+    color: var(--fg);
+    font: inherit;
+    font-size: 13px;
+    caret-color: var(--accent);
+    outline: none;
+  }
+  .field input::placeholder {
+    color: var(--muted);
+    opacity: 0.78;
+  }
+  .field input:hover,
+  .field select:hover {
+    border-color: color-mix(in srgb, var(--fg) 26%, var(--line));
+  }
+  .field input:focus,
+  .field select:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 2px var(--ring);
+  }
+  .field select {
+    padding: 0 10px;
+    cursor: default;
+  }
+  .field select option {
+    background: var(--surface);
+    color: var(--fg);
+  }
+
+  .toast-actions {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 8px;
+  }
+
+  .footer {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding-top: 4px;
+  }
+  .footer-spacer {
+    flex: 1;
+  }
+
+  .btn {
+    height: 33px;
+    padding: 0 15px;
+    border-radius: 8px;
+    border: 1px solid transparent;
+    font: 500 13px/1 "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    white-space: nowrap;
+    cursor: default;
+  }
+  .btn:disabled {
+    opacity: 0.48;
+  }
+
+  #btn-primary {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
+  }
+  #btn-primary:hover:enabled {
+    filter: brightness(1.07);
+  }
+  #btn-primary:active:enabled {
+    filter: brightness(0.95);
+    transform: translateY(0.5px);
+  }
+
+  #btn-secondary {
+    background: color-mix(in srgb, var(--fg) 6%, transparent);
+    color: var(--fg);
+    border-color: var(--line);
+  }
+  #btn-secondary:hover:enabled {
+    background: var(--hover);
+    border-color: color-mix(in srgb, var(--fg) 24%, var(--line));
+  }
+  #btn-secondary:active:enabled {
+    transform: translateY(0.5px);
+  }
+
+  #btn-danger {
+    background: transparent;
+    color: var(--danger);
+    border-color: color-mix(in srgb, var(--danger) 42%, var(--line));
+  }
+  #btn-danger:hover:enabled {
+    background: var(--danger-tint);
+    border-color: var(--danger);
+  }
+  #btn-danger:active:enabled {
+    transform: translateY(0.5px);
+  }
+
+  #btn-action {
+    height: 30px;
+    padding: 0 12px;
+    border-radius: 7px;
+    font-size: 12.5px;
+    font-weight: 550;
+    background: var(--tint);
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 32%, transparent);
+  }
+  #btn-action:hover:enabled {
+    background: color-mix(in srgb, var(--accent) 22%, transparent);
+    border-color: var(--accent);
+  }
+  #btn-action:active:enabled {
+    transform: translateY(0.5px);
+  }
+
+  button:focus-visible,
+  select:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  @media (prefers-reduced-motion: no-preference) {
+    .btn, #btn-close, .field input, .field select {
+      transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease, box-shadow 0.14s ease, filter 0.14s ease;
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .btn:active:enabled {
+      transform: none;
+    }
+  }
+
+  @media (forced-colors: active) {
+    #card {
+      border: 1px solid CanvasText;
+      background: Canvas;
+      color: CanvasText;
+    }
+    .icon-badge {
+      border: 1px solid CanvasText;
+      background: Canvas;
+      color: CanvasText;
+    }
+    .field input,
+    .field select {
+      border: 1px solid CanvasText;
+      background: Field;
+      color: FieldText;
+      box-shadow: none;
+    }
+    .btn, #btn-close {
+      border: 1px solid ButtonText;
+      background: ButtonFace;
+      color: ButtonText;
+    }
+    #btn-primary {
+      background: Highlight;
+      color: HighlightText;
+      border-color: Highlight;
+    }
+    button:focus-visible,
+    input:focus-visible,
+    select:focus-visible {
+      outline: 2px solid Highlight;
+      outline-offset: 2px;
+    }
+  }
+</style>
+<body>
+<div id="card" role="dialog" aria-modal="true" aria-labelledby="dialog-title">
+  <div class="header">
+    <div id="icon-badge" class="icon-badge" aria-hidden="true" hidden></div>
+    <div class="heading">
+      <h1 id="dialog-title"></h1>
+      <p id="dialog-subtitle" hidden></p>
+    </div>
+    <button id="btn-close" type="button" title="Schließen (Esc)" aria-label="Schließen" hidden>
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg>
+    </button>
+  </div>
+
+  <p id="dialog-message" hidden></p>
+
+  <div id="fields" class="fields" hidden>
+    <div id="row-value" class="field" hidden>
+      <label id="label-value" for="field-value"></label>
+      <input id="field-value" type="text" autocomplete="off">
+    </div>
+
+    <div id="row-title" class="field" hidden>
+      <label for="field-title">Name</label>
+      <input id="field-title" type="text" autocomplete="off">
+    </div>
+
+    <div id="row-url" class="field" hidden>
+      <label for="field-url">URL</label>
+      <input id="field-url" type="text" autocomplete="off" spellcheck="false">
+    </div>
+
+    <div id="row-folder" class="field" hidden>
+      <label for="field-folder">Ordner</label>
+      <select id="field-folder"></select>
+    </div>
+
+    <div id="row-new-folder" class="field" hidden>
+      <label for="field-new-folder">Neuer Ordner</label>
+      <input id="field-new-folder" type="text" placeholder="Ordnername eingeben" autocomplete="off">
+    </div>
+
+    <div id="row-user" class="field" hidden>
+      <label for="field-user">Benutzername</label>
+      <input id="field-user" type="text" autocomplete="username" spellcheck="false">
+    </div>
+
+    <div id="row-pass" class="field" hidden>
+      <label for="field-pass">Passwort</label>
+      <input id="field-pass" type="password" autocomplete="current-password">
+    </div>
+  </div>
+
+  <div id="toast-actions" class="toast-actions" hidden>
+    <button id="btn-action" class="btn" type="button" hidden></button>
+  </div>
+
+  <div id="footer" class="footer" hidden>
+    <button id="btn-danger" class="btn" type="button" hidden></button>
+    <div class="footer-spacer" aria-hidden="true"></div>
+    <button id="btn-secondary" class="btn" type="button" hidden></button>
+    <button id="btn-primary" class="btn" type="button" hidden></button>
+  </div>
+</div>
+<script>
+(() => {
+  'use strict';
+
+  const root = document.documentElement;
+  const card = document.getElementById('card');
+  const iconBadge = document.getElementById('icon-badge');
+  const titleEl = document.getElementById('dialog-title');
+  const subtitleEl = document.getElementById('dialog-subtitle');
+  const messageEl = document.getElementById('dialog-message');
+  const fieldsBox = document.getElementById('fields');
+  const toastActions = document.getElementById('toast-actions');
+  const footer = document.getElementById('footer');
+
+  const rowValue = document.getElementById('row-value');
+  const labelValue = document.getElementById('label-value');
+  const fieldValue = document.getElementById('field-value');
+
+  const rowTitle = document.getElementById('row-title');
+  const fieldTitle = document.getElementById('field-title');
+
+  const rowUrl = document.getElementById('row-url');
+  const fieldUrl = document.getElementById('field-url');
+
+  const rowFolder = document.getElementById('row-folder');
+  const fieldFolder = document.getElementById('field-folder');
+
+  const rowNewFolder = document.getElementById('row-new-folder');
+  const fieldNewFolder = document.getElementById('field-new-folder');
+
+  const rowUser = document.getElementById('row-user');
+  const fieldUser = document.getElementById('field-user');
+
+  const rowPass = document.getElementById('row-pass');
+  const fieldPass = document.getElementById('field-pass');
+
+  const btnPrimary = document.getElementById('btn-primary');
+  const btnSecondary = document.getElementById('btn-secondary');
+  const btnDanger = document.getElementById('btn-danger');
+  const btnAction = document.getElementById('btn-action');
+  const btnClose = document.getElementById('btn-close');
+
+  const ICONS = Object.freeze({
+    bell: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 8a6 6 0 0 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>',
+    camera: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="14" height="12" rx="2"/><path d="m22 8-6 4 6 4z"/></svg>',
+    mic: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v5M8 22h8"/></svg>',
+    location: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 21s-7-5.7-7-11a7 7 0 0 1 14 0c0 5.3-7 11-7 11z"/><circle cx="12" cy="10" r="2.5"/></svg>',
+    clipboard: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="8" y="2" width="8" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><path d="M9 12h6M9 16h4"/></svg>',
+    screen: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>',
+    shield: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 4 6v5c0 5.2 3.4 9.5 8 11 4.6-1.5 8-5.8 8-11V6z"/><path d="M12 8v4M12 16h.01"/></svg>',
+    bookmark: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 4h12v17l-6-4-6 4z"/></svg>',
+    folder: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>',
+    workspace: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="15" rx="3"/><path d="M7 3h10M3 11h18M10 11v10"/></svg>',
+    lock: '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="11" width="16" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/><circle cx="12" cy="16" r="1" fill="currentColor" stroke="none"/></svg>',
+    check: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.2 2.4 2.4 4.8-5"/></svg>',
+    warning: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3.9 2.4 17.5A2 2 0 0 0 4.1 20.5h15.8a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0z"/><path d="M12 9v4.5M12 17h.01"/></svg>',
+    info: '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4.5M12 8h.01"/></svg>'
+  });
+
+  const DEFAULT_ICON = Object.freeze({
+    permission: 'shield',
+    bookmark: 'bookmark',
+    folder: 'folder',
+    workspace: 'workspace',
+    prompt: 'info',
+    alert: 'info',
+    error: 'warning',
+    confirm: 'info',
+    beforeunload: 'warning',
+    auth: 'lock',
+    toast: 'check'
+  });
+
+  const DEFAULT_TITLE = Object.freeze({
+    permission: 'Berechtigung',
+    bookmark: 'Lesezeichen bearbeiten',
+    folder: 'Lesezeichen-Ordner',
+    workspace: 'Arbeitsbereich speichern',
+    prompt: 'Eingabe',
+    alert: 'Hinweis',
+    error: 'Fehler',
+    confirm: 'Bestätigen',
+    beforeunload: 'Seite verlassen?',
+    auth: 'Anmeldung erforderlich',
+    toast: 'Hinweis'
+  });
+
+  const state = {
+    key: '',
+    kind: 'alert',
+    submitted: false,
+    readyRafId: 0,
+    lastW: 0,
+    lastH: 0,
+    autoDismissMs: 0,
+    remainingMs: 0,
+    timerStart: 0,
+    timerId: 0,
+    hovered: false,
+    focused: false,
+    rendering: false
+  };
+
+  function hasText(v) {
+    return typeof v === 'string' && v.length > 0;
+  }
+
+  // Bei Pfaden in Toasts nach \ und / umbrechen statt mitten in Wörtern.
+  // <wbr> verändert textContent und kopierte Pfade nicht.
+  function setMessageContent(text, pathAware) {
+    if (!pathAware || (!text.includes('\\') && !text.includes('/'))) {
+      messageEl.textContent = text;
+      return;
+    }
+    const frag = document.createDocumentFragment();
+    let start = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (ch === '\\' || ch === '/') {
+        frag.appendChild(document.createTextNode(text.slice(start, i + 1)));
+        frag.appendChild(document.createElement('wbr'));
+        start = i + 1;
+      }
+    }
+    if (start < text.length) {
+      frag.appendChild(document.createTextNode(text.slice(start)));
+    }
+    messageEl.replaceChildren(frag);
+  }
+
+  function clearAutoDismiss() {
+    if (state.timerId) {
+      clearTimeout(state.timerId);
+      state.timerId = 0;
+    }
+    state.autoDismissMs = 0;
+    state.remainingMs = 0;
+    state.timerStart = 0;
+  }
+
+  function pauseAutoDismiss() {
+    if (!state.timerId) return;
+    clearTimeout(state.timerId);
+    state.timerId = 0;
+    const elapsed = Date.now() - state.timerStart;
+    state.remainingMs = Math.max(0, state.remainingMs - elapsed);
+  }
+
+  function resumeAutoDismiss() {
+    if (state.submitted || state.timerId || state.autoDismissMs <= 0) return;
+    if (state.hovered || state.focused) return;
+    const delay = state.remainingMs > 0 ? Math.max(state.remainingMs, 600) : 600;
+    state.remainingMs = delay;
+    state.timerStart = Date.now();
+    state.timerId = setTimeout(() => {
+      state.timerId = 0;
+      sendAction('dismiss');
+    }, delay);
+  }
+
+  function startAutoDismiss(ms) {
+    clearAutoDismiss();
+    const duration = Number(ms);
+    if (!Number.isFinite(duration) || duration <= 0) return;
+    state.autoDismissMs = duration;
+    state.remainingMs = duration;
+    if (!state.hovered && !state.focused) {
+      state.timerStart = Date.now();
+      state.timerId = setTimeout(() => {
+        state.timerId = 0;
+        sendAction('dismiss');
+      }, duration);
+    }
+  }
+
+  function scheduleReady(force) {
+    if (!state.key || state.submitted) return;
+    if (state.readyRafId) {
+      cancelAnimationFrame(state.readyRafId);
+      state.readyRafId = 0;
+    }
+    state.readyRafId = requestAnimationFrame(() => {
+      state.readyRafId = 0;
+      if (!state.key || state.submitted) return;
+      const rect = card.getBoundingClientRect();
+      const w = Math.max(1, Math.ceil(rect.width));
+      const h = Math.max(1, Math.ceil(rect.height));
+      if (!force && w === state.lastW && h === state.lastH) return;
+      state.lastW = w;
+      state.lastH = h;
+      location.href = 'oxyd-dialog:' + encodeURIComponent(state.key) + '/ready?w=' + w + '&h=' + h;
+    });
+  }
+
+  function sendAction(action, params) {
+    if (!state.key || state.submitted) return;
+    state.submitted = true;
+    clearAutoDismiss();
+    if (state.readyRafId) {
+      cancelAnimationFrame(state.readyRafId);
+      state.readyRafId = 0;
+    }
+    let url = 'oxyd-dialog:' + encodeURIComponent(state.key) + '/' + action;
+    if (params) {
+      const qs = params.toString().replace(/\+/g, '%20');
+      if (qs) url += '?' + qs;
+    }
+    location.href = url;
+  }
+
+  function submitPrimary() {
+    const params = new URLSearchParams();
+    const kind = state.kind;
+    if (kind === 'folder' || kind === 'workspace' || kind === 'prompt') {
+      params.set('value', fieldValue.value);
+    } else if (kind === 'bookmark') {
+      params.set('title', fieldTitle.value);
+      if (!rowUrl.hidden) {
+        params.set('url', fieldUrl.value);
+      }
+      if (fieldFolder.value === '__new__') {
+        const nextFolder = fieldNewFolder.value.trim();
+        params.set('folder', nextFolder);
+        params.set('new_folder', nextFolder);
+      } else {
+        params.set('folder', fieldFolder.value);
+        params.set('new_folder', '');
+      }
+    } else if (kind === 'auth') {
+      params.set('username', fieldUser.value);
+      params.set('password', fieldPass.value);
+    }
+    sendAction('submit', params);
+  }
+
+  function applyTheme(payload) {
+    let isLight;
+    if (payload.theme === 'light') isLight = true;
+    else if (payload.theme === 'dark') isLight = false;
+    else isLight = getComputedStyle(root).colorScheme === 'light';
+
+    root.classList.toggle('light', isLight);
+    root.classList.toggle('dark', !isLight);
+    root.classList.toggle('cool', !!payload.cool);
+    root.classList.toggle('tor', !!payload.tor);
+
+    const mod = payload.mod_theme;
+    if (mod && typeof mod === 'object') {
+      if (hasText(mod.accent)) root.style.setProperty('--accent', mod.accent);
+      else root.style.removeProperty('--accent');
+      if (hasText(mod.on_accent)) root.style.setProperty('--on-accent', mod.on_accent);
+      else root.style.removeProperty('--on-accent');
+    } else if (hasText(mod)) {
+      root.style.setProperty('--accent', mod);
+      root.style.removeProperty('--on-accent');
+    } else {
+      root.style.removeProperty('--accent');
+      root.style.removeProperty('--on-accent');
+    }
+  }
+
+  function renderIcon(kind, requested) {
+    const name = hasText(requested) ? requested : (DEFAULT_ICON[kind] || '');
+    const svg = Object.prototype.hasOwnProperty.call(ICONS, name) ? ICONS[name] : '';
+    iconBadge.classList.remove('tone-success', 'tone-warning', 'tone-danger');
+    if (!svg) {
+      iconBadge.hidden = true;
+      iconBadge.replaceChildren();
+      return;
+    }
+    iconBadge.innerHTML = svg;
+    if (name === 'check') {
+      iconBadge.classList.add('tone-success');
+    } else if (kind === 'error') {
+      iconBadge.classList.add('tone-danger');
+    } else if (name === 'warning') {
+      iconBadge.classList.add('tone-warning');
+    }
+    iconBadge.hidden = false;
+  }
+
+  function populateFolders(folders, currentFolder) {
+    fieldFolder.replaceChildren();
+    const seen = new Set();
+
+    const rootOption = document.createElement('option');
+    rootOption.value = '';
+    rootOption.textContent = 'Lesezeichenleiste';
+    fieldFolder.append(rootOption);
+    seen.add('');
+
+    const list = Array.isArray(folders) ? folders : [];
+    for (const raw of list) {
+      if (typeof raw !== 'string') continue;
+      const name = raw.trim();
+      if (!name || name === '__new__' || seen.has(name)) continue;
+      seen.add(name);
+      const opt = document.createElement('option');
+      opt.value = name;
+      opt.textContent = name;
+      fieldFolder.append(opt);
+    }
+
+    const active = typeof currentFolder === 'string' ? currentFolder.trim() : '';
+    if (active && active !== '__new__' && !seen.has(active)) {
+      seen.add(active);
+      const opt = document.createElement('option');
+      opt.value = active;
+      opt.textContent = active;
+      fieldFolder.append(opt);
+    }
+
+    const createOption = document.createElement('option');
+    createOption.value = '__new__';
+    createOption.textContent = 'Neuer Ordner \u2026';
+    fieldFolder.append(createOption);
+
+    fieldFolder.value = seen.has(active) ? active : '';
+    fieldNewFolder.value = '';
+    rowNewFolder.hidden = fieldNewFolder.hidden = true;
+  }
+
+  function getFocusable() {
+    const candidates = card.querySelectorAll('button, input, select, textarea, [tabindex]:not([tabindex="-1"])');
+    const result = [];
+    for (const el of candidates) {
+      if (el.disabled || el.hidden || el.closest('[hidden]')) continue;
+      const cs = getComputedStyle(el);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      result.push(el);
+    }
+    return result;
+  }
+
+  function focusInitial(kind) {
+    if (kind === 'toast') return;
+    const inputs = fieldsBox.hidden
+      ? []
+      : Array.from(fieldsBox.querySelectorAll('input, select')).filter(
+          el => !el.disabled && !el.hidden && !el.closest('[hidden]')
+        );
+    if (inputs.length > 0) {
+      const first = inputs[0];
+      first.focus();
+      if (
+        first.tagName === 'INPUT' &&
+        (kind === 'prompt' || kind === 'bookmark' || kind === 'folder' || kind === 'workspace') &&
+        first.value.length > 0
+      ) {
+        first.select();
+      }
+      return;
+    }
+    if (!btnPrimary.hidden && !btnPrimary.disabled) {
+      btnPrimary.focus();
+    } else if (!btnSecondary.hidden && !btnSecondary.disabled) {
+      btnSecondary.focus();
+    } else if (!btnClose.hidden && !btnClose.disabled) {
+      btnClose.focus();
+    }
+  }
+
+  window.renderOxydDialog = function renderOxydDialog(payload) {
+    const p = payload && typeof payload === 'object' ? payload : {};
+    const fields = p.fields && typeof p.fields === 'object' ? p.fields : {};
+    const kind = hasText(p.kind) ? p.kind : 'alert';
+
+    clearAutoDismiss();
+    if (state.readyRafId) {
+      cancelAnimationFrame(state.readyRafId);
+      state.readyRafId = 0;
+    }
+
+    state.key = hasText(p.key) ? p.key : '';
+    state.kind = kind;
+    state.submitted = false;
+    state.lastW = 0;
+    state.lastH = 0;
+    state.hovered = false;
+    state.focused = false;
+    state.rendering = true;
+
+    root.dataset.kind = kind;
+    applyTheme(p);
+
+    if (kind === 'toast') {
+      card.setAttribute('role', 'status');
+      card.removeAttribute('aria-modal');
+    } else if (kind === 'alert' || kind === 'error' || kind === 'confirm' || kind === 'beforeunload') {
+      card.setAttribute('role', 'alertdialog');
+      card.setAttribute('aria-modal', 'true');
+    } else {
+      card.setAttribute('role', 'dialog');
+      card.setAttribute('aria-modal', 'true');
+    }
+
+    renderIcon(kind, p.icon);
+
+    titleEl.textContent = hasText(p.title) ? p.title : (DEFAULT_TITLE[kind] || 'Oxyd');
+
+    if (hasText(p.subtitle)) {
+      subtitleEl.textContent = p.subtitle;
+      subtitleEl.hidden = false;
+    } else {
+      subtitleEl.textContent = '';
+      subtitleEl.hidden = true;
+    }
+
+    if (hasText(p.message)) {
+      setMessageContent(p.message, kind === 'toast');
+      messageEl.hidden = false;
+      card.setAttribute('aria-describedby', 'dialog-message');
+    } else {
+      messageEl.textContent = '';
+      messageEl.hidden = true;
+      card.removeAttribute('aria-describedby');
+    }
+
+    const defaultClose = kind === 'permission' || kind === 'toast' || kind === 'bookmark';
+    const showClose = p.show_close !== undefined && p.show_close !== null ? !!p.show_close : defaultClose;
+    btnClose.hidden = !showClose;
+
+    rowValue.hidden = fieldValue.hidden = true;
+    rowTitle.hidden = fieldTitle.hidden = true;
+    rowUrl.hidden = fieldUrl.hidden = true;
+    rowFolder.hidden = fieldFolder.hidden = true;
+    rowNewFolder.hidden = fieldNewFolder.hidden = true;
+    rowUser.hidden = fieldUser.hidden = true;
+    rowPass.hidden = fieldPass.hidden = true;
+
+    let hasFields = false;
+
+    if (kind === 'folder' || kind === 'workspace' || kind === 'prompt') {
+      hasFields = true;
+      rowValue.hidden = fieldValue.hidden = false;
+      const lbl = hasText(fields.label)
+        ? fields.label
+        : (kind === 'folder' ? 'Ordnername' : kind === 'workspace' ? 'Name' : '');
+      labelValue.textContent = lbl;
+      labelValue.hidden = !lbl;
+      fieldValue.value = typeof fields.value === 'string' ? fields.value : '';
+      fieldValue.placeholder = typeof fields.placeholder === 'string' ? fields.placeholder : '';
+      fieldValue.setAttribute('aria-label', lbl || titleEl.textContent);
+    } else if (kind === 'bookmark') {
+      hasFields = true;
+      rowTitle.hidden = fieldTitle.hidden = false;
+      fieldTitle.value = typeof fields.title === 'string' ? fields.title : '';
+      fieldTitle.placeholder = typeof fields.placeholder === 'string' ? fields.placeholder : 'Name';
+
+      if (fields.url !== null && fields.url !== undefined) {
+        rowUrl.hidden = fieldUrl.hidden = false;
+        fieldUrl.value = String(fields.url);
+      } else {
+        rowUrl.hidden = fieldUrl.hidden = true;
+        fieldUrl.value = '';
+      }
+
+      rowFolder.hidden = fieldFolder.hidden = false;
+      populateFolders(fields.folders, fields.folder);
+    } else if (kind === 'auth') {
+      hasFields = true;
+      rowUser.hidden = fieldUser.hidden = false;
+      rowPass.hidden = fieldPass.hidden = false;
+      fieldUser.value = typeof fields.username === 'string' ? fields.username : '';
+      fieldPass.value = typeof fields.password === 'string' ? fields.password : '';
+    }
+
+    fieldsBox.hidden = !hasFields;
+
+    const actionLabel = hasText(p.action_label) ? p.action_label : '';
+    btnAction.textContent = actionLabel;
+    btnAction.hidden = !actionLabel;
+    toastActions.hidden = !actionLabel;
+
+    let primaryLabel = hasText(p.primary_label) ? p.primary_label : '';
+    if (!primaryLabel && kind !== 'toast') {
+      if (kind === 'permission') primaryLabel = 'Zulassen';
+      else if (kind === 'bookmark') primaryLabel = 'Fertig';
+      else if (kind === 'folder' || kind === 'workspace') primaryLabel = 'Speichern';
+      else if (kind === 'auth') primaryLabel = 'Anmelden';
+      else if (kind === 'beforeunload') primaryLabel = 'Verlassen';
+      else primaryLabel = 'OK';
+    }
+
+    let secondaryLabel = hasText(p.secondary_label) ? p.secondary_label : '';
+    if (!secondaryLabel) {
+      if (kind === 'permission') secondaryLabel = 'Blockieren';
+      else if (
+        kind === 'bookmark' ||
+        kind === 'folder' ||
+        kind === 'workspace' ||
+        kind === 'prompt' ||
+        kind === 'confirm' ||
+        kind === 'beforeunload' ||
+        kind === 'auth'
+      ) {
+        secondaryLabel = 'Abbrechen';
+      }
+    }
+
+    const dangerLabel = hasText(p.danger_label) ? p.danger_label : '';
+
+    btnPrimary.textContent = primaryLabel;
+    btnPrimary.hidden = !primaryLabel;
+
+    btnSecondary.textContent = secondaryLabel;
+    btnSecondary.hidden = !secondaryLabel;
+
+    btnDanger.textContent = dangerLabel;
+    btnDanger.hidden = !dangerLabel;
+
+    footer.hidden = btnPrimary.hidden && btnSecondary.hidden && btnDanger.hidden;
+
+    focusInitial(kind);
+    state.rendering = false;
+
+    root.dataset.ready = '1';
+    scheduleReady(true);
+
+    if (Number(p.auto_dismiss_ms) > 0) {
+      startAutoDismiss(p.auto_dismiss_ms);
+    }
+  };
+
+  fieldFolder.addEventListener('change', () => {
+    const creating = fieldFolder.value === '__new__';
+    rowNewFolder.hidden = fieldNewFolder.hidden = !creating;
+    if (creating) {
+      fieldNewFolder.focus();
+      fieldNewFolder.select();
+    }
+    scheduleReady(false);
+  });
+
+  window.addEventListener('focus', () => {
+    if (state.submitted || state.kind === 'toast') return;
+    if (!document.activeElement || document.activeElement === document.body) {
+      focusInitial(state.kind);
+    }
+  });
+
+  btnPrimary.addEventListener('click', () => submitPrimary());
+  btnSecondary.addEventListener('click', () => sendAction('secondary'));
+  btnDanger.addEventListener('click', () => sendAction('danger'));
+  btnAction.addEventListener('click', () => sendAction('action'));
+  btnClose.addEventListener('click', () => sendAction('dismiss'));
+
+  card.addEventListener('mouseenter', () => {
+    state.hovered = true;
+    pauseAutoDismiss();
+  });
+  card.addEventListener('mouseleave', () => {
+    state.hovered = false;
+    resumeAutoDismiss();
+  });
+  card.addEventListener('focusin', () => {
+    if (state.rendering) return;
+    state.focused = true;
+    pauseAutoDismiss();
+  });
+  card.addEventListener('focusout', event => {
+    if (event.relatedTarget && card.contains(event.relatedTarget)) return;
+    state.focused = false;
+    resumeAutoDismiss();
+  });
+
+  document.addEventListener('keydown', event => {
+    if (event.isComposing || event.keyCode === 229) return;
+
+    if (event.key === 'Tab') {
+      const items = getFocusable();
+      if (!items.length) {
+        event.preventDefault();
+        return;
+      }
+      const idx = items.indexOf(document.activeElement);
+      if (event.shiftKey) {
+        if (idx <= 0) {
+          event.preventDefault();
+          items[items.length - 1].focus();
+        }
+      } else if (idx < 0 || idx === items.length - 1) {
+        event.preventDefault();
+        items[0].focus();
+      }
+      return;
+    }
+
+    if (event.key === 'Escape') {
+      event.preventDefault();
+      if (!btnClose.hidden) {
+        sendAction('dismiss');
+      } else if (!btnSecondary.hidden) {
+        sendAction('secondary');
+      } else {
+        sendAction('dismiss');
+      }
+      return;
+    }
+
+    if (event.key === 'Enter') {
+      const target = event.target;
+      const tag = target && target.tagName ? target.tagName : '';
+      if (tag === 'BUTTON' || tag === 'SELECT' || tag === 'A') return;
+      if (!btnPrimary.hidden && !btnPrimary.disabled) {
+        event.preventDefault();
+        submitPrimary();
+      }
+    }
+  });
+
+  document.addEventListener('contextmenu', event => {
+    if (!event.target || !event.target.closest('input, textarea')) {
+      event.preventDefault();
+    }
+  });
+})();
+</script>
+</body>
+</html>

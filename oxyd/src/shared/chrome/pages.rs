@@ -4,7 +4,7 @@ use super::{
     PREFS, Preferences, SearchEngine, TimeOfDay, UI, WINDOWS, active, bookmarks, current_url,
     editor, home_url, in_window, is_home, omnibox, recovery, switch, tabs, theme,
 };
-use crate::shared::{dialog, mods, session, simple_app};
+use crate::shared::{mods, session, simple_app};
 use cef::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -64,15 +64,23 @@ pub(super) fn address(url: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-pub(super) fn resolve(address: &str) -> Option<String> {
-    let page = address.strip_prefix("oxyd://")?.trim_end_matches('/');
-    match page {
-        "home" => Some(home_url()),
-        "settings" | "tor-internals" => Some(manager_url(page)),
-        "tor" => Some(manager_url("tor-internals")),
-        "mods" | "workspaces" | "research" if persistent() => Some(manager_url(page)),
+fn manager_page(target: &str, is_persistent: bool) -> Option<&'static str> {
+    match target {
+        "settings" => Some("settings"),
+        "tor-internals" | "tor" => Some("tor-internals"),
+        "mods" if is_persistent => Some("mods"),
+        "workspaces" if is_persistent => Some("workspaces"),
+        "research" if is_persistent => Some("research"),
         _ => None,
     }
+}
+
+pub(super) fn resolve(address: &str) -> Option<String> {
+    let page = address.strip_prefix("oxyd://")?.trim_end_matches('/');
+    if page == "home" {
+        return Some(home_url());
+    }
+    manager_page(page, persistent()).map(manager_url)
 }
 
 fn manager_url(page: &str) -> String {
@@ -80,9 +88,9 @@ fn manager_url(page: &str) -> String {
 }
 
 pub(super) fn open(page: &str) {
-    if !matches!(page, "settings" | "tor-internals") && !persistent() {
+    let Some(page) = manager_page(page, persistent()) else {
         return;
-    }
+    };
     let target = UI.with_borrow(|ui| {
         ui?.tabs
             .iter()
@@ -160,13 +168,30 @@ fn restore(selected: usize, urls: Vec<String>) -> io::Result<()> {
     Ok(())
 }
 
-fn open_workspace(name: &str) -> io::Result<()> {
-    let name = name.trim();
+fn validate_workspace_name(raw: &str) -> io::Result<&str> {
+    let name = raw.trim();
     if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
         return Err(io::Error::other(
             "Bitte einen Namen mit 1–64 Zeichen wählen.",
         ));
     }
+    Ok(name)
+}
+
+fn validate_workspace_mutation(op: &str, exists: bool) -> io::Result<()> {
+    match op {
+        "save" if exists => Err(io::Error::other("Dieser Name ist bereits vergeben.")),
+        "save" => Ok(()),
+        "update" | "delete" if !exists => {
+            Err(io::Error::other("Arbeitsbereich nicht mehr vorhanden."))
+        }
+        "update" | "delete" => Ok(()),
+        _ => Err(io::Error::other("Aktion nicht verfügbar.")),
+    }
+}
+
+fn open_workspace(name: &str) -> io::Result<()> {
+    let name = validate_workspace_name(name)?;
     let library = Library::load()?;
     let Some((selected, urls)) = library.workspaces.get(name) else {
         return Err(io::Error::other("Arbeitsbereich nicht mehr vorhanden."));
@@ -227,38 +252,17 @@ fn home_links() -> Value {
     json!({"quick": quick, "closed": closed})
 }
 
-fn home_recent() -> Value {
-    let mut seen = HashSet::new();
-    let recent = omnibox::recent()
-        .filter(|(_, url)| {
-            if !recovery::safe(url) || !seen.insert(url.clone()) {
-                return false;
-            }
-            url::Url::parse(url).is_ok_and(|parsed| {
-                !HIDDEN.with_borrow(|hidden| hidden.contains(&parsed.origin()))
-            })
-        })
-        .take(5)
-        .map(|(title, url)| {
+fn search_engines_json() -> Vec<Value> {
+    SearchEngine::ALL
+        .into_iter()
+        .map(|engine| {
             json!({
-                "title": title.trim_end_matches(" — Oxyd").chars().take(100).collect::<String>(),
-                "url": url,
-                "icon": tabs::cached_icon(&url),
+                "id": engine.as_str(),
+                "label": engine.label(),
+                "base": engine.base(),
             })
         })
-        .collect::<Vec<_>>();
-    Value::Array(recent)
-}
-
-fn home_workspaces(library: &Library) -> Value {
-    Value::Array(
-        library
-            .workspaces
-            .iter()
-            .take(3)
-            .map(|(name, (_, urls))| json!({"name": name, "count": urls.len()}))
-            .collect(),
-    )
+        .collect()
 }
 
 pub(super) fn refresh() {
@@ -276,10 +280,7 @@ pub(super) fn refresh() {
     }
     let prefs = PREFS.with_borrow(|p| *p);
     let mode = theme::mode();
-    let search_engines: Vec<Value> = SearchEngine::ALL
-        .into_iter()
-        .map(|engine| json!({"id": engine.as_str(), "label": engine.label()}))
-        .collect();
+    let search_engines = search_engines_json();
     let mut state = json!({
         "page": page, "key": ACTION_KEY.with(Clone::clone),
         "persistent": persistent(),
@@ -310,14 +311,6 @@ pub(super) fn refresh() {
         }
         if persistent() && !prefs.blank && !prefs.hide_links {
             state["links"] = home_links();
-            state["recent"] = home_recent();
-        }
-        if persistent()
-            && !prefs.blank
-            && let Ok(library) = Library::load()
-        {
-            state["workspaces"] = home_workspaces(&library);
-            state["workspace_total"] = json!(library.workspaces.len());
         }
     } else {
         state["notice"] =
@@ -405,12 +398,7 @@ pub(super) fn save_workspace(name: &str) -> io::Result<()> {
             "Arbeitsbereiche sind in privaten Sitzungen deaktiviert.",
         ));
     }
-    let name = name.trim();
-    if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-        return Err(io::Error::other(
-            "Bitte einen Namen mit 1–64 Zeichen wählen.",
-        ));
-    }
+    let name = validate_workspace_name(name)?;
     let mut library = Library::load()?;
     let snapshot =
         workspace().ok_or_else(|| io::Error::other("Keine Web-Tabs in diesem Fenster."))?;
@@ -459,16 +447,11 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             let target = get("page");
             if target == "home" {
                 super::command(super::GO_HOME);
-            } else if matches!(
-                target,
-                "settings" | "tor-internals" | "mods" | "workspaces" | "research"
-            ) {
+            } else if let Some(target) = manager_page(target, persistent()) {
                 if matches!(page, "home" | "editor") {
                     open(target);
-                } else if let Some(url) = resolve(&format!("oxyd://{target}"))
-                    && let Some(view) = active()
-                {
-                    super::navigate(&view, &url);
+                } else if let Some(view) = active() {
+                    super::navigate(&view, &manager_url(target));
                 }
             }
             return Ok(());
@@ -479,22 +462,37 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             notice(format!("Beispiel-Mod angelegt: {}", dir.display()));
         }
         ("mods", "import_bd") if persistent() => {
-            if let Some(path) =
-                dialog::pick_open_theme_file("BetterDiscord-Theme (.theme.css) importieren")
-            {
-                let res = mods::import_betterdiscord_theme(&path)?;
-                let mut msg = format!(
-                    "„{}“ importiert und aktiviert (Akzent {}, Hintergrund {}).",
-                    res.name, res.accent, res.background
-                );
-                if res.skipped_imports > 0 {
-                    msg.push_str(&format!(
-                        " {} externe(r) @import aus Datenschutzgründen übersprungen.",
-                        res.skipped_imports
-                    ));
-                }
-                notice(msg);
-            }
+            let window_id = super::CURRENT.get();
+            super::dialogs::open_file(
+                "BetterDiscord-Theme (.theme.css) importieren",
+                "",
+                &[".css"],
+                move |picked| {
+                    let Some(path) = picked else {
+                        return;
+                    };
+                    in_window(window_id, || {
+                        match mods::import_betterdiscord_theme(&path) {
+                            Ok(res) => {
+                                let mut msg = format!(
+                                    "„{}“ importiert und aktiviert (Akzent {}, Hintergrund {}).",
+                                    res.name, res.accent, res.background
+                                );
+                                if res.skipped_imports > 0 {
+                                    msg.push_str(&format!(
+                                        " {} externe(r) @import aus Datenschutzgründen übersprungen.",
+                                        res.skipped_imports
+                                    ));
+                                }
+                                notice(msg);
+                            }
+                            Err(error) => notice(error.to_string()),
+                        }
+                        refresh_all();
+                    });
+                },
+            );
+            return Ok(());
         }
         ("mods", "activate") if persistent() => {
             let id = get("id");
@@ -523,8 +521,11 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             session::tor_newnym()?;
             notice("Neue Tor-Identität angefordert (SIGNAL NEWNYM).".into());
         }
-        ("home", "downloads") => {
-            super::command(super::DOWNLOADS);
+        ("home", "search") => {
+            let mut prefs = PREFS.with_borrow(|p| *p);
+            prefs.search = SearchEngine::parse(get("value"))
+                .ok_or_else(|| io::Error::other("Unbekannte Suchmaschine"))?;
+            return save_preferences(prefs);
         }
         ("home", "hide") if persistent() => {
             let site = url::Url::parse(get("site"))
@@ -569,22 +570,10 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             return Ok(());
         }
         ("workspaces", "open") if persistent() => return open_workspace(get("name")),
-        ("home", "workspaces/open") if persistent() => return open_workspace(get("name")),
         ("workspaces", "save" | "update" | "delete") if persistent() => {
             let mut library = Library::load()?;
-            let name = get("name").trim();
-            if name.is_empty() || name.chars().count() > 64 || name.chars().any(char::is_control) {
-                return Err(io::Error::other(
-                    "Bitte einen Namen mit 1–64 Zeichen wählen.",
-                ));
-            }
-            let existing = library.workspaces.get(name);
-            if op == "save" && existing.is_some() {
-                return Err(io::Error::other("Dieser Name ist bereits vergeben."));
-            }
-            if existing.is_none() {
-                return Err(io::Error::other("Arbeitsbereich nicht mehr vorhanden."));
-            }
+            let name = validate_workspace_name(get("name"))?;
+            validate_workspace_mutation(op, library.workspaces.contains_key(name))?;
             if op == "delete" {
                 library.workspaces.remove(name);
             } else {
@@ -658,5 +647,85 @@ wrap_task! {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workspace_mutation_validation_handles_save_update_and_delete() {
+        assert!(validate_workspace_mutation("save", false).is_ok());
+        assert!(
+            validate_workspace_mutation("save", true)
+                .unwrap_err()
+                .to_string()
+                .contains("bereits vergeben")
+        );
+        assert!(
+            validate_workspace_mutation("update", false)
+                .unwrap_err()
+                .to_string()
+                .contains("nicht mehr vorhanden")
+        );
+        assert!(validate_workspace_mutation("update", true).is_ok());
+        assert!(
+            validate_workspace_mutation("delete", false)
+                .unwrap_err()
+                .to_string()
+                .contains("nicht mehr vorhanden")
+        );
+        assert!(validate_workspace_mutation("delete", true).is_ok());
+        assert!(validate_workspace_mutation("open", true).is_err());
+    }
+
+    #[test]
+    fn workspace_name_validation_trims_and_rejects_invalid_names() {
+        assert_eq!(
+            validate_workspace_name("  Recherche  ").unwrap(),
+            "Recherche"
+        );
+        assert!(validate_workspace_name("").is_err());
+        assert!(validate_workspace_name("   ").is_err());
+        let max_len = "a".repeat(64);
+        assert_eq!(validate_workspace_name(&max_len).unwrap(), max_len.as_str());
+        assert!(validate_workspace_name(&"a".repeat(65)).is_err());
+        assert!(validate_workspace_name("foo\nbar").is_err());
+    }
+
+    #[test]
+    fn search_engines_json_includes_id_label_and_base_for_all_engines() {
+        let entries = search_engines_json();
+        assert_eq!(entries.len(), SearchEngine::ALL.len());
+        for (entry, expected) in entries.iter().zip(SearchEngine::ALL) {
+            let id = entry["id"].as_str().expect("engine id");
+            let label = entry["label"].as_str().expect("engine label");
+            let base = entry["base"].as_str().expect("engine base");
+            assert_eq!(id, expected.as_str());
+            assert_eq!(label, expected.label());
+            assert_eq!(base, expected.base());
+            assert!(base.starts_with("https://"));
+            assert_eq!(SearchEngine::parse(id), Some(expected));
+        }
+    }
+
+    #[test]
+    fn manager_page_routing_respects_persistence_and_aliases() {
+        assert_eq!(manager_page("settings", true), Some("settings"));
+        assert_eq!(manager_page("settings", false), Some("settings"));
+        assert_eq!(manager_page("tor-internals", true), Some("tor-internals"));
+        assert_eq!(manager_page("tor-internals", false), Some("tor-internals"));
+        assert_eq!(manager_page("tor", true), Some("tor-internals"));
+        assert_eq!(manager_page("tor", false), Some("tor-internals"));
+
+        assert_eq!(manager_page("mods", true), Some("mods"));
+        assert_eq!(manager_page("workspaces", true), Some("workspaces"));
+        assert_eq!(manager_page("research", true), Some("research"));
+        assert_eq!(manager_page("mods", false), None);
+        assert_eq!(manager_page("workspaces", false), None);
+        assert_eq!(manager_page("research", false), None);
+        assert_eq!(manager_page("home", true), None);
+        assert_eq!(manager_page("unknown", true), None);
     }
 }

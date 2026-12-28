@@ -1,53 +1,27 @@
-//! Native Windows-Dialoge für JavaScript (`alert`/`confirm`/`prompt`/`beforeunload`),
-//! Berechtigungsanfragen und den PDF-Export beim Drucken (`Strg+P`).
+//! Dialog-Handler für JavaScript (`alert`/`confirm`/`prompt`/`beforeunload`),
+//! Berechtigungsanfragen (`PermissionHandler`) und den PDF-Export beim Drucken
+//! (`Strg+P` / `window.print()`).
 //!
 //! Hintergrund: Oxyds Inhalts-Tabs laufen mit `RuntimeStyle::ALLOY` und einer
 //! eigenen Tab-Leiste/Omnibox. In Alloy bringt CEF keine Chrome-Bubbles oder
 //! modalen JS-Dialoge mit: Ohne eigene Handler blieben `alert()` (Seite friert
 //! dauerhaft ein) und `Notification.requestPermission()` ohne Antwort hängen.
 //!
-//! Alle Dialoge hier laufen in-process über Win32 (keine PowerShell-Prozesse)
-//! synchron auf dem Browser-UI-Thread und rufen den CEF-Callback genau einmal.
-//! Im Headless-Modus öffnen sie kein Fenster, sondern antworten sofort (nie
-//! blockierend, damit Agenten-`goto`/`down` nicht an Dialogen hängt).
+//! Alle sichtbaren Dialoge laufen nicht-blockierend über den gemeinsamen
+//! `chrome::dialogs`-Host (Tab-Modal-Sheets, verankerte Berechtigungs-Bubbles
+//! und kompakte Toasts) auf dem CEF-UI-Thread und rufen jeden CEF-Callback
+//! genau einmal. Im Headless-Modus öffnen sie kein Fenster, sondern antworten
+//! sofort (nie blockierend, damit Agenten-`goto`/`down` nicht an Dialogen hängt).
 
+use super::chrome::dialogs::{self, DialogResult, ModalSpec};
 use cef::*;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::ffi::c_void;
 use std::hash::{BuildHasher, RandomState};
-use std::iter;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Once, OnceLock};
 use std::time::{Duration, Instant};
-use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Graphics::Gdi::{GetStockObject, DEFAULT_GUI_FONT, LTGRAY_BRUSH};
-use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, IsWindowEnabled, SetFocus};
-use windows_sys::Win32::UI::WindowsAndMessaging::*;
-
-const PROMPT_EDIT_ID: i32 = 1001;
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(iter::once(0)).collect()
-}
-
-fn browser_owner_hwnd(browser: Option<&Browser>) -> HWND {
-    browser
-        .and_then(|b| b.host())
-        .map(|h| {
-            let raw = h.window_handle().0;
-            raw.cast()
-        })
-        .unwrap_or(std::ptr::null_mut())
-}
-
-fn show_messagebox(owner: HWND, title: &str, text: &str, style: u32) -> i32 {
-    let title_w = wide(title);
-    let text_w = wide(text);
-    unsafe { MessageBoxW(owner, text_w.as_ptr(), title_w.as_ptr(), style) }
-}
 
 fn display_origin(origin_url: Option<&CefString>) -> String {
     let raw = origin_url.map(CefString::to_string).unwrap_or_default();
@@ -74,66 +48,46 @@ fn message_text(text: Option<&CefString>, fallback: &str) -> String {
     }
 }
 
+fn default_prompt_value(text: Option<&CefString>) -> String {
+    text.map(CefString::to_string)
+        .unwrap_or_default()
+        .replace('\0', " ")
+        .chars()
+        .take(2048)
+        .collect()
+}
+
 // Schutz vor Alert-Spam-Schleifen: Maximal 5 sichtbare Dialoge pro 10 s und Browser.
 // WICHTIG: CEF ruft `on_reset_dialog_state` nach JEDEM geschlossenen Custom-Dialog
 // (innerhalb von cont() -> DialogClosed -> CancelDialogs) sowie bei echter
-// Navigation auf. Deshalb darf `on_reset_dialog_state` DIALOG_TIMES NICHT leeren –
-// das Zeitfenster regelt sich selbst ueber `Instant::elapsed()`.
-// MODAL_DEPTH verhindert gestapelte modale Win32-Dialoge (MessageBoxW fuehrt eine
-// eigene Message-Loop aus, in der CEF-UI-Tasks weiterlaufen koennen). DIALOG_GEN
-// verwirft geplante Dialoge, die durch ein Reset bereits hinfällig geworden sind.
+// Navigation auf. Deshalb darf `on_reset_dialog_state` aktive (< 10 s) Eintraege
+// in DIALOG_TIMES NICHT leeren – das Zeitfenster regelt sich selbst ueber
+// `Instant::elapsed()`. DIALOG_GEN verwirft geplante UI-Tasks, die durch ein
+// Reset bereits hinfaellig geworden sind.
 thread_local! {
     static DIALOG_TIMES: RefCell<HashMap<i32, Vec<Instant>>> = RefCell::new(HashMap::new());
     static DIALOG_GEN: RefCell<HashMap<i32, u64>> = RefCell::new(HashMap::new());
-    static MODAL_DEPTH: Cell<u32> = const { Cell::new(0) };
-    static ACTIVE_DIALOG_BROWSER: Cell<i32> = const { Cell::new(0) };
-    static CLOSE_DUE_TO_RESET: Cell<bool> = const { Cell::new(false) };
+    static RESETTING_JS_BROWSER: Cell<Option<i32>> = const { Cell::new(None) };
+    static DISMISSING_PERMISSION_PROMPT: Cell<Option<u64>> = const { Cell::new(None) };
     static LAST_PDF_EXPORT: RefCell<HashMap<(i32, bool), Instant>> = RefCell::new(HashMap::new());
 }
 
-struct ModalGuard;
+struct ScopedCell<T: Copy + 'static> {
+    cell: &'static std::thread::LocalKey<Cell<Option<T>>>,
+    prev: Option<T>,
+}
 
-impl ModalGuard {
-    fn enter() -> Self {
-        MODAL_DEPTH.with(|d| d.set(d.get().saturating_add(1)));
-        Self
+impl<T: Copy + 'static> ScopedCell<T> {
+    fn set(cell: &'static std::thread::LocalKey<Cell<Option<T>>>, value: T) -> Self {
+        let prev = cell.with(|c| c.replace(Some(value)));
+        Self { cell, prev }
     }
 }
 
-impl Drop for ModalGuard {
+impl<T: Copy + 'static> Drop for ScopedCell<T> {
     fn drop(&mut self) {
-        MODAL_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        self.cell.with(|c| c.set(self.prev));
     }
-}
-
-fn modal_is_open() -> bool {
-    MODAL_DEPTH.with(|d| d.get() > 0)
-}
-
-// Da ModalGuard prozessweit nur EIN sichtbares Modalfenster zulaesst, genuegt eine
-// threadlokale Browser-ID. Ein on_reset_dialog_state fuer Browser B darf niemals
-// den offenen beforeunload-/Permission-Dialog von Browser A schliessen.
-struct ActiveDialogGuard(i32);
-
-impl ActiveDialogGuard {
-    fn enter(browser_id: i32) -> Self {
-        ACTIVE_DIALOG_BROWSER.with(|a| a.set(browser_id));
-        Self(browser_id)
-    }
-}
-
-impl Drop for ActiveDialogGuard {
-    fn drop(&mut self) {
-        ACTIVE_DIALOG_BROWSER.with(|a| {
-            if a.get() == self.0 {
-                a.set(0);
-            }
-        });
-    }
-}
-
-fn active_dialog_belongs_to(browser_id: i32) -> bool {
-    ACTIVE_DIALOG_BROWSER.with(|a| a.get()) == browser_id
 }
 
 fn dialog_gen(browser_id: i32) -> u64 {
@@ -145,6 +99,18 @@ fn bump_dialog_gen(browser_id: i32) {
         let mut m = m.borrow_mut();
         let entry = m.entry(browser_id).or_insert(0);
         *entry = entry.wrapping_add(1);
+    });
+}
+
+fn prune_expired_dialog_times(browser_id: i32) {
+    DIALOG_TIMES.with(|map| {
+        let mut map = map.borrow_mut();
+        if let Some(list) = map.get_mut(&browser_id) {
+            list.retain(|t| t.elapsed() < Duration::from_secs(10));
+            if list.is_empty() {
+                map.remove(&browser_id);
+            }
+        }
     });
 }
 
@@ -193,98 +159,10 @@ fn default_js_success(is_before_unload: bool, dialog_type: JsdialogType) -> i32 
     }
 }
 
-// Schliesst nur unsere eigenen offenen Win32-Dialogfenster auf dem UI-Thread
-// (per Titel bzw. eigener Prompt-Fensterklasse identifiziert – ein gegebenenfalls
-// offener nativer Datei-Auswahldialog `#32770` hat diese Titel nicht).
-// Laueft auf dem UI-Thread aus `on_reset_dialog_state` heraus: Wird das Schliessen
-// eines sichtbaren Dialogs per PostMessageW angefordert, gibt die Schleife die Anzahl
-// zurueck und setzt CLOSE_DUE_TO_RESET, damit der wartende Task kein veraltetes
-// Ergebnis (z. B. spaetes Abbrechen eines bereits laufenden Verlassens) meldet.
-unsafe extern "system" fn enum_own_dialog_cb(hwnd: HWND, lparam: LPARAM) -> i32 {
-    unsafe {
-        let out = &mut *(lparam as *mut Vec<HWND>);
-        if IsWindowVisible(hwnd) == 0 {
-            return 1;
-        }
-        let mut pid: u32 = 0;
-        GetWindowThreadProcessId(hwnd, &mut pid);
-        if pid != std::process::id() {
-            return 1;
-        }
-        let mut cls = [0u16; 64];
-        let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
-        if n <= 0 {
-            return 1;
-        }
-        let cls_str = String::from_utf16_lossy(&cls[..n as usize]);
-        if cls_str == "OxydPromptDialogWindow" {
-            out.push(hwnd);
-            return 1;
-        }
-        if cls_str == "#32770" {
-            let mut title = [0u16; 256];
-            let tn = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-            if tn > 0 {
-                let t = String::from_utf16_lossy(&title[..tn as usize]);
-                let ours = t == "Seite verlassen?"
-                    || t == "PDF gespeichert"
-                    || t == "PDF-Export fehlgeschlagen"
-                    || t.starts_with("Meldung von ")
-                    || t.starts_with("Frage von ")
-                    || t.starts_with("Eingabe von ")
-                    || t.starts_with("Berechtigung für ");
-                if ours {
-                    out.push(hwnd);
-                }
-            }
-        }
-        1
-    }
-}
-
-fn close_open_dialog_windows() -> usize {
-    let mut hwnds: Vec<HWND> = Vec::new();
-    unsafe {
-        EnumWindows(Some(enum_own_dialog_cb), &mut hwnds as *mut Vec<HWND> as LPARAM);
-        for &hwnd in &hwnds {
-            // MessageBoxW mit MB_OK oder MB_YESNO ignoriert WM_CLOSE (Schliessen-X ist
-            // deaktiviert)! Wirksam ist stattdessen WM_COMMAND an das Dialogfenster:
-            // IDOK schliesst MB_OK/MB_OKCANCEL per EndDialog, IDNO schliesst MB_YESNO.
-            // Fuer eigene Ergebnis-Entscheidung zaehlt bei Reset ohnehin CLOSE_DUE_TO_RESET
-            // bzw. DIALOG_GEN (stale), nicht das Win32-EndDialog-Resultat.
-            let mut cls = [0u16; 64];
-            let n = GetClassNameW(hwnd, cls.as_mut_ptr(), cls.len() as i32);
-            let cls_str = if n > 0 {
-                String::from_utf16_lossy(&cls[..n as usize])
-            } else {
-                String::new()
-            };
-            if cls_str == "OxydPromptDialogWindow" {
-                PostMessageW(hwnd, WM_CLOSE, 0, 0);
-            } else {
-                let mut title = [0u16; 256];
-                let tn = GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32);
-                let t = if tn > 0 {
-                    String::from_utf16_lossy(&title[..tn as usize])
-                } else {
-                    String::new()
-                };
-                let cmd: WPARAM = if t.starts_with("Berechtigung für ") {
-                    IDNO as WPARAM
-                } else {
-                    IDOK as WPARAM
-                };
-                PostMessageW(hwnd, WM_COMMAND, cmd, 0);
-            }
-        }
-    }
-    hwnds.len()
-}
-
-// Alle sichtbaren Dialoge laufen in einem eigenen UI-Task (nach dem Return des
-// CEF-Handlers), damit CEF seinen internen Dialog-/Prompt- und Provider-State
-// erst vollstaendig registrieren kann, bevor ein modaler Win32-Dialog den
-// UI-Thread beschaeftigt. Das verhindert Reentrance-Probleme und Hänger.
+// Sichtbare JS-Dialoge starten in einem eigenen UI-Task (nach dem Return des
+// CEF-Handlers), damit CEF seinen internen Dialog-State (z. B. innerhalb von
+// `try_close_browser`) erst vollstaendig abschliesst, bevor das Tab-Modal-
+// Fenster angelegt wird.
 #[derive(Clone)]
 struct JsDialogParams {
     origin: String,
@@ -296,89 +174,88 @@ struct JsDialogParams {
 
 wrap_task! {
     struct JsDialogRunTask {
-        browser: Option<Browser>,
+        browser_id: Option<i32>,
         params: JsDialogParams,
         generation: u64,
         callback: JsdialogCallback,
     }
     impl Task {
         fn execute(&self) {
-            let browser_id = self.browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
+            let key_id = self.browser_id.unwrap_or(0);
             let fallback_ok = default_js_success(self.params.is_before_unload, self.params.dialog_type);
             // Nach einem Reset (z. B. Navigation oder CDP handleJavaScriptDialog) ist der
             // Dialog bereits abgebrochen bzw. veraltet: Callback genau einmal explizit
-            // mit sicherem Standard beenden (cont ist doppeltaufrufsicher), statt ein
-            // veraltetes Fenster anzuzeigen.
-            if dialog_gen(browser_id) != self.generation
-                || super::headless_active()
-                || modal_is_open()
-            {
+            // mit sicherem Standard beenden, statt ein veraltetes Modal anzuzeigen.
+            if dialog_gen(key_id) != self.generation || super::headless_active() {
                 self.callback.cont(fallback_ok, None);
                 return;
             }
-            CLOSE_DUE_TO_RESET.with(|c| c.set(false));
-            let _modal = ModalGuard::enter();
-            let _active = ActiveDialogGuard::enter(browser_id);
-            let owner = browser_owner_hwnd(self.browser.as_ref());
 
-            if self.params.is_before_unload {
+            let spec = if self.params.is_before_unload {
                 let body = if self.params.text.is_empty() {
                     "Möchtest du diese Seite wirklich verlassen?\nNicht gespeicherte Änderungen gehen möglicherweise verloren.".to_owned()
                 } else {
                     format!("{}\n\nMöchtest du diese Seite wirklich verlassen?", self.params.text)
                 };
-                let res = show_messagebox(
-                    owner,
-                    "Seite verlassen?",
-                    &body,
-                    MB_OKCANCEL | MB_ICONWARNING | MB_TOPMOST,
-                );
-                let stale = CLOSE_DUE_TO_RESET.with(|c| c.take())
-                    || dialog_gen(browser_id) != self.generation;
-                let ok = if stale { fallback_ok } else if res == IDOK { 1 } else { 0 };
-                self.callback.cont(ok, None);
-                return;
-            }
-
-            match self.params.dialog_type {
-                JsdialogType::ALERT => {
-                    let title = format!("Meldung von {}", self.params.origin);
-                    show_messagebox(owner, &title, &self.params.text, MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
-                    let _ = CLOSE_DUE_TO_RESET.with(|c| c.take());
-                    self.callback.cont(1, None);
-                }
-                JsdialogType::CONFIRM => {
-                    let title = format!("Frage von {}", self.params.origin);
-                    let res = show_messagebox(
-                        owner,
-                        &title,
-                        &self.params.text,
-                        MB_OKCANCEL | MB_ICONQUESTION | MB_TOPMOST,
-                    );
-                    let stale = CLOSE_DUE_TO_RESET.with(|c| c.take())
-                        || dialog_gen(browser_id) != self.generation;
-                    let ok = if stale { fallback_ok } else if res == IDOK { 1 } else { 0 };
-                    self.callback.cont(ok, None);
-                }
-                JsdialogType::PROMPT => {
-                    let title = format!("Eingabe von {}", self.params.origin);
-                    let value = prompt_input(owner, &title, &self.params.text, &self.params.default_text);
-                    let stale = CLOSE_DUE_TO_RESET.with(|c| c.take())
-                        || dialog_gen(browser_id) != self.generation;
-                    if stale {
+                ModalSpec::before_unload(body)
+            } else {
+                match self.params.dialog_type {
+                    JsdialogType::ALERT => ModalSpec::alert(
+                        format!("Meldung von {}", self.params.origin),
+                        self.params.text.clone(),
+                    ),
+                    JsdialogType::CONFIRM => ModalSpec::confirm(
+                        format!("Frage von {}", self.params.origin),
+                        self.params.text.clone(),
+                        "OK",
+                        "Abbrechen",
+                    ),
+                    JsdialogType::PROMPT => ModalSpec::prompt(
+                        format!("Eingabe von {}", self.params.origin),
+                        self.params.text.clone(),
+                        self.params.default_text.clone(),
+                    ),
+                    _ => {
                         self.callback.cont(fallback_ok, None);
-                    } else {
-                        match value {
-                            Some(v) => {
-                                let v = CefString::from(v.as_str());
-                                self.callback.cont(1, Some(&v));
-                            }
-                            None => self.callback.cont(0, None),
-                        }
+                        return;
                     }
                 }
-                _ => self.callback.cont(fallback_ok, None),
-            }
+            };
+
+            let cb = self.callback.clone();
+            let is_before_unload = self.params.is_before_unload;
+            let dialog_type = self.params.dialog_type;
+            dialogs::show_modal(self.browser_id, spec, move |res| {
+                let reset = RESETTING_JS_BROWSER.with(|r| r.get()) == Some(key_id);
+                if is_before_unload {
+                    let ok = if reset {
+                        fallback_ok
+                    } else {
+                        i32::from(matches!(res, DialogResult::Submit(_)))
+                    };
+                    cb.cont(ok, None);
+                    return;
+                }
+                match dialog_type {
+                    JsdialogType::ALERT => cb.cont(1, None),
+                    JsdialogType::CONFIRM => {
+                        let ok = i32::from(!reset && matches!(res, DialogResult::Submit(_)));
+                        cb.cont(ok, None);
+                    }
+                    JsdialogType::PROMPT => {
+                        if reset {
+                            cb.cont(0, None);
+                        } else if let DialogResult::Submit(map) = res {
+                            let val = map.get("value").map(String::as_str).unwrap_or("");
+                            let val_cef = CefString::from(val);
+                            cb.cont(1, Some(&val_cef));
+                        } else {
+                            cb.cont(0, None);
+                        }
+                    }
+                    _ => cb.cont(fallback_ok, None),
+                }
+            });
         }
     }
 }
@@ -402,28 +279,30 @@ wrap_jsdialog_handler! {
                 cb.cont(ok, None);
                 return 1;
             }
-            let browser_id = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
-            if !allow_visible_dialog(browser_id) {
+            let browser_id = browser.as_ref().map(|b| b.identifier());
+            let key_id = browser_id.unwrap_or(0);
+            if !allow_visible_dialog(key_id) {
                 if let Some(s) = suppress_message {
                     *s = 1;
                 }
                 return 0;
             }
-            let browser_id = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
             let params = JsDialogParams {
                 origin: display_origin(origin_url),
                 dialog_type,
                 text: message_text(msg, ""),
-                default_text: default_prompt_text.map(CefString::to_string).unwrap_or_default(),
+                default_text: default_prompt_value(default_prompt_text),
                 is_before_unload: false,
             };
             let mut task = JsDialogRunTask::new(
-                browser.cloned(),
+                browser_id,
                 params,
-                dialog_gen(browser_id),
+                dialog_gen(key_id),
                 cb.clone(),
             );
-            post_task(ThreadId::UI, Some(&mut task));
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                cb.cont(default_js_success(false, dialog_type), None);
+            }
             1
         }
 
@@ -439,7 +318,8 @@ wrap_jsdialog_handler! {
                 cb.cont(1, None);
                 return 1;
             }
-            let browser_id = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
+            let browser_id = browser.as_ref().map(|b| b.identifier());
+            let key_id = browser_id.unwrap_or(0);
             let params = JsDialogParams {
                 origin: display_origin(None),
                 dialog_type: JsdialogType::CONFIRM,
@@ -448,34 +328,37 @@ wrap_jsdialog_handler! {
                 is_before_unload: true,
             };
             let mut task = JsDialogRunTask::new(
-                browser.cloned(),
+                browser_id,
                 params,
-                dialog_gen(browser_id),
+                dialog_gen(key_id),
                 cb.clone(),
             );
-            post_task(ThreadId::UI, Some(&mut task));
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                cb.cont(1, None);
+            }
             1
         }
 
         fn on_reset_dialog_state(&self, browser: Option<&mut Browser>) {
             // Wird von CEF sowohl bei Navigation als auch bei jedem normalen
             // cont() (DialogClosed -> CancelDialogs) aufgerufen. Daher hier nur
-            // die Generation erhoehen (verhindert veraltete wartende Tasks) und
-            // tatsaechlich noch sichtbare Dialogfenster schliessen – niemals
-            // DIALOG_TIMES loeschen (sonst waere der Spam-Schutz wirkungslos).
-            let id = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
+            // die Generation erhoehen (verhindert veraltete wartende Tasks),
+            // abgelaufene Zeitstempel aufraeumen und offene Tab-Dialoge schliessen –
+            // niemals frische (< 10 s) DIALOG_TIMES loeschen.
+            let Some(browser) = browser else { return; };
+            let id = browser.identifier();
             bump_dialog_gen(id);
-            if !super::headless_active() && active_dialog_belongs_to(id) {
-                let closed = close_open_dialog_windows();
-                if closed > 0 {
-                    CLOSE_DUE_TO_RESET.with(|c| c.set(true));
-                }
+            prune_expired_dialog_times(id);
+            if !super::headless_active() {
+                let _guard = ScopedCell::set(&RESETTING_JS_BROWSER, id);
+                dialogs::reset_tab(id);
             }
         }
     }
 }
 
 // Bitwerte aus cef_permission_request_types_t (include/internal/cef_types.h).
+const PERM_CAMERA_PTZ: u32 = 1 << 1;
 const PERM_CAMERA_STREAM: u32 = 1 << 2;
 const PERM_CLIPBOARD: u32 = 1 << 4;
 const PERM_GEOLOCATION: u32 = 1 << 8;
@@ -519,7 +402,7 @@ fn describe_request_permissions(mask: u32) -> String {
     if mask & PERM_MIC_STREAM != 0 {
         parts.push("dein Mikrofon verwenden");
     }
-    if mask & PERM_CAMERA_STREAM != 0 {
+    if mask & (PERM_CAMERA_STREAM | PERM_CAMERA_PTZ) != 0 {
         parts.push("deine Kamera verwenden");
     }
     if mask & PERM_CLIPBOARD != 0 {
@@ -531,88 +414,61 @@ fn describe_request_permissions(mask: u32) -> String {
     parts.join(", ")
 }
 
-fn permission_prompt_result(message_box_result: i32, closed_by_reset: bool) -> PermissionRequestResult {
-    if closed_by_reset {
-        // Keine Nutzerentscheidung: nichts im Profil persistieren.
-        PermissionRequestResult::IGNORE
+fn permission_icon(mask: u32) -> &'static str {
+    let has_notifications = mask & PERM_NOTIFICATIONS != 0;
+    let has_location = mask & PERM_GEOLOCATION != 0;
+    let has_camera = mask & (PERM_CAMERA_STREAM | PERM_CAMERA_PTZ) != 0;
+    let has_mic = mask & PERM_MIC_STREAM != 0;
+    let has_clipboard = mask & PERM_CLIPBOARD != 0;
+    let known_mask = PERM_NOTIFICATIONS
+        | PERM_GEOLOCATION
+        | PERM_CAMERA_STREAM
+        | PERM_CAMERA_PTZ
+        | PERM_MIC_STREAM
+        | PERM_CLIPBOARD;
+    let has_other = (mask & !known_mask) != 0;
+    let category_count = usize::from(has_notifications)
+        + usize::from(has_location)
+        + usize::from(has_camera)
+        + usize::from(has_mic)
+        + usize::from(has_clipboard)
+        + usize::from(has_other);
+    if category_count != 1 {
+        return "shield";
+    }
+    if has_notifications {
+        "bell"
+    } else if has_location {
+        "location"
+    } else if has_camera {
+        "camera"
+    } else if has_mic {
+        "mic"
+    } else if has_clipboard {
+        "clipboard"
     } else {
-        match message_box_result {
-            IDYES => PermissionRequestResult::ACCEPT,
-            IDNO => PermissionRequestResult::DENY,
-            // Esc/Abbruch ist Dismiss, nicht dauerhaftes Nein.
-            _ => PermissionRequestResult::DISMISS,
-        }
+        "shield"
     }
 }
 
-wrap_task! {
-    struct PromptRunTask {
-        browser: Option<Browser>,
-        origin: String,
-        what: String,
-        callback: PermissionPromptCallback,
-    }
-    impl Task {
-        fn execute(&self) {
-            if super::headless_active() {
-                self.callback.cont(PermissionRequestResult::DENY);
-                return;
-            }
-            if modal_is_open() {
-                // Dialog eines anderen Tabs: weder zeigen noch persistiertes DENY.
-                self.callback.cont(PermissionRequestResult::IGNORE);
-                return;
-            }
-            CLOSE_DUE_TO_RESET.with(|c| c.set(false));
-            let _modal = ModalGuard::enter();
-            let browser_id = self.browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
-            let _active = ActiveDialogGuard::enter(browser_id);
-            let text = format!("„{}“ möchte:\n{}.\n\nZulassen?", self.origin, self.what);
-            let owner = browser_owner_hwnd(self.browser.as_ref());
-            let res = show_messagebox(
-                owner,
-                &format!("Berechtigung für {}", self.origin),
-                &text,
-                MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
-            );
-            let reset = CLOSE_DUE_TO_RESET.with(|c| c.take());
-            self.callback.cont(permission_prompt_result(res, reset));
-        }
+fn media_permission_icon(mask: u32) -> &'static str {
+    if mask & (MEDIA_DESKTOP_VIDEO | MEDIA_DESKTOP_AUDIO) != 0 {
+        "screen"
+    } else if mask & MEDIA_VIDEO_CAPTURE != 0 {
+        "camera"
+    } else if mask & MEDIA_AUDIO_CAPTURE != 0 {
+        "mic"
+    } else {
+        "shield"
     }
 }
 
-wrap_task! {
-    struct MediaAccessRunTask {
-        browser: Option<Browser>,
-        origin: String,
-        what: String,
-        requested: u32,
-        callback: MediaAccessCallback,
-    }
-    impl Task {
-        fn execute(&self) {
-            if super::headless_active() || super::session::tor() || modal_is_open() {
-                self.callback.cancel();
-                return;
-            }
-            CLOSE_DUE_TO_RESET.with(|c| c.set(false));
-            let _modal = ModalGuard::enter();
-            let browser_id = self.browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
-            let _active = ActiveDialogGuard::enter(browser_id);
-            let text = format!("„{}“ möchte Folgendes verwenden:\n{}\n\nZulassen?", self.origin, self.what);
-            let owner = browser_owner_hwnd(self.browser.as_ref());
-            let res = show_messagebox(
-                owner,
-                &format!("Berechtigung für {}", self.origin),
-                &text,
-                MB_YESNO | MB_ICONQUESTION | MB_TOPMOST,
-            );
-            let _ = CLOSE_DUE_TO_RESET.with(|c| c.take());
-            if res == IDYES {
-                self.callback.cont(self.requested);
-            } else {
-                self.callback.cancel();
-            }
+fn permission_prompt_result(result: &DialogResult) -> PermissionRequestResult {
+    match result {
+        DialogResult::Submit(_) => PermissionRequestResult::ACCEPT,
+        DialogResult::Secondary => PermissionRequestResult::DENY,
+        DialogResult::Dismiss | DialogResult::Danger | DialogResult::Action => {
+            PermissionRequestResult::DISMISS
         }
     }
 }
@@ -633,21 +489,28 @@ wrap_permission_handler! {
                 cb.cancel();
                 return 1;
             }
-            let mut task = MediaAccessRunTask::new(
-                browser.cloned(),
-                display_origin(requesting_origin),
-                describe_media_permissions(requested_permissions),
-                requested_permissions,
-                cb.clone(),
-            );
-            post_task(ThreadId::UI, Some(&mut task));
+            let browser_id = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
+            let origin = display_origin(requesting_origin);
+            let what = describe_media_permissions(requested_permissions);
+            let title = format!("Berechtigung für {origin}");
+            let message = format!("„{origin}“ möchte {what} verwenden.");
+            let icon = media_permission_icon(requested_permissions);
+            let cb = cb.clone();
+            dialogs::show_permission(browser_id, None, icon, &title, &message, move |res| {
+                let granted = if matches!(res, DialogResult::Submit(_)) {
+                    requested_permissions
+                } else {
+                    0
+                };
+                cb.cont(granted);
+            });
             1
         }
 
         fn on_show_permission_prompt(
             &self,
             browser: Option<&mut Browser>,
-            _prompt_id: u64,
+            prompt_id: u64,
             requesting_origin: Option<&CefString>,
             requested_permissions: u32,
             callback: Option<&mut PermissionPromptCallback>,
@@ -657,14 +520,39 @@ wrap_permission_handler! {
                 cb.cont(PermissionRequestResult::DENY);
                 return 1;
             }
-            let mut task = PromptRunTask::new(
-                browser.cloned(),
-                display_origin(requesting_origin),
-                describe_request_permissions(requested_permissions),
-                cb.clone(),
+            let browser_id = browser.as_ref().map(|b| b.identifier()).unwrap_or(0);
+            let origin = display_origin(requesting_origin);
+            let what = describe_request_permissions(requested_permissions);
+            let title = format!("Berechtigung für {origin}");
+            let message = format!("„{origin}“ möchte {what}.");
+            let icon = permission_icon(requested_permissions);
+            let cb = cb.clone();
+            dialogs::show_permission(
+                browser_id,
+                Some(prompt_id),
+                icon,
+                &title,
+                &message,
+                move |res| {
+                    // Wenn CEF den Prompt bereits ueber on_dismiss_permission_prompt
+                    // beendet hat, den Callback nicht reentrant erneut ausloesen.
+                    if DISMISSING_PERMISSION_PROMPT.with(|p| p.get()) == Some(prompt_id) {
+                        return;
+                    }
+                    cb.cont(permission_prompt_result(&res));
+                },
             );
-            post_task(ThreadId::UI, Some(&mut task));
             1
+        }
+
+        fn on_dismiss_permission_prompt(
+            &self,
+            _browser: Option<&mut Browser>,
+            prompt_id: u64,
+            _result: PermissionRequestResult,
+        ) {
+            let _guard = ScopedCell::set(&DISMISSING_PERMISSION_PROMPT, prompt_id);
+            dialogs::dismiss_permission(prompt_id);
         }
     }
 }
@@ -970,313 +858,133 @@ pub fn print_page_as_pdf(browser: Option<&Browser>, user_initiated: bool) {
         scale: 1.0,
         ..Default::default()
     };
-    let owner = browser_owner_hwnd(Some(browser)) as usize;
-    let mut cb = PdfDoneNotice::new(
-        !super::headless_active() && user_initiated,
-        owner,
-        browser.identifier(),
-    );
+    let mut cb = PdfDoneNotice::new(!super::headless_active() && user_initiated);
     let path_cef = CefString::from(path_str.as_str());
     host.print_to_pdf(Some(&path_cef), Some(&settings), Some(&mut cb));
+}
+
+fn format_pdf_saved_message(path: &str) -> String {
+    let file_name = Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty());
+    match file_name {
+        Some(name) if name != path => format!("{name}\n{path}"),
+        _ => path.to_owned(),
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    }
+}
+
+fn format_explorer_select_arg(raw_path: &str) -> Option<String> {
+    if raw_path.is_empty()
+        || raw_path.ends_with('\\')
+        || raw_path.contains('"')
+        || raw_path.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(format!("/select,\"{raw_path}\""))
+}
+
+fn reveal_in_explorer(path: &Path) {
+    use std::os::windows::process::CommandExt;
+
+    let explorer = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| root.join("explorer.exe"))
+        .filter(|exe| exe.is_file())
+        .unwrap_or_else(|| PathBuf::from("explorer.exe"));
+
+    if let Ok(canonical) = std::fs::canonicalize(path)
+        && canonical.is_file()
+    {
+        let clean = strip_verbatim_prefix(&canonical);
+        if let Some(select_arg) = format_explorer_select_arg(&clean) {
+            let _ = super::command(&explorer).raw_arg(select_arg).spawn();
+            return;
+        }
+    }
+
+    if let Some(parent) = path.parent()
+        && let Ok(canonical_dir) = std::fs::canonicalize(parent)
+        && canonical_dir.is_dir()
+    {
+        let clean = strip_verbatim_prefix(&canonical_dir);
+        if !clean.is_empty() && !clean.chars().any(char::is_control) {
+            let _ = super::command(&explorer).arg(clean).spawn();
+        }
+    }
 }
 
 wrap_pdf_print_callback! {
     pub struct PdfDoneNotice {
         show_dialog: bool,
-        owner: usize,
-        browser_id: i32,
     }
     impl PdfPrintCallback {
         fn on_pdf_print_finished(&self, path: Option<&CefString>, ok: ::std::os::raw::c_int) {
-            if !self.show_dialog || modal_is_open() {
+            if !self.show_dialog || super::headless_active() {
                 return;
             }
-            let owner = self.owner as HWND;
-            if !owner.is_null() && unsafe { IsWindow(owner) } == 0 {
-                // Browserfenster wurde zwischen Export und Rueckmeldung geschlossen.
-                return;
-            }
-            let _modal = ModalGuard::enter();
-            let _active = ActiveDialogGuard::enter(self.browser_id);
             let p = path.map(CefString::to_string).unwrap_or_default();
             if ok != 0 {
-                show_messagebox(
-                    owner,
+                let target = PathBuf::from(&p);
+                let msg = format_pdf_saved_message(&p);
+                let has_target = !p.is_empty()
+                    && (target.is_file() || target.parent().is_some_and(Path::is_dir));
+                let action_label = has_target.then_some("Ordner öffnen");
+                let on_action: Option<Box<dyn FnOnce()>> = has_target.then(|| {
+                    Box::new(move || reveal_in_explorer(&target)) as Box<dyn FnOnce()>
+                });
+                dialogs::show_toast(
+                    "check",
                     "PDF gespeichert",
-                    &format!("Die Seite wurde als PDF gespeichert:\n{p}\n\nSie kann jetzt geöffnet oder ausgedruckt werden."),
-                    MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+                    &msg,
+                    action_label,
+                    8000,
+                    on_action,
                 );
             } else {
-                show_messagebox(
-                    owner,
+                let msg = if p.is_empty() {
+                    "Die Seite konnte nicht als PDF gespeichert werden.".to_owned()
+                } else {
+                    format!("Die Seite konnte nicht als PDF gespeichert werden:\n{p}")
+                };
+                dialogs::show_toast(
+                    "warning",
                     "PDF-Export fehlgeschlagen",
-                    &format!("Die Seite konnte nicht als PDF gespeichert werden:\n{p}"),
-                    MB_OK | MB_ICONWARNING | MB_TOPMOST,
+                    &msg,
+                    None,
+                    8000,
+                    None,
                 );
             }
         }
     }
-}
-
-// ---------------- Eigener Win32-Eingabedialog für prompt() ----------------
-
-struct PromptState {
-    accepted: bool,
-    done: bool,
-    label_text: String,
-    default_value: String,
-    edit_hwnd: HWND,
-}
-
-static CLASS_REGISTERED: Once = Once::new();
-
-fn register_prompt_class() {
-    CLASS_REGISTERED.call_once(|| unsafe {
-        let hinstance = GetModuleHandleW(std::ptr::null_mut());
-        let class_name = wide("OxydPromptDialogWindow");
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(prompt_wnd_proc),
-            cbClsExtra: 0,
-            cbWndExtra: 0,
-            hInstance: hinstance,
-            hIcon: std::ptr::null_mut(),
-            hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
-            hbrBackground: GetStockObject(LTGRAY_BRUSH),
-            lpszMenuName: std::ptr::null(),
-            lpszClassName: class_name.as_ptr(),
-        };
-        let _ = RegisterClassW(&wc);
-    });
-}
-
-unsafe fn state_from(hwnd: HWND) -> Option<&'static mut PromptState> {
-    let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut PromptState;
-    unsafe { ptr.as_mut() }
-}
-
-fn make_child(
-    parent: HWND,
-    class: &str,
-    text: &str,
-    style: u32,
-    rect: [i32; 4],
-    id: i32,
-) -> HWND {
-    let cls_w = wide(class);
-    let txt_w = wide(text);
-    let hinst = unsafe { GetModuleHandleW(std::ptr::null_mut()) };
-    unsafe {
-        CreateWindowExW(
-            0,
-            cls_w.as_ptr(),
-            txt_w.as_ptr(),
-            style,
-            rect[0],
-            rect[1],
-            rect[2],
-            rect[3],
-            parent,
-            id as *mut c_void,
-            hinst,
-            std::ptr::null(),
-        )
-    }
-}
-
-unsafe extern "system" fn prompt_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    unsafe {
-        match msg {
-            WM_NCCREATE => {
-                let cs = lparam as *const CREATESTRUCTW;
-                if !cs.is_null() {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, (*cs).lpCreateParams as isize);
-                }
-                // DefWindowProcW initialisiert Fenstertitel und ruft danach WM_CREATE.
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
-            }
-            WM_CREATE => {
-                let Some(state) = state_from(hwnd) else { return -1; };
-                let label = make_child(
-                    hwnd,
-                    "STATIC",
-                    &state.label_text,
-                    WS_CHILD | WS_VISIBLE, // SS_LEFT (0) ist Default
-                    [14, 14, 452, 50],
-                    1000,
-                );
-                let edit = make_child(
-                    hwnd,
-                    "EDIT",
-                    &state.default_value,
-                    WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | (ES_AUTOHSCROLL as u32),
-                    [14, 70, 452, 26],
-                    PROMPT_EDIT_ID,
-                );
-                let ok_btn = make_child(
-                    hwnd,
-                    "BUTTON",
-                    "OK",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-                    [274, 114, 92, 30],
-                    IDOK,
-                );
-                let cancel_btn = make_child(
-                    hwnd,
-                    "BUTTON",
-                    "Abbrechen",
-                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON as u32,
-                    [374, 114, 92, 30],
-                    IDCANCEL,
-                );
-                let font = GetStockObject(DEFAULT_GUI_FONT);
-                for ctrl in [label, edit, ok_btn, cancel_btn] {
-                    if !ctrl.is_null() && !font.is_null() {
-                        SendMessageW(ctrl, WM_SETFONT, font as WPARAM, 1);
-                    }
-                }
-                if !edit.is_null() {
-                    if let Some(state) = state_from(hwnd) {
-                        state.edit_hwnd = edit;
-                    }
-                    SetFocus(edit);
-                    SendMessageW(edit, 0x00B1, 0, -1_isize); // EM_SETSEL: alles markieren
-                }
-                return 0;
-            }
-            WM_COMMAND => {
-                let id = (wparam & 0xFFFF) as i32;
-                if id == IDOK {
-                    if let Some(state) = state_from(hwnd) {
-                        let edit_hwnd = state.edit_hwnd;
-                        let mut buf = vec![0u16; 4096];
-                        let n = if edit_hwnd.is_null() {
-                            0
-                        } else {
-                            GetWindowTextW(edit_hwnd, buf.as_mut_ptr(), buf.len() as i32)
-                        };
-                        state.default_value = String::from_utf16_lossy(&buf[..n as usize]);
-                        state.accepted = true;
-                    }
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-                if id == IDCANCEL {
-                    if let Some(state) = state_from(hwnd) {
-                        state.accepted = false;
-                    }
-                    DestroyWindow(hwnd);
-                    return 0;
-                }
-            }
-            WM_CLOSE => {
-                if let Some(state) = state_from(hwnd) {
-                    state.accepted = false;
-                }
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            WM_DESTROY => {
-                if let Some(state) = state_from(hwnd) {
-                    state.done = true;
-                }
-                return 0;
-            }
-            _ => {}
-        }
-        DefWindowProcW(hwnd, msg, wparam, lparam)
-    }
-}
-
-fn prompt_input(owner: HWND, title: &str, message: &str, default_text: &str) -> Option<String> {
-    register_prompt_class();
-    let mut state = PromptState {
-        accepted: false,
-        done: false,
-        label_text: message.to_owned(),
-        default_value: default_text.chars().take(2048).collect(),
-        edit_hwnd: std::ptr::null_mut(),
-    };
-    let title_w = wide(title);
-    let cls_w = wide("OxydPromptDialogWindow");
-    let hinst = unsafe { GetModuleHandleW(std::ptr::null_mut()) };
-
-    unsafe {
-        let hwnd = CreateWindowExW(
-            WS_EX_DLGMODALFRAME | WS_EX_TOPMOST,
-            cls_w.as_ptr(),
-            title_w.as_ptr(),
-            WS_POPUP | WS_CAPTION | WS_SYSMENU,
-            100,
-            100,
-            496,
-            194,
-            owner,
-            std::ptr::null_mut(),
-            hinst,
-            (&raw mut state) as *const c_void,
-        );
-        if hwnd.is_null() {
-            return None;
-        }
-
-        // Zentrieren zum Owner-Fenster, falls vorhanden.
-        if !owner.is_null() {
-            let mut r = RECT::default();
-            if GetWindowRect(owner, &mut r) != 0 {
-                let w = 496;
-                let h = 194;
-                let x = r.left + ((r.right - r.left - w) / 2).max(0);
-                let y = r.top + ((r.bottom - r.top - h) / 2).max(0);
-                SetWindowPos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_SHOWWINDOW);
-            }
-        }
-        // Owner fuer die Dauer des modalen Dialogs deaktivieren, damit nicht
-        // parallel im Browserfenster geklickt werden kann.
-        let owner_was_enabled = !owner.is_null() && IsWindowEnabled(owner) != 0;
-        if owner_was_enabled {
-            EnableWindow(owner, 0);
-        }
-        ShowWindow(hwnd, SW_SHOW);
-        SetForegroundWindow(hwnd);
-
-        let mut m: MSG = std::mem::zeroed();
-        loop {
-            if state.done {
-                break;
-            }
-            let r = GetMessageW(&mut m, std::ptr::null_mut(), 0, 0);
-            if r <= 0 {
-                if !state.done {
-                    DestroyWindow(hwnd);
-                }
-                // Ein per GetMessageW konsumiertes WM_QUIT (0) gehoert zurueck in die
-                // Warteschlange, sonst beendet sich CEFs UI-Loop beim Schliessen nicht.
-                if r == 0 {
-                    PostQuitMessage(m.wParam as i32);
-                }
-                break;
-            }
-            let belongs_to_dialog =
-                !m.hwnd.is_null() && (m.hwnd == hwnd || IsChild(hwnd, m.hwnd) != 0);
-            if !belongs_to_dialog || IsDialogMessageW(hwnd, &m) == 0 {
-                TranslateMessage(&m);
-                DispatchMessageW(&m);
-            }
-        }
-        if owner_was_enabled && IsWindow(owner) != 0 {
-            EnableWindow(owner, 1);
-        }
-    }
-
-    if state.accepted { Some(state.default_value) } else { None }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{download_target_in, permission_prompt_result, safe_pdf_stem, unique_pdf_path, PermissionRequestResult};
+    use super::{
+        DialogResult, MEDIA_AUDIO_CAPTURE, MEDIA_DESKTOP_AUDIO, MEDIA_DESKTOP_VIDEO,
+        MEDIA_VIDEO_CAPTURE, PERM_CAMERA_PTZ, PERM_CAMERA_STREAM, PERM_CLIPBOARD, PERM_GEOLOCATION,
+        PERM_MIC_STREAM, PERM_NOTIFICATIONS, PermissionRequestResult, allow_visible_dialog,
+        describe_media_permissions, describe_request_permissions, download_target_in,
+        format_explorer_select_arg, media_permission_icon, permission_icon,
+        permission_prompt_result, safe_pdf_stem, strip_verbatim_prefix, unique_pdf_path,
+    };
+    use std::collections::HashMap;
     use std::fs;
-    use windows_sys::Win32::UI::WindowsAndMessaging::{IDCANCEL, IDNO, IDYES};
+    use std::path::Path;
 
     #[test]
     fn pdf_stem_strips_windows_illegal_chars_and_reserved_names() {
@@ -1357,35 +1065,87 @@ mod tests {
     }
 
     #[test]
-    fn active_dialog_guard_isolates_browser_ids() {
-        super::ACTIVE_DIALOG_BROWSER.with(|a| a.set(0));
-        {
-            let _guard = super::ActiveDialogGuard::enter(41);
-            assert!(super::active_dialog_belongs_to(41));
-            assert!(!super::active_dialog_belongs_to(42));
-        }
-        assert!(!super::active_dialog_belongs_to(41));
-    }
-
-    #[test]
-    fn permission_results_distinguish_user_actions_from_reset() {
+    fn permission_results_map_dialog_outcomes() {
         assert_eq!(
-            permission_prompt_result(IDYES, false),
+            permission_prompt_result(&DialogResult::Submit(HashMap::new())),
             PermissionRequestResult::ACCEPT
         );
         assert_eq!(
-            permission_prompt_result(IDNO, false),
+            permission_prompt_result(&DialogResult::Secondary),
             PermissionRequestResult::DENY
         );
         assert_eq!(
-            permission_prompt_result(IDCANCEL, false),
+            permission_prompt_result(&DialogResult::Dismiss),
             PermissionRequestResult::DISMISS
         );
-        // Reset ist keine Nutzerentscheidung: keine persistente Sperre im Profil.
         assert_eq!(
-            permission_prompt_result(IDNO, true),
-            PermissionRequestResult::IGNORE
+            permission_prompt_result(&DialogResult::Danger),
+            PermissionRequestResult::DISMISS
         );
+        assert_eq!(
+            permission_prompt_result(&DialogResult::Action),
+            PermissionRequestResult::DISMISS
+        );
+    }
+
+    #[test]
+    fn permission_icons_and_descriptions_match_dialog_contract() {
+        assert_eq!(permission_icon(PERM_NOTIFICATIONS), "bell");
+        assert_eq!(permission_icon(PERM_GEOLOCATION), "location");
+        assert_eq!(permission_icon(PERM_CAMERA_STREAM), "camera");
+        assert_eq!(permission_icon(PERM_CAMERA_STREAM | PERM_CAMERA_PTZ), "camera");
+        assert_eq!(permission_icon(PERM_MIC_STREAM), "mic");
+        assert_eq!(permission_icon(PERM_CLIPBOARD), "clipboard");
+        assert_eq!(permission_icon(PERM_CAMERA_STREAM | PERM_MIC_STREAM), "shield");
+        assert_eq!(permission_icon(1 << 20), "shield");
+        assert_eq!(permission_icon(0), "shield");
+
+        assert_eq!(media_permission_icon(MEDIA_DESKTOP_VIDEO), "screen");
+        assert_eq!(media_permission_icon(MEDIA_DESKTOP_AUDIO), "screen");
+        assert_eq!(media_permission_icon(MEDIA_VIDEO_CAPTURE), "camera");
+        assert_eq!(media_permission_icon(MEDIA_VIDEO_CAPTURE | MEDIA_AUDIO_CAPTURE), "camera");
+        assert_eq!(media_permission_icon(MEDIA_AUDIO_CAPTURE), "mic");
+        assert_eq!(media_permission_icon(0), "shield");
+
+        assert_eq!(
+            describe_request_permissions(PERM_NOTIFICATIONS),
+            "Benachrichtigungen anzeigen"
+        );
+        assert_eq!(
+            describe_media_permissions(MEDIA_AUDIO_CAPTURE | MEDIA_VIDEO_CAPTURE),
+            "dein Mikrofon und deine Kamera"
+        );
+    }
+
+    #[test]
+    fn dialog_rate_limit_caps_at_five_per_tab() {
+        super::DIALOG_TIMES.with(|m| m.borrow_mut().clear());
+        for _ in 0..5 {
+            assert!(allow_visible_dialog(101));
+        }
+        assert!(!allow_visible_dialog(101));
+        assert!(allow_visible_dialog(102));
+        super::DIALOG_TIMES.with(|m| m.borrow_mut().clear());
+    }
+
+    #[test]
+    fn explorer_select_arg_sanitizes_and_strips_verbatim_prefix() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Users\Test\Downloads\a.pdf")),
+            r"C:\Users\Test\Downloads\a.pdf"
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\a.pdf")),
+            r"\\server\share\a.pdf"
+        );
+        assert_eq!(
+            format_explorer_select_arg(r"C:\Users\Test User\Downloads\a, b.pdf"),
+            Some(r#"/select,"C:\Users\Test User\Downloads\a, b.pdf""#.to_owned())
+        );
+        assert_eq!(format_explorer_select_arg(""), None);
+        assert_eq!(format_explorer_select_arg(r"C:\Users\"), None);
+        assert_eq!(format_explorer_select_arg(r#"C:\Users\"evil.pdf"#), None);
+        assert_eq!(format_explorer_select_arg("C:\\Users\\bad\r\n.pdf"), None);
     }
 
     #[test]

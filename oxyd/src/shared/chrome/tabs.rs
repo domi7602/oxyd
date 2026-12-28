@@ -307,35 +307,41 @@ fn handle_context_command(window_id: i32, browser_id: i32, cmd: i32) {
     }
 }
 
-wrap_task! {
-    struct SaveWorkspaceTask { window_id: i32, name: String, }
-    impl Task {
-        fn execute(&self) {
-            in_window(self.window_id, || {
-                if let Err(e) = super::pages::save_workspace(&self.name) {
-                    eprintln!("Oxyd: Arbeitsbereich speichern: {e}");
-                }
-            });
-        }
-    }
-}
-
 fn prompt_save_workspace(window_id: i32) {
     if !super::pages::persistent() {
         return;
     }
-    std::thread::spawn(move || {
-        if let Some(name) = crate::shared::dialog::prompt_text(
-            "In Arbeitsbereich speichern",
-            "Name für den Arbeitsbereich:",
-            "Recherche",
-        ) && !name.is_empty()
-        {
-            post_task(
-                ThreadId::UI,
-                Some(&mut SaveWorkspaceTask::new(window_id, name)),
-            );
+    super::dialogs::show_workspace_prompt("Recherche", move |result| {
+        let super::dialogs::DialogResult::Submit(fields) = result else {
+            return;
+        };
+        let name = fields.get("value").map(|v| v.trim()).unwrap_or_default();
+        if name.is_empty() {
+            return;
         }
+        in_window(window_id, || match super::pages::save_workspace(name) {
+            Ok(()) => {
+                super::dialogs::show_toast(
+                    "check",
+                    "Arbeitsbereich gespeichert",
+                    &format!("„{name}“ wurde gespeichert."),
+                    None,
+                    4000,
+                    None,
+                );
+            }
+            Err(e) => {
+                eprintln!("Oxyd: Arbeitsbereich speichern: {e}");
+                super::dialogs::show_toast(
+                    "warning",
+                    "Arbeitsbereich nicht gespeichert",
+                    &e.to_string(),
+                    None,
+                    6000,
+                    None,
+                );
+            }
+        });
     });
 }
 

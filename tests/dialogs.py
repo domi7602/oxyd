@@ -1,4 +1,5 @@
-"""Offline-Alltagstest: native Dialoge, Berechtigungen, Downloads, PDF-Druck und beforeunload.
+"""Offline-Alltagstest: moderne Chrome-artige Oxyd-Dialoge, Berechtigungen,
+Downloads, PDF-Druck/Toast, HTTP Basic Auth, Lesezeichen-Editor und beforeunload.
 
 Laeuft komplett offline mit lokalen HTTP-Servern auf 127.0.0.1 und in Temp-Verzeichnissen
 (USERPROFILE, APPDATA, LOCALAPPDATA, TMP/TEMP sind isoliert; Downloads und PDFs landen dort
@@ -6,38 +7,55 @@ und werden danach entfernt). Keine externen Netzwerkzugriffe, keine echten Druck
 (nur PDF-Export) und keine Hardware-Voraussetzungen.
 
 Geprueft wird:
-A) Echtes sichtbares Fenster (RuntimeStyle::ALLOY, Oxyd-UI):
-   1. alert() oeffnet Dialog und kehrt nach OK zurueck (frueher fror die Seite ein).
-   2. confirm() liefert True bei OK und False bei Abbrechen.
-   3. prompt() nimmt Text entgegen (WM_SETTEXT am Edit-Control) und liefert bei
-      Abbrechen None (Initialtext wird geprueft).
-   4. Notification.requestPermission() fragt den Nutzer (Ja -> "granted", auf
-      zweitem Origin Nein -> "denied").
-   5. Kamera-Anfrage (video: true): mit Dialog -> Nein ergibt NotAllowedError ohne
-      Stream; ohne Webcam (z. B. CI) -> sofortiger Geraetefehler statt Haengen.
+A) Echtes sichtbares Fenster (RuntimeStyle::ALLOY, moderne Oxyd-Dialoge via CDP "Oxyd Dialog",
+   waehrend ausdruecklich KEIN alter Win32-#32770-, OxydPromptDialogWindow- oder WinForms-Dialog
+   erscheint):
+   1. alert() oeffnet modernen Tab-Modal (dataset.kind === "alert") und kehrt nach Klick auf
+      #btn-primary zurueck (kein Einfrieren).
+   2. confirm() liefert True bei #btn-primary und False bei #btn-secondary.
+   3. prompt() prueft Initialwert in #field-value, nimmt bearbeiteten Text entgegen und
+      liefert None bei #btn-secondary.
+   4. Notification.requestPermission() oeffnet Permission-Bubble (dataset.kind === "permission")
+      mit Origin und Berechtigungstext (#btn-primary "Zulassen" -> "granted", auf zweitem
+      Origin #btn-secondary "Blockieren" -> "denied").
+   5. Kamera-Anfrage (video: true): mit Permission-Bubble -> immer #btn-secondary ("Blockieren")
+      ergibt NotAllowedError ohne Stream; ohne Webcam (z. B. CI) -> sofortiger Geraetefehler
+      statt Haengen.
    6. Dateidownload ohne Speichern-Dialog direkt in <USERPROFILE>\\Downloads.
-   7. Strg+P exportiert als PDF in den Downloads-Ordner ohne leeres #32770-Fenster.
+   7. Strg+P exportiert als PDF in den Downloads-Ordner und zeigt einen modernen, nicht-
+      blockierenden Toast (dataset.kind === "toast", "PDF gespeichert", #btn-action vorhanden),
+      der ueber #btn-close sauber schliesst – ohne Win32-#32770-Dialog.
       window.print() laeuft ueber den in on_context_created injizierten Shim
       (vor Inline-Skripten, auch in iframes, nicht ueberschreibbar) ohne Einfrieren
-      und STILL als PDF (kein modaler Popup-Dialog); ungueltige/gefaelschte
-      oxyd-print-URLs loesen nichts aus.
+      und STILL als PDF (kein Popup/Toast); ungueltige/gefaelschte oxyd-print-URLs
+      loesen nichts aus.
       Alert-Spam (7 Alerts): hoechstens 5 sichtbare Dialoge, der Rest laeuft ohne
       Klicken durch (Seite blockiert nicht).
-   8. beforeunload-Dialog nach echter User-Aktivierung: Abbrechen verhindert die
-      Navigation, OK laesst sie zu.
-   9. In einer eigenen Session: externe Navigation bei offenem Alert wartet auf
-      die Dialogantwort und laeuft dann durch; Fenster-WM_CLOSE bei offenem Modal
-      verzoegert den Close stabil und beendet nach OK ganz ohne Taskkill und ohne
-      Restprozesse.
+   8. beforeunload-Dialog nach echter User-Aktivierung: #btn-secondary ("Bleiben") verhindert
+      die Navigation, #btn-primary ("Verlassen") laesst sie zu.
+   9. HTTP Basic Auth (/auth-test -> 401 WWW-Authenticate Basic realm="OxydAuthTest"):
+      Abbrechen (#btn-secondary) haengt nicht und authentifiziert nicht; Anmeldung ueber
+      dataset.kind === "auth" (#field-user / #field-pass / #btn-primary) laedt "AUTH_OK".
+  10. Moderner Lesezeichen-Editor-Bubble (dataset.kind === "bookmark"): Strg+D speichert,
+      Klick auf den gespeicherten Stern ("Oxyd Lesezeichen-Stern") oeffnet die Bubble mit
+      #field-title/#field-url/#field-folder, Umbenennen auf "Oxyd Umbenannt" aktualisiert
+      bookmarks.json und die Lesezeichenleiste (ohne Win32/PowerShell), und #btn-danger
+      ("Entfernen") loescht das Lesezeichen sauber.
+  11. In einer eigenen Session (Lifecycle): externe Navigation bei offenem Alert wartet auf
+      die Dialogantwort und laeuft dann durch; Fenster-WM_CLOSE bei offenem Modal verzoegert
+      den Close stabil und beendet nach #btn-primary komplett ohne Taskkill und ohne Restprozesse.
 B) Headless-Modus (oxyd-cli up):
    - alert()/confirm() haengen nicht (confirm -> false), beforeunload blockiert `goto`
      nicht (Ziel-URL wird erreicht) und Berechtigungen antworten sofort mit "denied".
    - window.print() ist ein No-op ohne PDF-Dateischreiben (isoliertes USERPROFILE).
+   - HTTP 401 Basic Auth (/auth-test) wird im Headless sofort sauber abgebrochen ohne
+     Haengen und ohne Dialog.
 
 Aufruf (nach scripts/build-win.ps1):
     $env:PYTHONIOENCODING = "utf-8"
     python tests/dialogs.py
 """
+import base64
 from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes
@@ -47,7 +65,6 @@ import os
 from pathlib import Path
 import socket
 import struct
-import subprocess
 import sys
 import tempfile
 import threading
@@ -55,20 +72,17 @@ import time
 import urllib.parse
 
 import desktop as d
-from offline_env import BUNDLE, CLI, ROOT, cli, prepare_env, free_port
+from offline_env import BUNDLE, cli, free_port, prepare_env
 
 user32 = d.user32
-BM_CLICK = 0x00F5
 WM_CLOSE = 0x0010
-WM_SETTEXT = 0x000C
-ID_PROMPT_EDIT = 1001
+DIALOG_TITLE = 'Oxyd Dialog'
+AUTH_EXPECTED_HEADER = 'Basic ' + base64.b64encode(b'oxyduser:secret42').decode('ascii')
 
 user32.GetWindowTextW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
 user32.GetWindowTextW.restype = ctypes.c_int
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
-user32.SendMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
-user32.SendMessageW.restype = wintypes.LPARAM
 user32.IsWindow.argtypes = [wintypes.HWND]
 user32.IsWindow.restype = wintypes.BOOL
 user32.IsWindowVisible.argtypes = [wintypes.HWND]
@@ -81,14 +95,8 @@ user32.EnumWindows.restype = wintypes.BOOL
 GetClassNameW = user32.GetClassNameW
 GetClassNameW.argtypes = [wintypes.HWND, ctypes.c_wchar_p, ctypes.c_int]
 GetClassNameW.restype = ctypes.c_int
-GetDlgCtrlID = user32.GetDlgCtrlID
-GetDlgCtrlID.argtypes = [wintypes.HWND]
-GetDlgCtrlID.restype = ctypes.c_int
 
 WNDENUM = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-EnumChildWindows = user32.EnumChildWindows
-EnumChildWindows.argtypes = [wintypes.HWND, WNDENUM, wintypes.LPARAM]
-EnumChildWindows.restype = wintypes.BOOL
 
 PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Dialog-Test</title></head>
 <body style="padding:30px">
@@ -96,6 +104,50 @@ PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Dialog-Test</t
 <button id="clickme" onclick="window.__userActivated = true; window.addEventListener('beforeunload', function(e){ e.preventDefault(); e.returnValue = ''; });">Aktivieren</button>
 <a id="dl" href="/dl">DL</a>
 </body></html>"""
+
+DIALOG_SNAPSHOT_JS = """(() => {
+    const r = document.documentElement;
+    if (!r || r.dataset.ready !== '1') return null;
+    const text = id => {
+        const el = document.getElementById(id);
+        return (el && !el.hidden && !el.closest('[hidden]')) ? (el.textContent || '') : '';
+    };
+    const val = id => {
+        const el = document.getElementById(id);
+        return (el && !el.hidden && !el.closest('[hidden]')) ? el.value : null;
+    };
+    const vis = id => {
+        const el = document.getElementById(id);
+        return !!(el && !el.hidden && !el.closest('[hidden]'));
+    };
+    return {
+        ready: true,
+        kind: r.dataset.kind || '',
+        title: text('dialog-title'),
+        subtitle: text('dialog-subtitle'),
+        message: text('dialog-message'),
+        value: val('field-value'),
+        field_title: val('field-title'),
+        field_url: val('field-url'),
+        field_folder: val('field-folder'),
+        field_user: val('field-user'),
+        field_pass: val('field-pass'),
+        has_primary: vis('btn-primary'),
+        has_secondary: vis('btn-secondary'),
+        has_danger: vis('btn-danger'),
+        has_action: vis('btn-action'),
+        has_close: vis('btn-close'),
+        primary_label: text('btn-primary'),
+        secondary_label: text('btn-secondary'),
+        danger_label: text('btn-danger'),
+        action_label: text('btn-action'),
+        has_field_title: vis('field-title'),
+        has_field_url: vis('field-url'),
+        has_field_folder: vis('field-folder'),
+        has_field_user: vis('field-user'),
+        has_field_pass: vis('field-pass'),
+    };
+})()"""
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -127,6 +179,28 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header('Content-Length', str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            return
+        if self.path.startswith('/auth-test'):
+            if self.headers.get('Authorization') == AUTH_EXPECTED_HEADER:
+                body = (
+                    '<!doctype html><html><head><meta charset="utf-8"><title>Auth OK</title></head>'
+                    '<body>AUTH_OK</body></html>'
+                ).encode('utf-8')
+                self.send_response(200)
+                self.send_header('Content-Type', 'text/html; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            else:
+                body = b'Unauthorized'
+                self.send_response(401)
+                self.send_header('WWW-Authenticate', 'Basic realm="OxydAuthTest"')
+                self.send_header('Content-Type', 'text/plain; charset=utf-8')
+                self.send_header('Cache-Control', 'no-store')
+                self.send_header('Content-Length', str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
             return
         body = PAGE.encode('utf-8')
         self.send_response(200)
@@ -226,7 +300,7 @@ def cached_tree_pids(root_pid: int, max_age: float = 0.25) -> set[int]:
 
 
 def find_dialog(root_pid: int, title_part: str | None = None, cls_name: str | None = None) -> int:
-    pids = cached_tree_pids(root_pid)
+    pids = cached_tree_pids(root_pid, max_age=0.05)
     found = []
 
     def cb(hwnd, _lp):
@@ -245,38 +319,40 @@ def find_dialog(root_pid: int, title_part: str | None = None, cls_name: str | No
     return found[0] if found else 0
 
 
-def open_dialog_titles(root_pid: int) -> list[str]:
-    pids = cached_tree_pids(root_pid)
+def open_legacy_dialog_summary(root_pid: int) -> list[str]:
+    pids = cached_tree_pids(root_pid, max_age=0.05)
     out = []
 
     def cb(hwnd, _lp):
         h = int(hwnd)
-        if user32.IsWindowVisible(wintypes.HWND(h)) and hwnd_cls(h) == '#32770':
+        if user32.IsWindowVisible(wintypes.HWND(h)):
             p = wintypes.DWORD()
             user32.GetWindowThreadProcessId(wintypes.HWND(h), ctypes.byref(p))
             if p.value in pids:
-                out.append(hwnd_text(h))
+                cls = hwnd_cls(h)
+                if cls in ('#32770', 'OxydPromptDialogWindow') or cls.startswith('WindowsForms10.'):
+                    out.append(f'{cls}:{hwnd_text(h)!r}')
         return True
 
     user32.EnumWindows(WNDENUM(cb), 0)
     return out
 
 
-def child_info(hwnd: int) -> list[tuple[int, str, int, str]]:
-    out: list[tuple[int, str, int, str]] = []
+def assert_no_legacy_dialogs(root_pid: int, context: str = '') -> None:
+    """Beweist, dass kein alter grauer Win32-#32770-, OxydPromptDialogWindow-
+    oder WinForms-Dialog im Prozessbaum existiert."""
+    suffix = f' ({context})' if context else ''
+    h32770 = find_dialog(root_pid, None, '#32770')
+    assert h32770 == 0, f'Veralteter Win32-#32770-Dialog offen{suffix}: {hwnd_text(h32770)!r}'
+    hprompt = find_dialog(root_pid, None, 'OxydPromptDialogWindow')
+    assert hprompt == 0, f'Veralteter OxydPromptDialogWindow-Dialog offen{suffix}: {hwnd_text(hprompt)!r}'
+    legacy = open_legacy_dialog_summary(root_pid)
+    assert not legacy, f'Veraltete Win32-/WinForms-Dialoge offen{suffix}: {legacy}'
 
-    def cb(ch, _lp):
-        h = int(ch)
-        out.append((h, hwnd_cls(h), GetDlgCtrlID(wintypes.HWND(h)), hwnd_text(h)))
-        return True
 
-    EnumChildWindows(wintypes.HWND(hwnd), WNDENUM(cb), 0)
-    return out
-
-
-def close_open_test_dialogs(root_pid: int) -> None:
+def close_open_legacy_dialogs(root_pid: int) -> None:
     for cls_name in ('OxydPromptDialogWindow', '#32770'):
-        deadline = time.time() + 4
+        deadline = time.time() + 3
         while time.time() < deadline:
             h = find_dialog(root_pid, None, cls_name)
             if not h:
@@ -285,28 +361,189 @@ def close_open_test_dialogs(root_pid: int) -> None:
             time.sleep(0.15)
 
 
-def click_nth_button(hwnd: int, index: int) -> None:
-    btns = []
-    deadline = time.time() + 3
+def cdp_eval_gesture(ws_url: str, expr: str, timeout: float = 8.0):
+    res = d.cdp_request(
+        ws_url,
+        'Runtime.evaluate',
+        {'expression': expr, 'returnByValue': True, 'userGesture': True},
+        timeout,
+    )
+    return res.get('result', {}).get('value')
+
+
+def dialog_targets(port: str) -> list[dict]:
+    out = []
+    for t in d.all_targets(port):
+        if t.get('type') != 'page':
+            continue
+        if t.get('title') == DIALOG_TITLE and t.get('webSocketDebuggerUrl'):
+            out.append(t)
+    return out
+
+
+def bookmarks_bar_target(port: str) -> dict | None:
+    for t in d.all_targets(port):
+        if t.get('type') == 'page' and t.get('title') == 'Oxyd Lesezeichen':
+            return t
+    return None
+
+
+def find_ready_dialog(
+    port: str,
+    root_pid: int,
+    expected_kind: str | None = None,
+    *,
+    exclude_ids: set[str] | None = None,
+) -> dict | None:
+    excluded = exclude_ids or set()
+    for t in dialog_targets(port):
+        tid = t.get('id')
+        ws_url = t.get('webSocketDebuggerUrl')
+        if not tid or not ws_url or tid in excluded:
+            continue
+        try:
+            info = cdp_eval_gesture(ws_url, DIALOG_SNAPSHOT_JS, timeout=3.0)
+        except (OSError, ConnectionError, RuntimeError, ValueError):
+            continue
+        if not isinstance(info, dict) or not info.get('ready'):
+            continue
+        if expected_kind is not None and info.get('kind') != expected_kind:
+            continue
+        assert_no_legacy_dialogs(root_pid, f'Oxyd Dialog kind={info.get("kind")}')
+        return {'id': tid, 'ws_url': ws_url, 'info': info}
+    return None
+
+
+def open_oxyd_dialog_summary(port: str) -> list[dict]:
+    summary: list[dict] = []
+    try:
+        targets = dialog_targets(port)
+    except Exception:  # noqa: BLE001
+        return summary
+    for t in targets:
+        ws_url = t.get('webSocketDebuggerUrl')
+        entry = {'id': t.get('id'), 'title': t.get('title')}
+        if ws_url:
+            try:
+                snap = cdp_eval_gesture(ws_url, DIALOG_SNAPSHOT_JS, timeout=2.0)
+                entry['snapshot'] = snap
+            except Exception as exc:  # noqa: BLE001
+                entry['err'] = str(exc)[:120]
+        summary.append(entry)
+    return summary
+
+
+def wait_dialog(
+    port: str,
+    root_pid: int,
+    expected_kind: str,
+    *,
+    exclude_ids: set[str] | None = None,
+    timeout: float = 10.0,
+) -> dict:
+    deadline = time.time() + timeout
+    last_error = None
     while time.time() < deadline:
-        btns = [x for x in child_info(hwnd) if x[1] == 'Button']
-        if len(btns) > index:
-            break
+        try:
+            dlg = find_ready_dialog(port, root_pid, expected_kind, exclude_ids=exclude_ids)
+            if dlg is not None:
+                return dlg
+        except AssertionError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+        time.sleep(0.08)
+    raise AssertionError(
+        f'Timeout ({timeout}s) beim Warten auf Oxyd Dialog kind={expected_kind!r}; '
+        f'offen={open_oxyd_dialog_summary(port)}; legacy={open_legacy_dialog_summary(root_pid)}; '
+        f'letzter Fehler={last_error}'
+    )
+
+
+def wait_dialog_closed(port: str, target_id: str, timeout: float = 8.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if all(t.get('id') != target_id for t in dialog_targets(port)):
+                return
+        except Exception:  # noqa: BLE001
+            pass
         time.sleep(0.05)
-    assert len(btns) > index, f'Weniger als {index + 1} Buttons in Dialog {hwnd}: {child_info(hwnd)}'
-    user32.PostMessageW(wintypes.HWND(btns[index][0]), BM_CLICK, 0, 0)
-    deadline = time.time() + 2
-    while time.time() < deadline and user32.IsWindow(wintypes.HWND(hwnd)):
-        time.sleep(0.03)
-    if user32.IsWindow(wintypes.HWND(hwnd)):
-        # Fallback: MB_OK/MB_YESNO ignorieren WM_CLOSE, reagieren aber auf WM_COMMAND/IDOK.
-        if hwnd_cls(hwnd) == 'OxydPromptDialogWindow':
-            user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0)
-        else:
-            user32.PostMessageW(wintypes.HWND(hwnd), 0x0111, 1, 0)  # WM_COMMAND, IDOK
-        time.sleep(0.3)
-    else:
-        time.sleep(0.1)
+    raise AssertionError(
+        f'Oxyd Dialog {target_id!r} schloss sich nicht innerhalb von {timeout}s: '
+        f'{open_oxyd_dialog_summary(port)}'
+    )
+
+
+def wait_no_dialogs(port: str, timeout: float = 6.0) -> None:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            if not dialog_targets(port):
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        time.sleep(0.05)
+    raise AssertionError(f'Es sind noch Oxyd-Dialoge offen: {open_oxyd_dialog_summary(port)}')
+
+
+def dialog_set_field(ws_url: str, field_id: str, value: str) -> None:
+    expr = f"""(() => {{
+        const el = document.getElementById({json.dumps(field_id)});
+        if (!el || el.hidden || el.closest('[hidden]')) {{
+            throw new Error('Feld nicht sichtbar: ' + {json.dumps(field_id)});
+        }}
+        el.focus();
+        el.value = {json.dumps(value)};
+        el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+        el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        return el.value;
+    }})()"""
+    actual = cdp_eval_gesture(ws_url, expr, timeout=8.0)
+    assert actual == value, f'Feld #{field_id} erhielt {actual!r} statt {value!r}'
+
+
+def dialog_click(port: str, dlg: dict, btn_id: str, *, wait_closed: bool = True) -> None:
+    expr = f"""(() => {{
+        const btn = document.getElementById({json.dumps(btn_id)});
+        if (!btn || btn.hidden || btn.disabled || btn.closest('[hidden]')) {{
+            throw new Error('Button nicht klickbar: ' + {json.dumps(btn_id)});
+        }}
+        btn.click();
+        return 'clicked';
+    }})()"""
+    try:
+        res = cdp_eval_gesture(dlg['ws_url'], expr, timeout=8.0)
+        assert res == 'clicked', f'Klick auf #{btn_id} lieferte {res!r}'
+    except (OSError, ConnectionError):
+        # Beim Klick schliesst Oxyd das Dialogfenster sofort; falls der WebSocket waehrend
+        # der Antwort bereits abgebaut wurde, zaehlt das Verschwinden des Targets.
+        if not wait_closed:
+            return
+    if wait_closed:
+        wait_dialog_closed(port, dlg['id'], timeout=8.0)
+
+
+def close_open_all_dialogs(port: str, root_pid: int) -> None:
+    try:
+        for t in dialog_targets(port):
+            ws_url = t.get('webSocketDebuggerUrl')
+            if not ws_url:
+                continue
+            for btn_id in ('btn-close', 'btn-secondary', 'btn-primary'):
+                try:
+                    cdp_eval_gesture(
+                        ws_url,
+                        f"(() => {{ const b = document.getElementById({json.dumps(btn_id)}); "
+                        "if (b && !b.hidden && !b.disabled) { b.click(); return true; } return false; })()",
+                        timeout=2.0,
+                    )
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+    except Exception:  # noqa: BLE001
+        pass
+    close_open_legacy_dialogs(root_pid)
 
 
 class Cdp:
@@ -315,7 +552,7 @@ class Cdp:
     def __init__(self, ws_url: str):
         parsed = urllib.parse.urlparse(ws_url)
         self.sock = socket.create_connection((parsed.hostname, parsed.port), timeout=15)
-        key = __import__('base64').b64encode(os.urandom(16)).decode()
+        key = base64.b64encode(os.urandom(16)).decode('ascii')
         path = parsed.path + (('?' + parsed.query) if parsed.query else '')
         self.sock.sendall(
             f'GET {path} HTTP/1.1\r\nHost: {parsed.hostname}:{parsed.port}\r\n'
@@ -428,19 +665,6 @@ def wait_result(t: threading.Thread, box: dict, label: str):
     return box.get('r')
 
 
-def find_pdf_path_in_dialog(h: int, root: Path) -> Path | None:
-    for _hwnd, _cls, _cid, txt in child_info(h):
-        if not txt:
-            continue
-        for line in txt.splitlines():
-            line = line.strip()
-            if line.lower().endswith('.pdf') and os.path.exists(line):
-                p = Path(line).resolve()
-                if p.is_relative_to(root.resolve()) and p.is_file():
-                    return p
-    return None
-
-
 def phase_window(tmp: Path) -> None:
     site1 = SiteServer(('127.0.0.1', 0), Handler)
     site2 = SiteServer(('127.0.0.1', 0), Handler)
@@ -455,6 +679,7 @@ def phase_window(tmp: Path) -> None:
     up = tmp / 'fake-userprofile'
     up.mkdir(parents=True, exist_ok=True)
     env['USERPROFILE'] = str(up)
+    bookmarks_file = Path(env['APPDATA']) / 'Oxyd' / 'uitest.bookmarks.json'
 
     started_after = time.time()
     b = d.Browser(env, 'dialogs-test')
@@ -473,69 +698,97 @@ def phase_window(tmp: Path) -> None:
 
         # 1) alert
         t, box = run_async(c1, "alert('Hallo Oxyd'); 'fertig'")
-        h = d.wait_until('Alert-Dialog', lambda: find_dialog(b.proc.pid, 'Meldung von') or None, timeout=8)
-        click_nth_button(h, 0)
+        dlg = wait_dialog(b.port, b.proc.pid, 'alert', timeout=10)
+        assert 'Hallo Oxyd' in dlg['info']['message'], f'Unerwartete Alert-Nachricht: {dlg["info"]}'
+        assert dlg['info']['has_primary'], f'Primary-Button fehlt im Alert: {dlg["info"]}'
+        dialog_click(b.port, dlg, 'btn-primary')
         assert wait_result(t, box, 'alert') == 'fertig'
-        print('OK: alert() zeigt Dialog und kehrt nach OK zurueck (kein Einfrieren)', flush=True)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach alert')
+        print('OK: alert() zeigt modernen Oxyd-Dialog (kind=alert, kein #32770) und kehrt nach OK zurueck', flush=True)
 
         # 2) confirm
         t, box = run_async(c1, "confirm('Ja?')")
-        h = d.wait_until('Confirm-Dialog 1', lambda: find_dialog(b.proc.pid, 'Frage von') or None, timeout=8)
-        click_nth_button(h, 0)
+        dlg = wait_dialog(b.port, b.proc.pid, 'confirm', timeout=10)
+        assert 'Ja?' in dlg['info']['message'], f'Unerwartete Confirm-Nachricht: {dlg["info"]}'
+        assert dlg['info']['has_primary'] and dlg['info']['has_secondary'], f'Buttons fehlen im Confirm: {dlg["info"]}'
+        dialog_click(b.port, dlg, 'btn-primary')
         assert wait_result(t, box, 'confirm ok') is True
+
         t, box = run_async(c1, "confirm('Nein?')")
-        h = d.wait_until('Confirm-Dialog 2', lambda: find_dialog(b.proc.pid, 'Frage von') or None, timeout=8)
-        click_nth_button(h, 1)
+        dlg = wait_dialog(b.port, b.proc.pid, 'confirm', timeout=10)
+        assert 'Nein?' in dlg['info']['message'], f'Unerwartete Confirm-Nachricht 2: {dlg["info"]}'
+        dialog_click(b.port, dlg, 'btn-secondary')
         assert wait_result(t, box, 'confirm cancel') is False
-        print('OK: confirm() liefert True (OK) und False (Abbrechen)', flush=True)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach confirm')
+        print('OK: confirm() liefert True (#btn-primary) und False (#btn-secondary)', flush=True)
 
         # 3) prompt
         t, box = run_async(c1, "prompt('Wie heisst du?', 'StandardName')")
-        h = d.wait_until('Prompt-Fenster', lambda: find_dialog(b.proc.pid, 'Eingabe von', 'OxydPromptDialogWindow') or None, timeout=8)
-        kids = child_info(h)
-        edit_hwnd = next(x[0] for x in kids if x[2] == ID_PROMPT_EDIT)
-        assert next(x[3] for x in kids if x[2] == ID_PROMPT_EDIT) == 'StandardName'
-        text_w = ctypes.create_unicode_buffer('Dominik Antwort 42')
-        user32.SendMessageW(wintypes.HWND(edit_hwnd), WM_SETTEXT, 0, ctypes.cast(text_w, ctypes.c_void_p).value)
-        time.sleep(0.1)
-        click_nth_button(h, 0)
+        dlg = wait_dialog(b.port, b.proc.pid, 'prompt', timeout=10)
+        assert 'Wie heisst du?' in dlg['info']['message'], f'Unerwartete Prompt-Nachricht: {dlg["info"]}'
+        assert dlg['info']['value'] == 'StandardName', f'Unerwarteter Initialwert in #field-value: {dlg["info"]}'
+        dialog_set_field(dlg['ws_url'], 'field-value', 'Dominik Antwort 42')
+        dialog_click(b.port, dlg, 'btn-primary')
         assert wait_result(t, box, 'prompt ok') == 'Dominik Antwort 42'
-        t, box = run_async(c1, "prompt('Nochmal?')")
-        h = d.wait_until('Prompt-Fenster 2', lambda: find_dialog(b.proc.pid, 'Eingabe von', 'OxydPromptDialogWindow') or None, timeout=8)
-        click_nth_button(h, 1)
-        assert wait_result(t, box, 'prompt cancel') is None
-        print('OK: prompt() liefert eingegebenen Text und None bei Abbrechen', flush=True)
 
-        # 4) Notification-Berechtigung (auf zweitem Origin, damit die Berechtigung noch nicht feststeht)
+        t, box = run_async(c1, "prompt('Nochmal?')")
+        dlg = wait_dialog(b.port, b.proc.pid, 'prompt', timeout=10)
+        dialog_click(b.port, dlg, 'btn-secondary')
+        assert wait_result(t, box, 'prompt cancel') is None
+        assert_no_legacy_dialogs(b.proc.pid, 'nach prompt')
+        # Zeitmarke nach den 5 bisherigen JS-Dialogen (1 alert + 2 confirm + 2 prompt),
+        # damit das 10-s-Rate-Limit-Fenster fuer den Spam-Test 7c garantiert frei ist.
+        js_dialog_window_mark = time.monotonic()
+        print('OK: prompt() fuellt #field-value (kein OxydPromptDialogWindow) und liefert None bei Abbrechen', flush=True)
+
+        # 4) Notification-Berechtigung (auf zwei Origins: Zulassen -> granted, Blockieren -> denied)
         t, box = run_async(c1, 'Notification.requestPermission()')
-        h = d.wait_until('Berechtigungsdialog Ja', lambda: find_dialog(b.proc.pid, 'Berechtigung für') or None, timeout=8)
-        click_nth_button(h, 0)
+        dlg = wait_dialog(b.port, b.proc.pid, 'permission', timeout=10)
+        perm1_text = f"{dlg['info']['title']} {dlg['info']['message']}"
+        assert f'127.0.0.1:{site1.server_port}' in perm1_text, f'Origin fehlt im Permission-Dialog: {dlg["info"]}'
+        assert 'benachrichtigung' in perm1_text.lower(), f'Berechtigungstext fehlt: {dlg["info"]}'
+        assert dlg['info']['primary_label'] == 'Zulassen', f'Primary-Label falsch: {dlg["info"]}'
+        assert dlg['info']['secondary_label'] == 'Blockieren', f'Secondary-Label falsch: {dlg["info"]}'
+        dialog_click(b.port, dlg, 'btn-primary')
         assert wait_result(t, box, 'notification ja') == 'granted'
+
         c1.call('Page.navigate', {'url': url2})
         d.wait_until('Zweite Origin geladen', lambda: c1.eval('document.readyState') == 'complete', timeout=10)
         time.sleep(0.3)
         t, box = run_async(c1, 'Notification.requestPermission()')
-        h = d.wait_until('Berechtigungsdialog Nein', lambda: find_dialog(b.proc.pid, 'Berechtigung für') or None, timeout=8)
-        click_nth_button(h, 1)
+        dlg = wait_dialog(b.port, b.proc.pid, 'permission', timeout=10)
+        perm2_text = f"{dlg['info']['title']} {dlg['info']['message']}"
+        assert f'127.0.0.1:{site2.server_port}' in perm2_text, f'Origin 2 fehlt im Permission-Dialog: {dlg["info"]}'
+        assert 'benachrichtigung' in perm2_text.lower(), f'Berechtigungstext 2 fehlt: {dlg["info"]}'
+        dialog_click(b.port, dlg, 'btn-secondary')  # Blockieren
         assert wait_result(t, box, 'notification nein') == 'denied'
-        print('OK: Notification-Berechtigung fragt nach (Ja=granted, Nein=denied)', flush=True)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach Notification-Permission')
+        print('OK: Notification-Berechtigung zeigt Permission-Bubble (Zulassen=granted, Blockieren=denied)', flush=True)
 
-        # 5) Kamera-Anfrage: mit Dialog -> Nein (kein Stream), ohne Webcam -> sofortiger Fehler statt Haengen
+        # 5) Kamera-Anfrage: mit Permission-Bubble -> immer Blockieren (kein Stream),
+        #    ohne Webcam -> sofortiger Geraetefehler statt Haengen
         t, box = run_async(
             c1,
             "(async () => { try { const s = await navigator.mediaDevices.getUserMedia({video: true}); s.getTracks().forEach(x => x.stop()); return 'STREAM'; } catch (e) { return e.name; } })()",
         )
-        h = d.wait_until(
-            'Media-Dialog oder sofortiges Promise-Ende',
-            lambda: find_dialog(b.proc.pid, 'Berechtigung für') or (not t.is_alive() and 'done' or None),
-            timeout=8,
+        cam_res = d.wait_until(
+            'Media-Permission-Bubble oder sofortiges Promise-Ende',
+            lambda: find_ready_dialog(b.port, b.proc.pid, 'permission') or (not t.is_alive() and 'done' or None),
+            timeout=10,
         )
-        if isinstance(h, int) and h != 0:
-            click_nth_button(h, 1)  # Nein
-            gum = wait_result(t, box, 'camera nein')
-            assert gum == 'NotAllowedError', f'Nach Ablehnen im Dialog erwartet NotAllowedError, bekam: {gum!r}'
-            print('OK: Kamera-Anfrage zeigt Dialog und respektiert Nein (NotAllowedError, kein Stream)', flush=True)
+        if isinstance(cam_res, dict):
+            cam_text = f"{cam_res['info']['title']} {cam_res['info']['message']}"
+            assert f'127.0.0.1:{site2.server_port}' in cam_text, f'Origin fehlt im Kamera-Dialog: {cam_res["info"]}'
+            assert any(word in cam_text.lower() for word in ('kamera', 'medien')), (
+                f'Kamera-/Medientext fehlt im Permission-Dialog: {cam_res["info"]}'
+            )
+            dialog_click(b.port, cam_res, 'btn-secondary')  # Immer Blockieren!
+            gum = wait_result(t, box, 'camera blockieren')
+            assert gum == 'NotAllowedError', f'Nach Blockieren erwartet NotAllowedError, bekam: {gum!r}'
+            assert_no_legacy_dialogs(b.proc.pid, 'nach Kamera-Blockieren')
+            print('OK: Kamera-Anfrage zeigt Permission-Bubble und respektiert Blockieren (NotAllowedError, kein Stream)', flush=True)
         else:
+            assert_no_legacy_dialogs(b.proc.pid, 'Kamera ohne Dialog')
             gum = wait_result(t, box, 'camera ohne Dialog')
             assert gum in ('NotFoundError', 'NotAllowedError', 'NotReadableError'), f'Unerwartetes Kamera-Ergebnis: {gum!r}'
             print(f'OK: Kamera-Anfrage haengt nicht auch ohne angeschlossene Kamera ({gum})', flush=True)
@@ -552,29 +805,45 @@ def phase_window(tmp: Path) -> None:
             timeout=10,
         )
         time.sleep(0.5)
-        assert find_dialog(b.proc.pid, 'Speichern unter') == 0, 'Speichern-unter-Dialog ist trotz Standard-Download aufgegangen'
+        assert_no_legacy_dialogs(b.proc.pid, 'Standard-Download')
+        assert not dialog_targets(b.port), f'Unerwarteter Oxyd-Dialog beim Standard-Download: {open_oxyd_dialog_summary(b.port)}'
         assert expected_file.read_bytes() == b'OXYD-DIALOG-DOWNLOAD-INHALT\n', 'Download-Inhalt stimmt nicht'
         print(f'OK: Download ohne Dialog direkt im Downloads-Ordner ({expected_file})', flush=True)
 
-        # 7) Strg+P -> PDF-Export (echte Fenster-Taste mit fail-closed Vordergrundpruefung).
-        close_open_test_dialogs(b.proc.pid)
+        # 7) Strg+P -> PDF-Export + moderner nicht-blockierender Toast (kein #32770).
+        wait_no_dialogs(b.port, timeout=4)
+        before_ctrlp_pdfs = set(dl_dir.glob('*.pdf')) if dl_dir.exists() else set()
         d.type_key(b.hwnd, ord('P'), ctrl=True)
-        h_pdf = d.wait_until('PDF-Bestaetigung', lambda: find_dialog(b.proc.pid, 'PDF gespeichert') or None, timeout=15)
-        pdf_file = find_pdf_path_in_dialog(h_pdf, up)
-        assert pdf_file is not None, f'Kein gueltiger PDF-Pfad im Dialog gefunden: {[x[3] for x in child_info(h_pdf)]}'
+        dlg_toast = wait_dialog(b.port, b.proc.pid, 'toast', timeout=15)
+        assert 'PDF gespeichert' in dlg_toast['info']['title'], f'Unerwarteter PDF-Toast-Titel: {dlg_toast["info"]}'
+        assert dlg_toast['info']['has_action'], f'#btn-action fehlt im PDF-Toast: {dlg_toast["info"]}'
+        assert dlg_toast['info']['has_close'], f'#btn-close fehlt im PDF-Toast: {dlg_toast["info"]}'
+        # Nicht-blockierend: Seite reagiert waehrend der Toast noch offen ist.
+        assert c1.eval('1 + 1') == 2, 'PDF-Toast blockierte die Webseite'
+        new_ctrlp_pdfs = d.wait_until(
+            'PDF-Datei aus Strg+P im Downloads-Ordner',
+            lambda: list(set(dl_dir.glob('*.pdf')) - before_ctrlp_pdfs) or None,
+            timeout=10,
+        )
+        assert len(new_ctrlp_pdfs) == 1, f'Erwartet genau 1 neue PDF durch Strg+P, gefunden: {new_ctrlp_pdfs}'
+        pdf_file = new_ctrlp_pdfs[0].resolve()
+        assert pdf_file.is_relative_to(up.resolve()), f'PDF ausserhalb isoliertem Profil: {pdf_file}'
+        assert pdf_file.name in dlg_toast['info']['message'], (
+            f'PDF-Dateiname {pdf_file.name!r} fehlt im Toast-Text: {dlg_toast["info"]["message"]!r}'
+        )
         data = pdf_file.read_bytes()
         assert data.startswith(b'%PDF') and len(data) > 1000, f'Ungueltige PDF-Datei ({len(data)} Bytes)'
-        click_nth_button(h_pdf, 0)
-        time.sleep(0.4)
-        assert find_dialog(b.proc.pid, None, '#32770') == 0, 'Es ist noch ein leerer #32770-Dialog offen'
-        print(f'OK: Strg+P speichert PDF ({len(data)} Bytes) im Downloads-Ordner ohne leeres Dialogfenster', flush=True)
+        dialog_click(b.port, dlg_toast, 'btn-close')
+        wait_no_dialogs(b.port, timeout=5)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach PDF-Toast')
+        print(f'OK: Strg+P speichert PDF ({len(data)} Bytes) mit modernem Toast (kind=toast, #btn-action, #btn-close)', flush=True)
 
         # 7b) window.print()-Shim (in on_context_created synchron im Renderer):
         #     - schon vor Inline-Skript im <head> aktiv (kein Ladezeit-Race),
         #     - in iframes aktiv, unveraenderbar und Token nicht auf window,
-        #     - ignoriert gefälschte oxyd-print-URLs ohne Token,
+        #     - ignoriert gefaelschte oxyd-print-URLs ohne Token,
         #     - echtes window.print() laeuft auch mit ueberschriebenem window.Image
-        #       (Closure hielt ImgCtor) STILL als PDF ohne modalen Dialog durch.
+        #       (Closure hielt ImgCtor) STILL als PDF ohne Toast/Dialog durch.
         c1.call('Page.navigate', {'url': url1 + 'early'})
         d.wait_until('Early-Seite geladen', lambda: c1.eval('document.readyState') == 'complete' or None, timeout=10)
         assert c1.eval('window.__shimBeforeInline') is True, 'window.print-Shim kam zu spaet (Inline-<script> war schon vor dem Shim dran)!'
@@ -592,8 +861,6 @@ def phase_window(tmp: Path) -> None:
         )
         assert leaked == 0, 'Das oxyd-print-Token liegt als String auf window!'
 
-        # iframe bekommt ebenfalls einen Shim (kein natives window.print()-Einfrieren mehr):
-        # erst pruefen wir das Vorhandensein und die Unveraenderbarkeit im iframe.
         iframe_ok = c1.eval(
             "(() => { const f = document.createElement('iframe'); f.src = 'about:blank'; document.body.appendChild(f); return 'added'; })()"
         )
@@ -604,7 +871,8 @@ def phase_window(tmp: Path) -> None:
         # Gefaelschte oxyd-print-URLs ohne Token loesen nichts aus.
         c1.eval("(() => { const im = new Image(); im.src = 'oxyd-print://export?token=forged&p=1'; document.body.appendChild(im); return 'sent'; })()")
         time.sleep(2.0)
-        assert find_dialog(b.proc.pid, 'PDF gespeichert') == 0, 'Gefaelschte oxyd-print-Anfrage hat einen PDF-Dialog ausgeloest!'
+        assert not dialog_targets(b.port), f'Gefaelschte oxyd-print-Anfrage oeffnete einen Dialog: {open_oxyd_dialog_summary(b.port)}'
+        assert_no_legacy_dialogs(b.proc.pid, 'forged oxyd-print')
         assert set(dl_dir.glob('*.pdf')) == before_pdfs, 'Gefaelschte oxyd-print-Anfrage hat eine PDF-Datei erzeugt!'
 
         # Echtes window.print() mit boesem window.Image-Override -> Closure-ImgCtor schuetzt, PDF entsteht STILL.
@@ -617,7 +885,8 @@ def phase_window(tmp: Path) -> None:
         pdf2 = new_pdfs[0].resolve()
         assert pdf2.is_relative_to(up.resolve()) and pdf2.read_bytes().startswith(b'%PDF'), f'Ungueltige window.print()-PDF: {pdf2}'
         time.sleep(0.5)
-        assert find_dialog(b.proc.pid, 'PDF gespeichert') == 0, 'Skript-window.print() hat trotz Still-Export einen modalen Dialog geoeffnet'
+        assert not dialog_targets(b.port), f'Skript-window.print() oeffnete trotz Still-Export einen Dialog: {open_oxyd_dialog_summary(b.port)}'
+        assert_no_legacy_dialogs(b.proc.pid, 'window.print silent')
 
         # Direkt danach: weitere window.print()-Aufrufe aus Hauptframe UND iframe muessen
         # nicht einfrieren, keine Dialoge oeffnen und wegen der 15-s-Bremse KEINE weiteren PDFs erzeugen.
@@ -628,30 +897,36 @@ def phase_window(tmp: Path) -> None:
         assert burst == 'burst-done', 'window.print()-Schleife hat die Seite blockiert'
         time.sleep(2.0)
         assert set(dl_dir.glob('*.pdf')) == after_burst, '15-s-Skriptbremse hat nicht gehalten: weitere PDFs wurden erzeugt'
-        assert find_dialog(b.proc.pid, None, '#32770') == 0, 'Nach window.print()-Schleife ist ein modaler Dialog offen'
+        assert not dialog_targets(b.port), f'Nach window.print()-Schleife ist ein Dialog offen: {open_oxyd_dialog_summary(b.port)}'
+        assert_no_legacy_dialogs(b.proc.pid, 'window.print burst')
         print(f'OK: window.print() (vor Inline-Skript aktiv, Image-Trap-sicher) schreibt still PDF ({pdf2.name}); iframe-fest, gedrosselt und Token-geschuetzt', flush=True)
 
         # 7c) Alert-Spam-Schutz: 7 Alerts duerfen hoechstens 5 sichtbare Dialoge zeigen;
         #     die uebrigen 2 muessen ohne eigenes Wegklicken durchlaufen.
+        remaining_window = 10.5 - (time.monotonic() - js_dialog_window_mark)
+        if remaining_window > 0:
+            time.sleep(remaining_window)
         c1.call('Page.navigate', {'url': url1 + '?spam-reset=1'})
         d.wait_until('Spam-Testseite geladen', lambda: c1.eval('document.readyState') == 'complete', timeout=10)
         time.sleep(0.3)
-        t_spam, box_spam = run_async(c1, "for (let i = 0; i < 7; i++) alert('Spam ' + i); '7-alerts-verarbeitet'", timeout=25)
+        t_spam, box_spam = run_async(c1, "for (let i = 0; i < 7; i++) alert('Spam ' + i); '7-alerts-verarbeitet'", timeout=30)
         shown_dialogs = 0
-        spam_deadline = time.time() + 15
+        handled_ids: set[str] = set()
+        spam_deadline = time.time() + 20
         while time.time() < spam_deadline and t_spam.is_alive():
-            h_sp = find_dialog(b.proc.pid, 'Meldung von')
-            if h_sp:
+            dlg_sp = find_ready_dialog(b.port, b.proc.pid, 'alert', exclude_ids=handled_ids)
+            if dlg_sp:
+                handled_ids.add(dlg_sp['id'])
                 shown_dialogs += 1
                 assert shown_dialogs <= 5, f'Spam-Bremse verletzt: schon {shown_dialogs} sichtbare Alert-Dialoge aufgegangen (Limit 5)!'
-                click_nth_button(h_sp, 0)
+                dialog_click(b.port, dlg_sp, 'btn-primary')
             else:
-                time.sleep(0.1)
+                time.sleep(0.06)
         assert wait_result(t_spam, box_spam, '7-alerts-spam') == '7-alerts-verarbeitet', f'Spam-Loop hat JS blockiert: {box_spam}'
         assert shown_dialogs >= 1, 'Kein einziger Alert-Dialog wurde gezeigt – Spam-Test lief ins Leere'
-        close_open_test_dialogs(b.proc.pid)
-        assert find_dialog(b.proc.pid, 'Meldung von') == 0, 'Nach dem Spam-Loop ist noch ein Alert-Dialog offen'
-        print(f'OK: Alert-Spam (7 Alerts) zeigt nur {shown_dialogs} sichtbare Dialoge (<= 5); Rest laeuft ohne Klick durch', flush=True)
+        wait_no_dialogs(b.port, timeout=5)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach Alert-Spam')
+        print(f'OK: Alert-Spam (7 Alerts) zeigt nur {shown_dialogs} sichtbare Oxyd-Dialoge (<= 5); Rest laeuft ohne Klick durch', flush=True)
 
         # 8) beforeunload: echter Klick (User-Aktivierung) auf frischer Seite,
         #    dann Navigation per location.href (wie ein Link-Klick, nicht CDP-Automation).
@@ -680,50 +955,210 @@ def phase_window(tmp: Path) -> None:
         assert activated, 'Klick auf #clickme hat Listener nicht aktiviert'
         time.sleep(0.3)
 
-        # Attempt 1: Abbrechen -> muss auf url1 bleiben und Dialog muss geschlossen sein.
+        # Attempt 1: Bleiben (#btn-secondary) -> muss auf url1 bleiben und Dialog schliessen.
         t_bu1, box_bu1 = run_async(c2, f"location.href = {json.dumps(url2 + '?from=1')}; 'started'", timeout=15)
         try:
-            h_bu = d.wait_until('beforeunload Dialog 1', lambda: find_dialog(b.proc.pid, 'Seite verlassen?') or None, timeout=10)
+            dlg_bu1 = wait_dialog(b.port, b.proc.pid, 'beforeunload', timeout=10)
         except Exception as exc:
             raise AssertionError(
                 f'beforeunload-Dialog 1 nicht erschienen: {exc}; box={box_bu1}; url={c1.eval("location.href")!r}; '
-                f'aktiv={c1.eval("window.__userActivated")!r}; offen={open_dialog_titles(b.proc.pid)}'
+                f'aktiv={c1.eval("window.__userActivated")!r}'
             ) from exc
-        click_nth_button(h_bu, 1)  # Abbrechen
+        assert dlg_bu1['info']['primary_label'] == 'Verlassen', f'Primary-Label falsch: {dlg_bu1["info"]}'
+        assert dlg_bu1['info']['secondary_label'] == 'Bleiben', f'Secondary-Label falsch: {dlg_bu1["info"]}'
+        dialog_click(b.port, dlg_bu1, 'btn-secondary')  # Bleiben
         t_bu1.join(timeout=10)
-        assert not t_bu1.is_alive(), f'Navigation-Thread 1 haengt nach Abbrechen: {box_bu1}'
-        time.sleep(0.6)
+        assert not t_bu1.is_alive(), f'Navigation-Thread 1 haengt nach Bleiben: {box_bu1}'
+        time.sleep(0.5)
         now_url = c1.eval('location.href')
-        assert now_url == url1, f'Nach Abbrechen im beforeunload nicht auf {url1} geblieben: {now_url} (box={box_bu1})'
-        assert find_dialog(b.proc.pid, 'Seite verlassen?') == 0, 'beforeunload-Dialog 1 nach Abbrechen noch offen'
+        assert now_url == url1, f'Nach Bleiben im beforeunload nicht auf {url1} geblieben: {now_url} (box={box_bu1})'
+        wait_no_dialogs(b.port, timeout=4)
+        assert_no_legacy_dialogs(b.proc.pid, 'beforeunload Bleiben')
 
-        time.sleep(1.0)
-        # Attempt 2: OK -> muss auf url2 navigieren.
+        time.sleep(0.6)
+        # Attempt 2: Verlassen (#btn-primary) -> muss auf url2 navigieren.
         t_bu2, box_bu2 = run_async(c2, f"location.href = {json.dumps(url2 + '?from=2')}; 'started'", timeout=15)
         try:
-            h_bu = d.wait_until('beforeunload Dialog 2', lambda: find_dialog(b.proc.pid, 'Seite verlassen?') or None, timeout=10)
+            dlg_bu2 = wait_dialog(b.port, b.proc.pid, 'beforeunload', timeout=10)
         except Exception as exc:
             raise AssertionError(
-                f'beforeunload-Dialog 2 nicht erschienen: {exc}; box={box_bu2}; url={c1.eval("location.href")!r}; '
-                f'offen={open_dialog_titles(b.proc.pid)}'
+                f'beforeunload-Dialog 2 nicht erschienen: {exc}; box={box_bu2}; url={c1.eval("location.href")!r}'
             ) from exc
-        click_nth_button(h_bu, 0)  # OK -> Verlassen
+        dialog_click(b.port, dlg_bu2, 'btn-primary')  # Verlassen
         t_bu2.join(timeout=10)
-        assert not t_bu2.is_alive(), f'Navigation-Thread 2 haengt nach OK: {box_bu2}'
+        assert not t_bu2.is_alive(), f'Navigation-Thread 2 haengt nach Verlassen: {box_bu2}'
         d.wait_until(
             'Zu url2 navigiert',
             lambda: (u := c1.eval('location.href')) != url1 and u.startswith(url2) or None,
             timeout=10,
         )
-        close_open_test_dialogs(b.proc.pid)
-        assert find_dialog(b.proc.pid, None, '#32770') == 0, 'Nach beforeunload ist noch ein Dialog offen'
-        print('OK: beforeunload laesst Abbrechen (bleibt) und Verlassen (navigiert) zu', flush=True)
+        wait_no_dialogs(b.port, timeout=4)
+        assert_no_legacy_dialogs(b.proc.pid, 'beforeunload Verlassen')
+        print('OK: beforeunload zeigt modernen Dialog (#btn-secondary Bleiben / #btn-primary Verlassen)', flush=True)
+
+        # 9) HTTP Basic Auth (dataset.kind === 'auth'):
+        #    a) Abbrechen (#btn-secondary) auf site2/auth-test -> kein AUTH_OK, kein Haengen.
+        #    b) Anmelden (#field-user / #field-pass / #btn-primary) auf site1/auth-test -> AUTH_OK.
+        def start_nav(target_url: str) -> tuple[threading.Thread, dict]:
+            nav_box: dict = {}
+
+            def worker():
+                try:
+                    nav_box['r'] = c2.call('Page.navigate', {'url': target_url}, timeout=20)
+                except Exception as exc:  # noqa: BLE001
+                    nav_box['err'] = str(exc)[:250]
+
+            th = threading.Thread(target=worker, daemon=True)
+            th.start()
+            return th, nav_box
+
+        auth_cancel_url = url2 + 'auth-test'
+        t_auth_c, box_auth_c = start_nav(auth_cancel_url)
+        dlg_auth_c = wait_dialog(b.port, b.proc.pid, 'auth', timeout=10)
+        auth_c_text = f"{dlg_auth_c['info']['title']} {dlg_auth_c['info']['subtitle']} {dlg_auth_c['info']['message']}"
+        assert '127.0.0.1' in auth_c_text, f'Host fehlt im Auth-Dialog: {dlg_auth_c["info"]}'
+        assert 'OxydAuthTest' in auth_c_text, f'Realm fehlt im Auth-Dialog: {dlg_auth_c["info"]}'
+        assert dlg_auth_c['info']['has_field_user'] and dlg_auth_c['info']['has_field_pass'], (
+            f'Auth-Eingabefelder fehlen: {dlg_auth_c["info"]}'
+        )
+        dialog_click(b.port, dlg_auth_c, 'btn-secondary')
+        t_auth_c.join(timeout=12)
+        assert not t_auth_c.is_alive(), f'Auth-Cancel-Navigation haengt: {box_auth_c}'
+        d.wait_until(
+            '401-Seite nach Auth-Abbruch geladen',
+            lambda: c1.eval('location.href') == auth_cancel_url and c1.eval('document.readyState') == 'complete' or None,
+            timeout=10,
+        )
+        canceled_body = c1.eval('document.body ? document.body.innerText : ""') or ''
+        assert 'AUTH_OK' not in canceled_body, f'Auth-Abbruch duerfte nicht authentifizieren: {canceled_body!r}'
+        wait_no_dialogs(b.port, timeout=4)
+
+        auth_url = url1 + 'auth-test'
+        t_auth, box_auth = start_nav(auth_url)
+        dlg_auth = wait_dialog(b.port, b.proc.pid, 'auth', timeout=10)
+        auth_text = f"{dlg_auth['info']['title']} {dlg_auth['info']['subtitle']} {dlg_auth['info']['message']}"
+        assert '127.0.0.1' in auth_text, f'Host fehlt im Auth-Dialog: {dlg_auth["info"]}'
+        assert 'OxydAuthTest' in auth_text, f'Realm fehlt im Auth-Dialog: {dlg_auth["info"]}'
+        dialog_set_field(dlg_auth['ws_url'], 'field-user', 'oxyduser')
+        dialog_set_field(dlg_auth['ws_url'], 'field-pass', 'secret42')
+        dialog_click(b.port, dlg_auth, 'btn-primary')
+        t_auth.join(timeout=15)
+        assert not t_auth.is_alive(), f'Auth-Navigation haengt nach Anmelden: {box_auth}'
+        assert 'err' not in box_auth, f'Auth-Navigation fehlgeschlagen: {box_auth}'
+        d.wait_until(
+            'Authentifizierte Seite zeigt AUTH_OK',
+            lambda: (
+                c1.eval('location.href') == auth_url
+                and c1.eval('document.readyState') == 'complete'
+                and 'AUTH_OK' in (c1.eval('document.body ? document.body.innerText : ""') or '')
+            ) or None,
+            timeout=10,
+        )
+        wait_no_dialogs(b.port, timeout=4)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach HTTP Basic Auth')
+        print('OK: HTTP Basic Auth zeigt modernen Auth-Dialog (Abbrechen + Anmeldung -> AUTH_OK)', flush=True)
+
+        # 10) Moderner Lesezeichen-Editor-Bubble (dataset.kind === 'bookmark'):
+        #     Strg+D speichert sofort, Klick auf den gespeicherten Stern ("Oxyd Lesezeichen-Stern")
+        #     oeffnet die moderne Editor-Bubble (kein Win32/PowerShell), Titel aendern speichert in
+        #     bookmarks.json und aktualisiert die Lesezeichenleiste, #btn-danger entfernt sauber.
+        c1.call('Page.navigate', {'url': url1})
+        d.wait_until(
+            'Seite fuer Lesezeichen-Editor geladen',
+            lambda: c1.eval('location.href') == url1 and c1.eval('document.readyState') == 'complete' or None,
+            timeout=10,
+        )
+        time.sleep(0.3)
+
+        def star_saved() -> bool | None:
+            star = d.star_target(b.port)
+            if not star or not star.get('webSocketDebuggerUrl'):
+                return None
+            val = d.cdp_eval(
+                star['webSocketDebuggerUrl'],
+                "document.getElementById('star').classList.contains('saved')",
+            )
+            return val if isinstance(val, bool) else None
+
+        def bookmark_title_in_file() -> str | None:
+            if not bookmarks_file.exists():
+                return None
+            try:
+                entries = json.loads(bookmarks_file.read_text(encoding='utf-8'))
+            except json.JSONDecodeError:
+                return None
+            for title, link in entries:
+                if link == url1:
+                    return title
+            return None
+
+        def bookmark_bar_has_title(expected: str) -> bool:
+            bar = bookmarks_bar_target(b.port)
+            if not bar or not bar.get('webSocketDebuggerUrl'):
+                return False
+            raw = d.cdp_eval(
+                bar['webSocketDebuggerUrl'],
+                "JSON.stringify(Array.from(document.querySelectorAll('.bookmark .title')).map(el => el.textContent))",
+            )
+            return isinstance(raw, str) and expected in json.loads(raw)
+
+        # Mit Strg+D speichern (Fokus bleibt im Hauptfenster, kein Dialog).
+        d.type_key(b.hwnd, ord('D'), ctrl=True)
+        d.wait_until('Lesezeichen in bookmarks.json gespeichert', lambda: bookmark_title_in_file() is not None, timeout=8)
+        d.wait_until('Stern-Button als gespeichert markiert', lambda: star_saved() is True, timeout=8)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach Strg+D')
+
+        # Gespeicherten Stern per CDP anklicken -> moderner Lesezeichen-Editor oeffnet sich.
+        d.force_foreground(b.hwnd)
+        star = d.wait_until('Stern-Overlay bereit', lambda: d.star_target(b.port) or None, timeout=8)
+        cdp_eval_gesture(star['webSocketDebuggerUrl'], "document.getElementById('star').click(); 'clicked'")
+        dlg_bm = wait_dialog(b.port, b.proc.pid, 'bookmark', timeout=10)
+        assert dlg_bm['info']['has_field_title'], f'#field-title fehlt im Lesezeichen-Editor: {dlg_bm["info"]}'
+        assert dlg_bm['info']['has_field_url'], f'#field-url fehlt im Lesezeichen-Editor: {dlg_bm["info"]}'
+        assert dlg_bm['info']['field_url'] == url1, f'Unerwartete URL im Lesezeichen-Editor: {dlg_bm["info"]}'
+        assert dlg_bm['info']['has_field_folder'], f'#field-folder fehlt im Lesezeichen-Editor: {dlg_bm["info"]}'
+        assert dlg_bm['info']['has_primary'], f'#btn-primary fehlt im Lesezeichen-Editor: {dlg_bm["info"]}'
+        dialog_set_field(dlg_bm['ws_url'], 'field-title', 'Oxyd Umbenannt')
+        dialog_click(b.port, dlg_bm, 'btn-primary')
+        wait_no_dialogs(b.port, timeout=5)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach Lesezeichen umbenennen')
+
+        d.wait_until(
+            'Umbenanntes Lesezeichen in bookmarks.json',
+            lambda: bookmark_title_in_file() == 'Oxyd Umbenannt' or None,
+            timeout=8,
+        )
+        d.wait_until(
+            'Umbenanntes Lesezeichen in Lesezeichenleiste sichtbar',
+            lambda: bookmark_bar_has_title('Oxyd Umbenannt') or None,
+            timeout=8,
+        )
+
+        # Editor erneut ueber den Stern oeffnen -> geaenderter Titel ist vorbelegt; #btn-danger entfernt sauber.
+        d.force_foreground(b.hwnd)
+        star = d.wait_until('Stern-Overlay bereit (2)', lambda: d.star_target(b.port) or None, timeout=8)
+        cdp_eval_gesture(star['webSocketDebuggerUrl'], "document.getElementById('star').click(); 'clicked'")
+        dlg_bm2 = wait_dialog(b.port, b.proc.pid, 'bookmark', timeout=10)
+        assert dlg_bm2['info']['field_title'] == 'Oxyd Umbenannt', (
+            f'Gespeicherter Titel nicht vorbelegt: {dlg_bm2["info"]}'
+        )
+        assert dlg_bm2['info']['has_danger'], f'#btn-danger ("Entfernen") fehlt im Lesezeichen-Editor: {dlg_bm2["info"]}'
+        dialog_click(b.port, dlg_bm2, 'btn-danger')
+        wait_no_dialogs(b.port, timeout=5)
+        d.wait_until(
+            'Lesezeichen per #btn-danger entfernt',
+            lambda: bookmarks_file.exists() and json.loads(bookmarks_file.read_text(encoding='utf-8')) == [] or None,
+            timeout=8,
+        )
+        d.wait_until('Stern-Button wieder ungespeichert', lambda: star_saved() is False, timeout=8)
+        assert_no_legacy_dialogs(b.proc.pid, 'nach Lesezeichen entfernen')
+        print('OK: Moderner Lesezeichen-Editor-Bubble (kind=bookmark) benennt um (bookmarks.json + Leiste) und entfernt via #btn-danger ohne Win32/PowerShell', flush=True)
 
         b.close_clean()
         assert b.proc.poll() is not None, 'Browser-Prozess beendete sich nicht sauber'
     except Exception:
         try:
-            close_open_test_dialogs(b.proc.pid)
+            close_open_all_dialogs(b.port, b.proc.pid)
         except Exception:
             pass
         b.kill_hard()
@@ -747,7 +1182,7 @@ def phase_dialog_lifecycle(tmp: Path) -> None:
     """Eigene Browser-Session mit frischem DIALOG_TIMES-Zaehler (keine Kollision mit
     dem Spam-Test-Fenster, hier kommen nur 2 Alerts im 10-s-Fenster vor):
     1) Externe Page.navigate bei offenem Alert wartet (Chromium Load-Deferrer) und
-       laeuft nach Nutzer-OK sauber durch.
+       laeuft nach Nutzer-OK (#btn-primary) sauber durch.
     2) Fenster-WM_CLOSE bei offenem modalem Alert: CEF haelt den Close verzoegert
        bis zur Dialogantwort (try_close_browser -> 0, kein Abreissen des Dialogs);
        nach Nutzer-OK schliesst sich der Browser komplett und ohne Taskkill-
@@ -773,7 +1208,7 @@ def phase_dialog_lifecycle(tmp: Path) -> None:
 
         # A) Externe Navigation bei offenem Alert wartet auf OK und laeuft dann durch.
         t_ext, box_ext = run_async(c1, "alert('Bitte beantworten'); 'ext-fertig'", timeout=15)
-        h_ext = d.wait_until('Offener Alert vor externer Navigation', lambda: find_dialog(b.proc.pid, 'Meldung von') or None, timeout=8)
+        dlg_ext = wait_dialog(b.port, b.proc.pid, 'alert', timeout=10)
         ext_target = url + '?after-alert=1'
         nav_box: dict = {}
 
@@ -786,8 +1221,11 @@ def phase_dialog_lifecycle(tmp: Path) -> None:
         t_nav = threading.Thread(target=do_nav, daemon=True)
         t_nav.start()
         time.sleep(0.5)
-        assert user32.IsWindow(wintypes.HWND(h_ext)) != 0, 'Alert wurde ohne Antwort geschlossen'
-        click_nth_button(h_ext, 0)  # OK
+        assert any(t.get('id') == dlg_ext['id'] for t in dialog_targets(b.port)), (
+            'Alert-Dialog wurde ohne Antwort geschlossen'
+        )
+        assert_no_legacy_dialogs(b.proc.pid, 'Lifecycle Alert vor Antwort')
+        dialog_click(b.port, dlg_ext, 'btn-primary')
         # Navigation darf den alten JS-Kontext vor der eval-Antwort zerstoeren; deshalb
         # URL/Reaktivitaet unabhaengig auf c3 pruefen und t_ext nur auf Terminierung joinen.
         d.wait_until('Neue Seite nach Alert-Antwort reagiert', lambda: c3.eval('location.href') == ext_target and c3.eval('2 + 3') == 5 or None, timeout=15)
@@ -795,7 +1233,8 @@ def phase_dialog_lifecycle(tmp: Path) -> None:
         assert not t_ext.is_alive(), f'Alert-JS-Thread beendete sich nach OK nicht: {box_ext}'
         t_nav.join(timeout=25)
         assert not t_nav.is_alive(), f'Page.navigate blieb nach Dialogantwort haengen: {nav_box}'
-        assert find_dialog(b.proc.pid, None, '#32770') == 0, 'Nach Alert-Antwort + Navigation ist noch ein Dialog offen'
+        wait_no_dialogs(b.port, timeout=4)
+        assert_no_legacy_dialogs(b.proc.pid, 'Lifecycle nach Navigation')
         print('OK: Externe Navigation wartet sauber auf Alert-Antwort und laeuft nach OK ohne Haenger durch', flush=True)
 
         # B) WM_CLOSE mit offenem modalem Alert (2. Alert im 10-s-Fenster, unter Limit 5):
@@ -803,25 +1242,26 @@ def phase_dialog_lifecycle(tmp: Path) -> None:
         #    Vertrag: kein Zerstoeren des Dialogs, automatisches Fortsetzen des Schliessens
         #    nach OK). Ohne Taskkill-Fallback muss der Prozess nach OK ganz von selbst enden.
         t_al, box_al = run_async(c1, "alert('Offen beim Schliessen')", timeout=15)
-        h_alert = d.wait_until('Alert vor Fenster-Schliessen', lambda: find_dialog(b.proc.pid, 'Meldung von') or None, timeout=8)
+        dlg_al = wait_dialog(b.port, b.proc.pid, 'alert', timeout=10)
         user32.PostMessageW(wintypes.HWND(b.hwnd), WM_CLOSE, 0, 0)
         time.sleep(0.8)
-        assert b.proc.poll() is None and user32.IsWindow(wintypes.HWND(h_alert)) != 0, (
+        assert b.proc.poll() is None and any(t.get('id') == dlg_al['id'] for t in dialog_targets(b.port)), (
             'Offener modaler Dialog wurde beim verzoegerten Fenster-Close nicht stabil gehalten'
         )
+        assert_no_legacy_dialogs(b.proc.pid, 'Lifecycle WM_CLOSE mit offenem Alert')
         t0 = time.time()
-        click_nth_button(h_alert, 0)  # Nutzer beantwortet den Modal
+        # Nach dem Klick schliesst sich der Browser (inkl. CDP) sofort selbst -> wait_closed=False.
+        dialog_click(b.port, dlg_al, 'btn-primary', wait_closed=False)
         t_al.join(timeout=8)
         assert not t_al.is_alive(), f'Alert-Thread beendete sich nach OK beim Schliessen nicht: {box_al}'
         b.proc.wait(timeout=10)
         dt_s = time.time() - t0
         assert b.proc.poll() is not None, 'Browser-Prozess beendete sich nach Dialogantwort nicht ohne Taskkill'
-        assert not user32.IsWindow(wintypes.HWND(h_alert)), 'Alert-Dialog steht nach Browser-Beenden noch offen'
         b.close_clean()  # schliesst nur noch die Log-Datei
         print(f'OK: Fenster-WM_CLOSE haelt offenen Modal stabil und beendet nach OK komplett ohne Taskkill ({dt_s:.1f} s)', flush=True)
     except Exception:
         try:
-            close_open_test_dialogs(b.proc.pid)
+            close_open_all_dialogs(b.port, b.proc.pid)
         except Exception:
             pass
         b.kill_hard()
@@ -870,12 +1310,26 @@ def phase_headless() -> None:
             notif = cli(env, port, 'eval', "Promise.race([Notification.requestPermission(), new Promise(r => setTimeout(() => r('TIMEOUT'), 2000))])")[0]
             assert notif == 'denied', f'Headless Notification-Permission haengt oder ist nicht denied: {notif!r}'
 
-            # window.print() im Headless: kein Hangen und ausdruecklich KEINE PDF-Datei.
+            # window.print() im Headless: kein Haengen und ausdruecklich KEINE PDF-Datei.
             r_print = cli(env, port, 'eval', "window.print(); 'headless-print-ok'")[0]
             assert r_print == 'headless-print-ok', f'Headless window.print() blockierte oder fehlgeschlagen: {r_print!r}'
             time.sleep(0.5)
             assert not list(up.glob('Downloads/*.pdf')), 'Headless window.print() schrieb eine PDF statt No-op'
-            print('OK: Headless-Modus beantwortet alert/confirm, beforeunload und Berechtigungen ohne Haengen; window.print() ist No-op ohne Dateischreiben', flush=True)
+
+            # HTTP 401 Basic Auth im Headless: sauberer Abbruch ohne Haengen und ohne Dialog.
+            cli(env, port, 'goto', url + 'auth-test')
+            auth_href = cli(env, port, 'eval', 'location.href')[0]
+            assert auth_href.endswith('/auth-test'), f'Headless goto auf /auth-test landete nicht dort: {auth_href!r}'
+            auth_body = cli(env, port, 'eval', 'document.body ? document.body.innerText.trim() : ""')[0]
+            assert 'AUTH_OK' not in auth_body, f'Headless 401 haette nicht authentifiziert sein duerfen: {auth_body!r}'
+            assert not dialog_targets(port), f'Headless 401 oeffnete unerwartet einen Dialog: {open_oxyd_dialog_summary(port)}'
+            assert cli(env, port, 'eval', '1 + 1')[0] == '2', 'Headless-Browser nach 401 nicht mehr reaktiv'
+
+            print(
+                'OK: Headless-Modus beantwortet alert/confirm, beforeunload, Berechtigungen und 401-Auth '
+                'ohne Haengen; window.print() ist No-op ohne Dateischreiben',
+                flush=True,
+            )
         finally:
             try:
                 cli(env, port, 'down')

@@ -7,7 +7,6 @@ pub mod adblock_resources;
 pub mod chrome;
 pub mod cdp;
 pub mod control;
-pub mod dialog;
 pub mod icons;
 pub mod mods;
 pub mod resources;

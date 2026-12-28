@@ -39,6 +39,7 @@ OVERLAY_TITLES = {
     'Oxyd Lesezeichen-Stern',
     'Oxyd Tab-Leiste',
     'Oxyd Tabs-Menü',
+    'Oxyd Dialog',
 }
 
 KEYEVENTF_KEYUP = 0x0002

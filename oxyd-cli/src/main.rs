@@ -628,7 +628,13 @@ fn clear_state() {
 fn is_internal_overlay(page: &Value) -> bool {
     matches!(
         page.get("title").and_then(|v| v.as_str()),
-        Some("Oxyd Lesezeichen" | "Oxyd Lesezeichen-Stern" | "Oxyd Tab-Leiste" | "Oxyd Tabs-Menü")
+        Some(
+            "Oxyd Lesezeichen"
+                | "Oxyd Lesezeichen-Stern"
+                | "Oxyd Tab-Leiste"
+                | "Oxyd Tabs-Menü"
+                | "Oxyd Dialog"
+        )
     ) && page
         .get("url")
         .and_then(|v| v.as_str())
@@ -2603,11 +2609,15 @@ mod tests {
             "Oxyd Lesezeichen-Stern",
             "Oxyd Tab-Leiste",
             "Oxyd Tabs-Menü",
+            "Oxyd Dialog",
         ] {
             let mut other = overlay.clone();
             other["title"] = json!(title);
             assert!(is_internal_overlay(&other));
         }
+        let mut ordinary_dialog = ordinary_data_page.clone();
+        ordinary_dialog["title"] = json!("Oxyd Dialog");
+        assert!(!is_internal_overlay(&ordinary_dialog));
         let data = "data:text/html;base64,PGh0bWw+#settings";
         assert_eq!(super::display_url(data), data);
     }
