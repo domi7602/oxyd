@@ -2134,20 +2134,10 @@ pub fn can_close() -> i32 {
         return 1;
     }
 
-    // Laeuft der CEF-Browser-Close bereits obligatorisch (is_ready_to_be_closed),
-    // darf ein Oxyd-Modal ihn nicht mehr aufhalten – sonst bleibt CEF laut
-    // cef_browser.h im teilgeschlossenen Zustand haengen.
-    let any_ready = UI.with_borrow(|state| {
-        state.as_ref().is_some_and(|ui| {
-            ui.tabs.iter().any(|t| {
-                t.view
-                    .browser()
-                    .and_then(|b| b.host())
-                    .is_some_and(|h| h.is_ready_to_be_closed() != 0)
-            })
-        })
-    });
-    if !any_ready && dialogs::defer_window_close(CURRENT.get()) {
+    // Offene eigene Tab-Modale halten das Fenster-Close immer zuerst an.
+    // Hinweis: is_ready_to_be_closed() bedeutet in CEF nur "kein beforeunload
+    // ausstehend" und darf hier NICHT als "Browser schliesst schon" genutzt werden.
+    if dialogs::defer_window_close(CURRENT.get()) {
         return 0;
     }
     let views = UI.with_borrow(|state| {
@@ -2163,9 +2153,6 @@ pub fn can_close() -> i32 {
         let Some(host) = browser.host() else {
             continue;
         };
-        if host.is_ready_to_be_closed() != 0 {
-            continue;
-        }
         WINDOW_CLOSE.with(|pending| pending.set(Some(browser.identifier())));
         let ready = host.try_close_browser();
         WINDOW_CLOSE.with(|pending| pending.set(None));
