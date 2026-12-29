@@ -19,7 +19,8 @@ sicherer.
   mit Kontextmenü und verschachtelten Ordner-Pfaden (Untermenüs, „Alle in Tabs
   öffnen“, Aufheben; Import/Export erhalten die Verschachtelung), Omnibox mit
   Vorschlägen (Favicons/Kategorie-Icons, Frecency-Ranking, Fuzzy-Matching,
-  Verlaufseinträge direkt entfernbar), Sitzungswiederherstellung und Arbeitsbereichen.
+  Verlaufseinträge direkt entfernbar), Hover-URL-Statusblase,
+  Sitzungswiederherstellung und Arbeitsbereichen.
 - Integrierter Editor für `.md`/`.txt` mit Vorschau, atomarem Speichern und
   Konfliktschutz; Recherche-Seite `oxyd://research` und CLI `evidence`/`results`.
 - Eingebauter Werbeblocker (`adblock-rust`) im Browserprozess mit Shield und

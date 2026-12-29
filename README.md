@@ -533,7 +533,8 @@ Schloss-Symbol, Werbeblocker-Shield und Lesezeichenleiste mit Kontextmenü und
 verschachtelten Ordner-Pfaden (Ordner wie „Arbeit/Projekte“ gruppieren in der Leiste
 nach der obersten Ebene, das Ordnermenü zeigt Unterordner als Untermenüs sowie
 „Alle in Tabs öffnen“, „Umbenennen…“ und „Aufheben“; der HTML-Import aus Chrome
-behält die Verschachtelung, der Export schreibt sie verschachtelt). Neue Tabs zeigen
+behält die Verschachtelung, der Export schreibt sie verschachtelt). Beim Schweben
+über einem Link zeigt eine Statusblase unten links das Link-Ziel. Neue Tabs zeigen
 `oxyd://home` mit Tageszeit-Panorama, Schnellzugriffen und zuletzt geschlossenen
 Tabs; `oxyd://settings` bündelt Suchmaschine, Akzent, Tageszeit-Szene,
 Cookie-Optionen und leere Startseite.

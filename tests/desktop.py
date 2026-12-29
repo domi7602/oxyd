@@ -9,7 +9,10 @@ Umgebung und steuert es mit Win32-SendInput-Tastatureingaben:
 5. Eingabe ohne Pause direkt nach Strg+L (ein Input-Batch) verliert kein Zeichen.
 6. Esc schliesst Adressleisten-Vorschlaege und setzt danach Adresse auf die aktuelle
    Seite zurueck; der Fokus geht an den Seiteninhalt, ohne zu navigieren.
-7. Absturz-Wiederherstellung: Kill haelt das Sitzungsjournal fest, Strg+Shift+T
+7. Hover-URL-Statusblase: CDP-Maus ueber einen Link zeigt das Ziel unten links
+   (GDI-Pixelvergleich), die Blase flackert nicht (mouseenter/-leave-Zaehler)
+   und verschwindet beim Wegbewegen.
+8. Absturz-Wiederherstellung: Kill haelt das Sitzungsjournal fest, Strg+Shift+T
    stellt Tabs und aktiven Tab im neuen Fenster wieder her; sauberes Schliessen
    loescht das Journal. Keine Restprozesse nach dem Test.
 """
@@ -258,6 +261,93 @@ def type_key(hwnd: int, vk: int, ctrl: bool = False, shift: bool = False, alt: b
 def all_targets(port: str) -> list[dict]:
     with urllib.request.urlopen(f'http://127.0.0.1:{int(port)}/json/list', timeout=3) as r:
         return json.loads(r.read().decode('utf-8'))
+
+
+# --- GDI-Fensterbilder (PrintWindow PW_RENDERFULLCONTENT) fuer native Overlays ---
+
+gdi32 = ctypes.WinDLL('gdi32', use_last_error=True)
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, wintypes.INT, wintypes.INT]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteObject.restype = wintypes.BOOL
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
+gdi32.DeleteDC.restype = wintypes.BOOL
+gdi32.GetDIBits.argtypes = [wintypes.HDC, wintypes.HBITMAP, wintypes.UINT, wintypes.UINT,
+                            ctypes.c_void_p, ctypes.c_void_p, wintypes.UINT]
+gdi32.GetDIBits.restype = wintypes.INT
+user32.GetWindowDC.argtypes = [wintypes.HWND]
+user32.GetWindowDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = wintypes.INT
+user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, wintypes.UINT]
+user32.PrintWindow.restype = wintypes.BOOL
+user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+user32.GetWindowRect.restype = wintypes.BOOL
+
+
+class _BITMAPINFOHEADER(ctypes.Structure):
+    _fields_ = [
+        ('biSize', wintypes.DWORD), ('biWidth', wintypes.LONG), ('biHeight', wintypes.LONG),
+        ('biPlanes', wintypes.WORD), ('biBitCount', wintypes.WORD),
+        ('biCompression', wintypes.DWORD), ('biSizeImage', wintypes.DWORD),
+        ('biXPelsPerMeter', wintypes.LONG), ('biYPelsPerMeter', wintypes.LONG),
+        ('biClrUsed', wintypes.DWORD), ('biClrImportant', wintypes.DWORD),
+    ]
+
+
+class _BITMAPINFO(ctypes.Structure):
+    _fields_ = [('bmiHeader', _BITMAPINFOHEADER), ('bmiColors', wintypes.DWORD * 3)]
+
+
+def window_pixels(hwnd: int) -> tuple[int, int, bytes]:
+    """32bpp-BGRA-Puffer (zeilenweise oben-nach-unten) des Fensters; 0/0 ist links oben."""
+    rect = wintypes.RECT()
+    if not user32.GetWindowRect(wintypes.HWND(hwnd), ctypes.byref(rect)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    width, height = rect.right - rect.left, rect.bottom - rect.top
+    hdc = user32.GetWindowDC(wintypes.HWND(hwnd))
+    mem = gdi32.CreateCompatibleDC(hdc)
+    bitmap = gdi32.CreateCompatibleBitmap(hdc, width, height)
+    gdi32.SelectObject(mem, bitmap)
+    try:
+        if not user32.PrintWindow(wintypes.HWND(hwnd), mem, 2):  # PW_RENDERFULLCONTENT
+            raise ctypes.WinError(ctypes.get_last_error())
+        info = _BITMAPINFO()
+        info.bmiHeader = _BITMAPINFOHEADER(
+            ctypes.sizeof(_BITMAPINFOHEADER), width, -height, 1, 32, 0,
+            width * height * 4, 0, 0, 0, 0,
+        )
+        buf = (ctypes.c_ubyte * (width * height * 4))()
+        lines = gdi32.GetDIBits(mem, bitmap, 0, height, buf, ctypes.byref(info), 0)
+        if lines != height:
+            raise ctypes.WinError(ctypes.get_last_error())
+        return width, height, bytes(buf)
+    finally:
+        gdi32.DeleteObject(bitmap)
+        gdi32.DeleteDC(mem)
+        user32.ReleaseDC(wintypes.HWND(hwnd), hdc)
+
+
+def pixel_crop(pixels: tuple[int, int, bytes], left: int, bottom: int, width: int, height: int) -> bytes:
+    """Rechteckiger Ausschnitt: x=left, y=bottom-height .. bottom (von unten gezaehlt)."""
+    full_w, full_h, data = pixels
+    out = bytearray()
+    for row in range(height):
+        start = ((full_h - bottom + row) * full_w + left) * 4
+        out += data[start:start + width * 4]
+    return bytes(out)
+
+
+def pixel_diff(a: bytes, b: bytes) -> float:
+    """Anteil abweichender Bytes (0..1)."""
+    if len(a) != len(b):
+        raise AssertionError(f'Bildausschnitte unterschiedlich gross: {len(a)} vs {len(b)}')
+    changed = sum(1 for x, y in zip(a, b) if x != y)
+    return changed / len(a)
 
 
 def user_tabs(port: str) -> list[dict]:
@@ -647,6 +737,84 @@ def check_library(tmp: Path, logs: list[Path]):
         browser.close_clean()
 
 
+def check_status_bar(tmp: Path, logs: list[Path]) -> None:
+    """Hover-URL-Statusblase unten links: CDP-Maus + GDI-Pixelvergleich, kein SendInput."""
+    port_holder = [0]
+
+    class StatusSite(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path.startswith('/hover-target'):
+                body = (b'<!doctype html><html><head><title>Ziel</title></head>'
+                        b'<body>Ziel</body></html>')
+            else:
+                body = (
+                    '<!doctype html><html><head><meta charset="utf-8"><title>Status-Hover</title>'
+                    '<style>body{margin:0;height:100vh;background:#fff}a{color:#000}</style></head>'
+                    '<body><h1>Hover-Testseite</h1>'
+                    f'<a id="hover-link" href="http://127.0.0.1:{port_holder[0]}/hover-target" '
+                    'style="position:fixed;left:0;right:0;bottom:0;height:60px;display:block">Ganz unten</a>'
+                    '<script>const link=document.getElementById("hover-link");'
+                    'let enter=0,leave=0;'
+                    'link.addEventListener("mouseenter",()=>enter++);'
+                    'link.addEventListener("mouseleave",()=>leave++);'
+                    'window.__counts=()=>[enter,leave];</script></body></html>'
+                ).encode('utf-8')
+            self.send_response(200)
+            self.send_header('Content-Type', 'text/html; charset=utf-8')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *_):
+            pass
+
+    site = ThreadingHTTPServer(('127.0.0.1', 0), StatusSite)
+    port_holder[0] = site.server_port
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    env = prepare_env(Path(tmp))
+    env.update(OXYD_PROFILE='statusbar', USERPROFILE=str(tmp))
+    browser = Browser(env, 'status')
+    logs.append(browser.log_path)
+    try:
+        browser.wait_ready()
+        first = user_tabs(browser.port)[0]
+        ws = first['webSocketDebuggerUrl']
+        cdp_request(ws, 'Page.navigate', {'url': f'http://127.0.0.1:{site.server_port}/'})
+        wait_until('Hover-Seite geladen', lambda: cdp_eval(ws, 'document.title') == 'Status-Hover')
+        inner_h = cdp_eval(ws, 'innerHeight')
+
+        def move(x: float, y: float):
+            cdp_request(ws, 'Input.dispatchMouseEvent', {
+                'type': 'mouseMoved', 'button': 'none', 'x': x, 'y': y,
+            })
+
+        # Der Hover-Punkt liegt im Link, aber rechts vom Blasenbereich.
+        time.sleep(0.6)
+        strip_before = pixel_crop(window_pixels(browser.hwnd), 0, 56, 320, 56)
+        move(400, inner_h - 30)
+        time.sleep(0.9)
+        strip_hover = pixel_crop(window_pixels(browser.hwnd), 0, 56, 320, 56)
+        diff = pixel_diff(strip_before, strip_hover)
+        assert diff > 0.02, f'Statusblase nicht erschienen (Pixel-Diff {diff:.2%})'
+        assert cdp_eval(ws, 'window.__counts()') == [1, 0], 'mouseenter nicht genau einmal'
+
+        # Halten ohne Flackern: Die deaktivierte Blase laesst Mausereignisse durch.
+        time.sleep(1.0)
+        assert cdp_eval(ws, 'window.__counts()') == [1, 0], 'Statusblase flackert (leave > 0)'
+
+        # Wegbewegen blendet die Blase aus.
+        move(400, 60)
+        time.sleep(0.9)
+        strip_away = pixel_crop(window_pixels(browser.hwnd), 0, 56, 320, 56)
+        assert pixel_diff(strip_before, strip_away) < 0.01, 'Statusblase verschwand nicht'
+        assert cdp_eval(ws, 'window.__counts()') == [1, 1], 'mouseleave nicht genau einmal'
+        print('OK: Hover-URL-Statusblase erscheint, flackert nicht und verschwindet beim Verlassen')
+    finally:
+        browser.close_clean()
+        site.shutdown()
+        site.server_close()
+
+
 def main():
     assert ctypes.sizeof(INPUT) == 40, f'Unerwartete INPUT-Strukturgroesse: {ctypes.sizeof(INPUT)}'
     started_after = time.time() - 2
@@ -865,6 +1033,7 @@ def main():
             wait_until('Journal nach sauberem Schliessen geloescht', lambda: not journal.exists())
 
             check_library(tmp / 'library', logs)
+            check_status_bar(tmp / 'status', logs)
 
             # Keine Restprozesse dieses Testlaufs mehr aktiv.
             wait_until(

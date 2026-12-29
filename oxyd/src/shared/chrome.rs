@@ -555,6 +555,154 @@ struct TabSearchBar {
     active: bool,
 }
 
+/// Chrome-artige Statusblase unten links: zeigt das Ziel eines Links an,
+/// waehrend der Zeiger darueber schwebt. Panel und Label sind deaktiviert,
+/// damit Mausereignisse an die Seite darunter durchgereicht werden und kein
+/// Flackern entsteht, wenn die Blase den Link selbst verdeckt.
+struct StatusBubble {
+    controller: OverlayController,
+    panel: Panel,
+    label: LabelButton,
+}
+
+impl StatusBubble {
+    fn show(&mut self, window: &Window, text: &str) {
+        let palette = theme::palette();
+        self.label.set_text(Some(&CefString::from(text)));
+        self.label
+            .set_enabled_text_colors(palette.text_muted);
+        self.label
+            .set_text_color(ButtonState::DISABLED, palette.text_muted);
+        // Ueberbreite Ziele abschneiden: erst grob nach Breite kuerzen, dann
+        // erneut messen, damit die Ellipse sicher in die Blase passt.
+        let client = window.client_area_bounds_in_screen();
+        let max_width = (client.width / 2).clamp(120, 700) - theme::SPACE_LG;
+        let mut shown = text.to_owned();
+        let mut preferred = View::from(&self.panel).preferred_size();
+        if preferred.width > max_width {
+            let ratio = max_width as f64 / preferred.width.max(1) as f64;
+            let keep = ((shown.chars().count() as f64) * ratio * 0.92) as usize;
+            shown = shown.chars().take(keep.saturating_sub(1)).collect::<String>();
+            shown.push('…');
+            self.label.set_text(Some(&CefString::from(shown.as_str())));
+            preferred = View::from(&self.panel).preferred_size();
+        }
+        let height = preferred.height.clamp(18, 34);
+        self.controller.set_bounds(Some(&Rect {
+            x: theme::SPACE_MD,
+            y: client.height - height - theme::SPACE_SM,
+            width: preferred.width.clamp(24, max_width),
+            height,
+        }));
+        self.panel.layout();
+        self.controller.set_visible(1);
+    }
+
+    fn hide(&mut self) {
+        self.controller.set_visible(0);
+    }
+}
+
+fn status_bubble(window: &Window) -> Option<StatusBubble> {
+    let panel = themed_panel(PanelKind::Surface)?;
+    panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 0,
+        inside_border_insets: Insets {
+            top: 4,
+            left: theme::SPACE_LG,
+            bottom: 4,
+            right: theme::SPACE_LG,
+        },
+        cross_axis_alignment: AxisAlignment::CENTER,
+        ..Default::default()
+    }))?;
+    let label = label_button_create(Some(&mut StatusLabel::new()), Some(&CefString::from("")))?;
+    label.set_horizontal_alignment(HorizontalAlignment::LEFT);
+    label.set_minimum_size(Some(&Size {
+        width: 0,
+        height: 18,
+    }));
+    label.set_maximum_size(Some(&Size {
+        width: i32::MAX,
+        height: 24,
+    }));
+    label.set_focusable(0);
+    label.set_ink_drop_enabled(0);
+    // Deaktiviert: kein eigener Maus-Fokus, Textfarbe explizit gesetzt.
+    label.set_enabled(0);
+    label.set_accessible_name(Some(&CefString::from("Link-Ziel")));
+    let mut label_view = View::from(&label);
+    label_view.set_background_color(theme::palette().surface);
+    label_view.set_enabled(0);
+    panel.add_child_view(Some(&mut label_view));
+    let mut view = View::from(&panel);
+    view.set_enabled(0);
+    let controller = window.add_overlay_view(Some(&mut view), DockingMode::CUSTOM, 0)?;
+    controller.set_visible(0);
+    Some(StatusBubble {
+        controller,
+        panel,
+        label,
+    })
+}
+
+wrap_button_delegate! {
+    struct StatusLabel {}
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(theme::palette().surface);
+            }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+/// Kuerzt ueberlange Statusmeldungen fuer die Blase (Zeichen-Ebene).
+fn status_text(raw: &str) -> String {
+    let raw = raw.trim();
+    if raw.chars().count() > 400 {
+        let cut: String = raw.chars().take(397).collect();
+        format!("{cut}…")
+    } else {
+        raw.to_owned()
+    }
+}
+
+/// Zeigt das Link-Ziel des schwebenden Zeigers in der Statusblase des
+/// Fensters. CEF meldet den Status je Browser; sichtbar ist er nur fuer den
+/// aktiven Tab dieses Fensters. Leerertext versteckt die Blase.
+pub fn update_status(browser_id: i32, raw: &str) {
+    UI.with_borrow_mut(|ui| {
+        let Some(ui) = ui else {
+            return;
+        };
+        let is_active = ui
+            .tabs
+            .get(ui.current)
+            .and_then(|tab| tab.view.browser())
+            .is_some_and(|b| b.identifier() == browser_id);
+        if !is_active {
+            return;
+        }
+        let text = status_text(raw);
+        if text.is_empty() {
+            ui.status.hide();
+        } else if let Some(window) = ui.tabs.first().and_then(|tab| tab.view.window()) {
+            ui.status.show(&window, &text);
+        }
+    });
+}
+
+fn hide_status() {
+    UI.with_borrow_mut(|ui| {
+        if let Some(ui) = ui {
+            ui.status.hide();
+        }
+    });
+}
+
 fn tab_search_bar() -> Option<TabSearchBar> {
     let panel = themed_panel(PanelKind::Surface)?;
     let _layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -1441,6 +1589,7 @@ struct Ui {
     recovery_button: LabelButton,
     find: FindBar,
     tab_search: TabSearchBar,
+    status: StatusBubble,
     tabs_menu: tabs_menu::TabsMenu,
     tabs: Vec<Tab>,
     current: usize,
@@ -1480,6 +1629,8 @@ fn display_url(url: &str) {
     if let Some(bar) = address() {
         bar.set_text(Some(&CefString::from(pages::address(url).as_ref())));
     }
+    // Navigation beendet die Statusanzeige (wie in Chrome).
+    hide_status();
     omnibox::hide();
 }
 
@@ -3574,6 +3725,9 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
         return;
     };
     let tab_search_panel = tab_search.panel.clone();
+    let Some(status) = status_bubble(window) else {
+        return;
+    };
     let mut row = View::from(&bookmarks.panel);
     let mut controls = View::from(&toolbar.panel);
     view.set_prefer_accelerators(1);
@@ -3592,6 +3746,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
                 recovery_button,
                 find,
                 tab_search,
+                status,
                 tabs_menu,
                 tabs: vec![Tab {
                     view: view.clone(),
@@ -3680,6 +3835,17 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_text_kuerzt_und_trimmt() {
+        assert_eq!(status_text("  https://example.com/  "), "https://example.com/");
+        assert_eq!(status_text(""), "");
+        assert_eq!(status_text("   "), "");
+        assert_eq!(status_text(&"b".repeat(400)).chars().count(), 400);
+        let shown = status_text(&"a".repeat(500));
+        assert_eq!(shown.chars().count(), 398);
+        assert!(shown.ends_with('…'));
+    }
 
     #[test]
     fn auto_sleep_protects_active_loading_internal_media_and_recent_tabs() {

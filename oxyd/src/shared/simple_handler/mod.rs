@@ -688,6 +688,16 @@ wrap_display_handler! {
             inner.on_title_change(browser, title);
         }
 
+        fn on_status_message(&self, browser: Option<&mut Browser>, value: Option<&CefString>) {
+            if let Some(browser) = browser {
+                let id = browser.identifier();
+                let text = value.map(CefString::to_string).unwrap_or_default();
+                super::chrome::for_browser(id, || {
+                    super::chrome::update_status(id, &text);
+                });
+            }
+        }
+
         fn on_address_change(
             &self,
             browser: Option<&mut Browser>,
