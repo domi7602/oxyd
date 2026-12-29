@@ -48,7 +48,8 @@ A) Echtes sichtbares Fenster (RuntimeStyle::ALLOY, moderne Oxyd-Dialoge via CDP 
       komplett ohne SendInput): Tab-Modals werden beim Tabwechsel tablokal aus-/eingeblendet
       (bleiben offen, nicht im Hintergrund-Tab sichtbar). Zwei weitere alert() aus Tab B und
       Tab C warten FIFO hinter Modals A (kein Stapeln, Reihenfolge A -> B -> C, danach auch
-      bei >1 Queue-Eintrag kein Steckenbleiben). prompt() nimmt 16.384 CJK-Zeichen (an
+      bei >1 Queue-Eintrag kein Steckenbleiben). Das Mausrad ueber der Tab-Leiste wechselt Tabs
+      vor/zurueck mit Umlauf (CDP mouseWheel, kein SendInput). prompt() nimmt 16.384 CJK-Zeichen (an
       maxlength-Grenze, maximale URL-Kodierlaenge) vollstaendig an; ueberlange programmatische
       Eingaben zeigen einen sichtbaren Hinweis und sperren die Buttons nicht. Ein auf einem
       Hintergrund-Tab verborgener Modal wird bei Fenster-WM_CLOSE wieder sichtbar gemacht,
@@ -1316,6 +1317,13 @@ def tab_strip_ws(port: str) -> str:
     return t['webSocketDebuggerUrl']
 
 
+def wheel_tab_strip(ws_url: str, delta_y: int, x: int = 120, y: int = 18) -> None:
+    """Mausrad ueber der Tab-Leiste ausloesen (CDP Input.dispatchMouseEvent, kein SendInput)."""
+    d.cdp_request(ws_url, 'Input.dispatchMouseEvent', {
+        'type': 'mouseWheel', 'x': x, 'y': y, 'deltaX': 0, 'deltaY': delta_y,
+    })
+
+
 def phase_modal_queue_and_tab_visibility(tmp: Path) -> None:
     """Tablokale Modal-Sichtbarkeit, FIFO-Queue (>1 Item), Eingabegrenzen und WM_CLOSE ohne SendInput."""
     site = SiteServer(('127.0.0.1', 0), Handler)
@@ -1425,6 +1433,18 @@ def phase_modal_queue_and_tab_visibility(tmp: Path) -> None:
         assert wait_result(t_alert_c, box_c, 'alert C') == 'C-done'
         wait_no_dialogs(port, timeout=4)
         assert_no_legacy_dialogs(b.proc.pid, 'nach FIFO-Queue mit 2 wartenden')
+
+        # 3b) Mausrad ueber der Tab-Leiste wechselt Tabs vor/zurueck mit Umlauf:
+        #     Tab C (2) -> Rad nach unten -> Tab A (0) -> Rad nach oben -> Tab C (2)
+        #     -> Rad nach unten -> Tab A (0) -> Tab B (1) -> Tab C (2).
+        for delta_y, target in ((100, 0), (-100, 2), (100, 0), (100, 1), (100, 2)):
+            wheel_tab_strip(tab_strip_ws(port), delta_y)
+            d.wait_until(
+                f'Mausrad {delta_y:+d} aktiviert Tab {target}',
+                lambda target=target: strip_active_is(target),
+                timeout=8,
+            )
+        print('OK: Mausrad ueber der Tab-Leiste wechselt Tabs vor/zurueck mit Umlauf', flush=True)
 
         # 4) Echte maxlength-Grenze (16.384 CJK-Zeichen = worst-case 9x URL-Kodierung) vollstaendig.
         t_lp, box_lp = run_async(t_c, "prompt('CJK Grenze', '')", timeout=15)

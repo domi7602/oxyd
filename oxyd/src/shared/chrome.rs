@@ -60,6 +60,7 @@ const CLEAR_DOWNLOADS: i32 = 44;
 const IMPORT_BOOKMARKS: i32 = 45;
 const EXPORT_BOOKMARKS: i32 = 46;
 const OPEN_EXTERNAL: i32 = 47;
+const PREV: i32 = 48;
 const FIRST_DOWNLOAD: i32 = 80;
 const FIRST_TAB: i32 = 100;
 // Freie Menü-IDs zwischen Download-Fortschritt (50–53), Shield (60–72) und Downloads (80+).
@@ -2248,17 +2249,9 @@ pub fn command(id: i32) {
             }
         }
         MOVE_LEFT | MOVE_RIGHT => tabs::move_current(id == MOVE_RIGHT),
-        NEXT => {
-            // Leere Tab-Liste nie teilen (Invariantenbruch nach Zombie-Tabs).
-            let i = UI.with_borrow(|s| {
-                s.as_ref()
-                    .filter(|ui| !ui.tabs.is_empty())
-                    .map(|ui| (ui.current + 1) % ui.tabs.len())
-            });
-            if let Some(i) = i {
-                switch(i);
-            }
-        }
+        // Leere Tab-Liste nie teilen (Invariantenbruch nach Zombie-Tabs).
+        NEXT => tabs::cycle(1),
+        PREV => tabs::cycle(-1),
         ADDRESS => focus_address(),
         GO_HOME => {
             if let Some(view) = active() {
@@ -3668,6 +3661,7 @@ pub fn build_ui(window: &mut Window, view: &BrowserView, start: &str) {
     ] {
         window.set_accelerator(id, key.into(), 0, 1, 0, 1);
     }
+    window.set_accelerator(PREV, 9, 1, 1, 0, 1); // Ctrl+Shift+Tab
 }
 
 #[cfg(test)]

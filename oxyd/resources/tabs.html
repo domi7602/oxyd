@@ -259,7 +259,35 @@
     const row = strip.querySelector('.tab[data-id="' + Number(id) + '"]:not(.closing)');
     if (row) row.style.setProperty('--p', Math.max(0, Math.min(100, pct)) / 100);
   };
-  strip.onwheel = e => { if (e.deltaY) strip.scrollLeft += e.deltaY; };
+  // Mausrad ueber der Tab-Leiste wechselt zum naechsten/vorigen Tab (mit
+  // Umlauf). Waagerechtes Rad, Touchpad-Wischen oder Umschalt+Mausrad scrollt
+  // weiterhin die Leiste; Strg+Mausrad bleibt fuer den Seiten-Zoom frei.
+  let wheelDelta = 0;
+  let wheelIdle = 0;
+  window.addEventListener('wheel', e => {
+    if (e.ctrlKey) return;
+    const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? strip.clientHeight : 1;
+    const dx = e.deltaX * unit;
+    const dy = e.deltaY * unit;
+    if (e.shiftKey || Math.abs(dx) > Math.abs(dy)) {
+      const scroll = e.shiftKey ? dy : dx;
+      if (scroll) {
+        strip.scrollLeft += scroll;
+        e.preventDefault();
+      }
+      return;
+    }
+    if (!dy) return;
+    if (strip.querySelectorAll('.tab').length < 2) return;
+    e.preventDefault();
+    if (Math.sign(dy) !== Math.sign(wheelDelta)) wheelDelta = 0;
+    wheelDelta += dy;
+    clearTimeout(wheelIdle);
+    wheelIdle = setTimeout(() => { wheelDelta = 0; }, 250);
+    if (Math.abs(wheelDelta) < 50) return;
+    send(wheelDelta > 0 ? 'next' : 'prev');
+    wheelDelta = 0;
+  }, {passive: false});
   strip.onpointerdown = e => {
     const row = e.target.closest('.tab');
     if (e.button || !row || e.target.closest('.close,.mute')) return;

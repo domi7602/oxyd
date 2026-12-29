@@ -376,7 +376,8 @@ Das ist kein Tor-Browser-Fingerprintschutz. Außerhalb des Tor-Modus werden
 | Downloads | Strg+J |
 | Als PDF speichern (nach Downloads) | Strg+P (oder `window.print()` der Seite) |
 | Neue Tab | Strg+T |
-| Tab wechseln / schließen / Adressleiste fokussieren | Strg+Tab / Strg+W / Strg+L |
+| Tab wechseln (vor / zurück) | Strg+Tab / Strg+Umschalt+Tab oder Mausrad über der Tab-Leiste |
+| Tab schließen / Adressleiste fokussieren | Strg+W / Strg+L |
 | Lesezeichen umschalten | Strg+D |
 
 Lokale `.md`-, `.markdown`- und `.txt`-Dateien öffnen sich im integrierten Editor
@@ -520,7 +521,7 @@ Kontrollbild aber lädt und `.ad-slot` per CSS ausgeblendet wird.
 
 Ein normaler Start von `oxyd.exe` öffnet die eigene Views-Oberfläche mit
 Adressleiste (Verlauf, Lesezeichen, offene Tabs und „Zum Tab wechseln“),
-Tab-Leiste mit Favicons/Ladebalken/Mittelklick/Umsortieren, Tab-Umschalter,
+Tab-Leiste mit Favicons/Ladebalken/Mittelklick/Umsortieren/Mausrad-Tabwechsel, Tab-Umschalter,
 Schloss-Symbol, Werbeblocker-Shield und Lesezeichenleiste. Neue Tabs zeigen
 `oxyd://home` mit Tageszeit-Panorama, Schnellzugriffen und zuletzt geschlossenen
 Tabs; `oxyd://settings` bündelt Suchmaschine, Akzent, Tageszeit-Szene,

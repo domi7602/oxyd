@@ -219,10 +219,42 @@ pub(super) fn move_current(right: bool) {
     }
 }
 
+/// Zielindex beim Wechsel um `delta` Tabs mit Umlauf – nie ausserhalb der
+/// Liste, auch nicht bei leerer oder inkonsistenter Tab-Liste.
+fn cycle_index(current: usize, len: usize, delta: isize) -> Option<usize> {
+    if len == 0 || current >= len {
+        return None;
+    }
+    Some(((current as isize + delta).rem_euclid(len as isize)) as usize)
+}
+
+/// Wechselt relativ zum aktiven Tab um `delta` Positionen (Mausrad ueber der
+/// Tab-Leiste, Strg+Tab / Strg+Umschalt+Tab).
+pub(super) fn cycle(delta: isize) {
+    let target = UI.with_borrow(|ui| {
+        let ui = ui?;
+        cycle_index(ui.current, ui.tabs.len(), delta)
+    });
+    if let Some(index) = target {
+        switch(index);
+    }
+}
+
 fn action(raw: &str) {
-    if raw == "new" {
-        super::command(super::NEW);
-        return;
+    match raw {
+        "new" => {
+            super::command(super::NEW);
+            return;
+        }
+        "next" => {
+            cycle(1);
+            return;
+        }
+        "prev" => {
+            cycle(-1);
+            return;
+        }
+        _ => {}
     }
     let mut parts = raw.split('/');
     let op = parts.next();
@@ -760,6 +792,19 @@ mod tests {
         assert_eq!(find_cached_icon(&loaded, "https://youtube.com/").as_deref(), Some(icon.as_str()));
         assert!(find_cached_icon(&loaded, "https://music.youtube.com/").is_none());
         assert!(find_cached_icon(&loaded, "https://evil.example/").is_none());
+    }
+
+    #[test]
+    fn cycling_tabs_wraps_around_both_directions() {
+        assert_eq!(cycle_index(2, 3, 1), Some(0));
+        assert_eq!(cycle_index(0, 3, -1), Some(2));
+        assert_eq!(cycle_index(1, 3, 1), Some(2));
+        assert_eq!(cycle_index(1, 3, -1), Some(0));
+        assert_eq!(cycle_index(0, 1, 1), Some(0));
+        assert_eq!(cycle_index(0, 3, 3), Some(0));
+        assert_eq!(cycle_index(0, 3, -4), Some(2));
+        assert_eq!(cycle_index(0, 0, 1), None);
+        assert_eq!(cycle_index(5, 3, 1), None);
     }
 
     #[test]
