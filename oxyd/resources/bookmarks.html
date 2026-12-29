@@ -84,17 +84,20 @@
     for (let i = 0; i < bookmarks.length; i++) {
       const [title, url, favicon, folder] = bookmarks[i];
       if (folder) {
-        if (seenFolders.has(folder)) continue;
-        seenFolders.add(folder);
+        // Verschachtelte Ordner-Pfade ("Arbeit/Projekte") gruppieren in der
+        // Leiste nach der obersten Ebene; tiefere Ebenen leben im Ordnermenü.
+        const top = folder.split('/')[0];
+        if (seenFolders.has(top)) continue;
+        seenFolders.add(top);
         const btn = document.createElement('button');
         btn.type = 'button';
         btn.className = 'folder';
-        btn.dataset.folder = folder;
+        btn.dataset.folder = top;
         btn.title = folder;
         btn.innerHTML = folderIcon;
         const label = document.createElement('span');
         label.className = 'title';
-        label.textContent = folder;
+        label.textContent = top;
         btn.append(label);
         bar.append(btn);
         continue;

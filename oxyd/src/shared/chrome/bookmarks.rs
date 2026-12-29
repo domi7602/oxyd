@@ -96,20 +96,66 @@ fn is_reserved_folder_name(name: &str) -> bool {
     name == "__new__"
 }
 
+/// Ordner sind Schraegstrich-Pfade ("Arbeit/Projekte"). Die Leiste zeigt die
+/// oberste Ebene, Ordnermenues verschachteln die tieferen Ebenen. Tiefe und
+/// Segmentlaenge sind begrenzt; bestehende flache Namen bleiben gueltig.
+const FOLDER_MAX_SEGMENTS: usize = 6;
+const FOLDER_SEGMENT_MAX_CHARS: usize = 64;
+
+/// Normalisiert einen Ordner-Pfad: trimmt, laesst leere Segmente und doppelte
+/// Schraegstriche weg, begrenzt Segmentlaenge und Tiefe. `None` = ungueltig
+/// (leer, Steuerzeichen oder reserviertes Segment).
+fn normalize_folder_path(raw: &str) -> Option<String> {
+    let mut segments: Vec<String> = raw
+        .split('/')
+        .map(str::trim)
+        .filter(|segment| !segment.is_empty())
+        .map(|segment| segment.chars().take(FOLDER_SEGMENT_MAX_CHARS).collect())
+        .collect();
+    if segments.is_empty() {
+        return None;
+    }
+    if segments.len() > FOLDER_MAX_SEGMENTS {
+        // Zu tiefe Import-Stapel behalten die innersten Ebenen.
+        let skip = segments.len() - FOLDER_MAX_SEGMENTS;
+        segments.drain(..skip);
+    }
+    if segments
+        .iter()
+        .any(|segment| segment.chars().any(char::is_control) || is_reserved_folder_name(segment))
+    {
+        return None;
+    }
+    Some(segments.join("/"))
+}
+
+/// `path` liegt exakt in `prefix` oder ist ein Unterordner davon – ohne
+/// Teiltreffer wie "Ar" fuer "Arbeit".
+fn folder_in(path: &str, prefix: &str) -> bool {
+    path == prefix || path.strip_prefix(prefix).is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Naechstes Ordner-Segment von `path` unter dem Ordner `parent`
+/// ("Projekte" fuer "Arbeit/Projekte" unter "Arbeit").
+fn folder_child_segment<'a>(path: &'a str, parent: &str) -> Option<&'a str> {
+    path.strip_prefix(parent)?
+        .strip_prefix('/')?
+        .split('/')
+        .next()
+        .filter(|segment| !segment.is_empty())
+}
+
 pub(super) fn set_folder(url: &str, folder: &str) {
     if !super::pages::persistent() {
         return;
     }
-    let trimmed = folder.trim();
-    if is_reserved_folder_name(trimmed) {
-        return;
-    }
+    let normalized = normalize_folder_path(folder);
     if let Err(e) = mutate_folders(|map| {
-        if trimmed.is_empty() {
-            map.remove(url).is_some()
-        } else {
-            let value: String = trimmed.chars().take(64).collect();
-            map.insert(url.to_owned(), value.clone()).as_deref() != Some(value.as_str())
+        match &normalized {
+            Some(path) => {
+                map.insert(url.to_owned(), path.clone()).as_deref() != Some(path.as_str())
+            }
+            None => map.remove(url).is_some(),
         }
     }) {
         eprintln!("Oxyd: Lesezeichen-Ordner: {e}");
@@ -135,8 +181,7 @@ fn existing_folders_for(
     let mut names: Vec<String> = entries
         .iter()
         .filter_map(|(_, url)| folders.get(url))
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty() && !is_reserved_folder_name(name))
+        .filter_map(|name| normalize_folder_path(name))
         .collect();
     names.sort_unstable();
     names.dedup();
@@ -156,29 +201,46 @@ fn resolve_submitted_folder(fields: &HashMap<String, String>) -> String {
         raw_folder.trim()
     };
     if chosen == "__new__" {
-        String::new()
-    } else {
-        chosen.chars().take(64).collect()
+        return String::new();
     }
+    normalize_folder_path(chosen).unwrap_or_default()
 }
 
+/// Benennt einen Ordner-Pfad um und zieht den kompletten Teilbaum mit
+/// ("Arbeit" -> "Beruf" verschiebt auch "Arbeit/Projekte/...").
 fn rename_folder_entries(
     map: &mut HashMap<String, String>,
-    old_name: &str,
-    new_name: &str,
+    old_path: &str,
+    new_path: &str,
 ) -> bool {
-    let trimmed: String = new_name.trim().chars().take(64).collect();
-    if trimmed.is_empty() || trimmed == "__new__" || trimmed == old_name {
+    let Some(old_path) = normalize_folder_path(old_path) else {
+        return false;
+    };
+    let Some(new_path) = normalize_folder_path(new_path) else {
+        return false;
+    };
+    if new_path == old_path {
         return false;
     }
     let mut changed = false;
     for value in map.values_mut() {
-        if value == old_name {
-            value.clone_from(&trimmed);
+        if folder_in(value, &old_path) {
+            *value = format!("{new_path}{}", &value[old_path.len()..]);
             changed = true;
         }
     }
     changed
+}
+
+/// Hebt die Ordnerzuordnung eines kompletten Teilbaums auf; die Lesezeichen
+/// selbst bleiben erhalten.
+fn remove_folder_entries(map: &mut HashMap<String, String>, path: &str) -> bool {
+    let Some(path) = normalize_folder_path(path) else {
+        return false;
+    };
+    let before = map.len();
+    map.retain(|_, value| !folder_in(value, &path));
+    before != map.len()
 }
 
 fn apply_bookmark_edit(
@@ -273,6 +335,43 @@ fn unescape_html(s: &str) -> String {
         .replace("&amp;", "&")
 }
 
+/// Verschachtelter Export-Baum: Ordner-Pfade werden zu ineinanderliegenden
+/// `<DL>`-Bloecken, Unterordner alphabetisch sortiert.
+#[derive(Default)]
+struct ExportNode<'a> {
+    bookmarks: Vec<&'a (String, String)>,
+    children: std::collections::BTreeMap<String, ExportNode<'a>>,
+}
+
+impl<'a> ExportNode<'a> {
+    fn insert(&mut self, path: &str, item: &'a (String, String)) {
+        let mut node = self;
+        for segment in path.split('/').filter(|segment| !segment.is_empty()) {
+            node = node.children.entry(segment.to_owned()).or_default();
+        }
+        node.bookmarks.push(item);
+    }
+
+    fn write(&self, out: &mut String, depth: usize) {
+        let pad = "    ".repeat(depth);
+        for (title, url) in &self.bookmarks {
+            out.push_str(&format!(
+                "{pad}<DT><A HREF=\"{}\">{}</A>\n",
+                escape_html(url),
+                escape_html(title)
+            ));
+        }
+        for (segment, child) in &self.children {
+            out.push_str(&format!(
+                "{pad}<DT><H3>{}</H3>\n{pad}<DL><p>\n",
+                escape_html(segment)
+            ));
+            child.write(out, depth + 1);
+            out.push_str(&format!("{pad}</DL><p>\n"));
+        }
+    }
+}
+
 pub(super) fn export_netscape_html(
     items: &[(String, String)],
     folders: &HashMap<String, String>,
@@ -283,39 +382,14 @@ pub(super) fn export_netscape_html(
          <META HTTP-EQUIV=\"Content-Type\" CONTENT=\"text/html; charset=UTF-8\">\n\
          <TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n",
     );
-    let mut grouped: std::collections::BTreeMap<String, Vec<&(String, String)>> =
-        std::collections::BTreeMap::new();
-    let mut root = Vec::new();
+    let mut root = ExportNode::default();
     for item in items {
-        if let Some(folder) = folders.get(&item.1)
-            && !folder.is_empty()
-        {
-            grouped.entry(folder.clone()).or_default().push(item);
-        } else {
-            root.push(item);
+        match folders.get(&item.1).and_then(|name| normalize_folder_path(name)) {
+            Some(path) => root.insert(&path, item),
+            None => root.bookmarks.push(item),
         }
     }
-    for (title, url) in root {
-        out.push_str(&format!(
-            "    <DT><A HREF=\"{}\">{}</A>\n",
-            escape_html(url),
-            escape_html(title)
-        ));
-    }
-    for (folder, members) in grouped {
-        out.push_str(&format!(
-            "    <DT><H3>{}</H3>\n    <DL><p>\n",
-            escape_html(&folder)
-        ));
-        for (title, url) in members {
-            out.push_str(&format!(
-                "        <DT><A HREF=\"{}\">{}</A>\n",
-                escape_html(url),
-                escape_html(title)
-            ));
-        }
-        out.push_str("    </DL><p>\n");
-    }
+    root.write(&mut out, 1);
     out.push_str("</DL><p>\n");
     out
 }
@@ -405,7 +479,9 @@ pub(super) fn parse_netscape_html(html: &str) -> Vec<(String, String, Option<Str
                 .unwrap_or_default();
             if allowed(&url) {
                 let title = if title.is_empty() { url.clone() } else { title };
-                let folder = folder_stack.last().cloned();
+                // Der komplette <H3>-Stapel wird als Pfad uebernommen, damit
+                // Chrome-Exporte ihre Verschachtelung behalten.
+                let folder = (!folder_stack.is_empty()).then(|| folder_stack.join("/"));
                 out.push((title, url, folder));
             }
         }
@@ -465,8 +541,8 @@ wrap_task! {
                     if !entries.iter().any(|(_, existing)| existing == &url) {
                         entries.push((title, url.clone()));
                     }
-                    if let Some(name) = folder {
-                        folders_to_set.push((url, name));
+                    if let Some(path) = folder.as_deref().and_then(normalize_folder_path) {
+                        folders_to_set.push((url, path));
                     }
                 }
             });
@@ -882,6 +958,8 @@ fn complete_dropped_url(dropped: &str, current: &str) -> String {
 #[derive(Clone, Debug)]
 enum BookmarkAction {
     Open(usize),
+    OpenUrl(String),
+    NewTabUrl(String),
     New(usize),
     Context { index: usize, x: i32, y: i32 },
     Folder { name: String, x: i32, y: i32 },
@@ -941,6 +1019,10 @@ fn handle_action(window_id: i32, action: &BookmarkAction) {
                 open(&url);
             }
         }
+        // Menueeinträge arbeiten mit der URL statt mit dem Listenindex, damit
+        // ein kurz offen stehendes Menue keine verschobenen Indizes trifft.
+        BookmarkAction::OpenUrl(url) => open(url),
+        BookmarkAction::NewTabUrl(url) => super::new_tab(url),
         BookmarkAction::New(index) => {
             if let Some((_, url)) = entry(*index) {
                 super::new_tab(&url);
@@ -1054,7 +1136,10 @@ fn open_bookmark_editor(window_id: i32, original_url: &str, anchor: Anchor, head
     } else {
         HashMap::new()
     };
-    let current_folder = folder_map.get(&url).cloned().unwrap_or_default();
+    let current_folder = folder_map
+        .get(&url)
+        .and_then(|name| normalize_folder_path(name))
+        .unwrap_or_default();
     let folders = existing_folders_for(&all_entries, &folder_map);
     let initial_url = url.clone();
 
@@ -1210,6 +1295,159 @@ fn copy_url(window_id: i32, index: usize) {
     });
 }
 
+/// Reiner Bauplan eines Ordnermenues: direkte Eintraege in Listenreihenfolge,
+/// Unterordner alphabetisch sortiert. Ohne CEF-Abhaengigkeit, damit
+/// Verschachtelung und Reihenfolge per Unit-Test pruefbar sind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FolderMenuPlan {
+    path: String,
+    items: Vec<(String, String)>,
+    children: Vec<FolderMenuPlan>,
+}
+
+impl FolderMenuPlan {
+    /// Label des Ordners selbst: letztes Pfadsegment.
+    fn label(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or(&self.path)
+    }
+
+    /// Alle URLs des Teilbaums in Menuefolge (Eintraege vor Unterordnern) –
+    /// die Reihenfolge fuer "Alle in Tabs oeffnen".
+    fn open_all_urls(&self) -> Vec<String> {
+        let mut urls: Vec<String> = self.items.iter().map(|(_, url)| url.clone()).collect();
+        for child in &self.children {
+            urls.extend(child.open_all_urls());
+        }
+        urls
+    }
+
+    fn is_empty(&self) -> bool {
+        self.items.is_empty() && self.children.is_empty()
+    }
+}
+
+fn plan_folder_menu(
+    entries: &[(String, String)],
+    folders: &HashMap<String, String>,
+    path: &str,
+) -> Option<FolderMenuPlan> {
+    let path = normalize_folder_path(path)?;
+    let folder_of =
+        |url: &str| folders.get(url).and_then(|name| normalize_folder_path(name));
+    let mut segments: Vec<String> = entries
+        .iter()
+        .filter_map(|(_, url)| folder_of(url))
+        .filter_map(|folder| folder_child_segment(&folder, &path).map(str::to_owned))
+        .collect();
+    segments.sort_unstable();
+    segments.dedup();
+    let items: Vec<(String, String)> = entries
+        .iter()
+        .filter(|(_, url)| folder_of(url).is_some_and(|folder| folder == path))
+        .map(|(title, url)| {
+            (
+                if title.trim().is_empty() {
+                    url.chars().take(60).collect()
+                } else {
+                    title.chars().take(60).collect()
+                },
+                url.clone(),
+            )
+        })
+        .collect();
+    let mut plan = FolderMenuPlan {
+        path: path.clone(),
+        items,
+        children: Vec::new(),
+    };
+    for segment in segments {
+        if let Some(child) = plan_folder_menu(entries, folders, &format!("{path}/{segment}")) {
+            plan.children.push(child);
+        }
+    }
+    (!plan.is_empty()).then_some(plan)
+}
+
+/// Ein Menueeintrag in Bau-Reihenfolge; `SubMenu` enthaelt seine Kinder.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum MenuEntry {
+    Item(i32, String),
+    Separator,
+    SubMenu(i32, String, Vec<MenuEntry>),
+}
+
+/// Befehls-Zuordnung eines kompletten Ordnermenues (inkl. Untermenues) fuer
+/// den MenuModelDelegate. IDs werden fortlaufend vergeben und in derselben
+/// Reihenfolge beim Model-Bau wieder verwendet.
+#[derive(Default)]
+struct FolderMenuSpec {
+    items: Vec<(i32, String)>,
+    open_all: Vec<(i32, Vec<String>)>,
+    rename: Vec<(i32, String)>,
+    remove: Vec<(i32, String)>,
+}
+
+/// Ordnet einem Ordnermenue Eintraege und IDs zu: "Alle in Tabs oeffnen",
+/// direkte Eintraege, Unterordner als Untermenues, Umbenennen und Aufheben.
+fn folder_menu_entries(
+    plan: &FolderMenuPlan,
+    next_id: &mut i32,
+    spec: &mut FolderMenuSpec,
+) -> Vec<MenuEntry> {
+    let mut out = Vec::new();
+    *next_id += 1;
+    let open_id = *next_id;
+    spec.open_all.push((open_id, plan.open_all_urls()));
+    out.push(MenuEntry::Item(open_id, "Alle in Tabs öffnen".into()));
+    out.push(MenuEntry::Separator);
+    for (label, url) in &plan.items {
+        *next_id += 1;
+        spec.items.push((*next_id, url.clone()));
+        out.push(MenuEntry::Item(*next_id, label.clone()));
+    }
+    for child in &plan.children {
+        *next_id += 1;
+        let header_id = *next_id;
+        let children = folder_menu_entries(child, next_id, spec);
+        out.push(MenuEntry::SubMenu(
+            header_id,
+            child.label().to_owned(),
+            children,
+        ));
+    }
+    out.push(MenuEntry::Separator);
+    *next_id += 1;
+    spec.rename.push((*next_id, plan.path.clone()));
+    out.push(MenuEntry::Item(*next_id, "Ordner umbenennen…".into()));
+    *next_id += 1;
+    spec.remove.push((*next_id, plan.path.clone()));
+    out.push(MenuEntry::Item(*next_id, "Ordner aufheben".into()));
+    out
+}
+
+/// Uebertraegt die Bau-Liste in CEF-Menues (rekursiv fuer Untermenues).
+fn add_menu_entries(model: &mut MenuModel, entries: &[MenuEntry]) {
+    for entry in entries {
+        match entry {
+            MenuEntry::Item(id, label) => {
+                model.add_item(*id, Some(&CefString::from(label.as_str())));
+            }
+            MenuEntry::Separator => {
+                model.add_separator();
+            }
+            MenuEntry::SubMenu(id, label, children) => {
+                if let Some(mut sub) = model.add_sub_menu(*id, Some(&CefString::from(label.as_str())))
+                {
+                    add_menu_entries(&mut sub, children);
+                    for (kind, color) in theme::menu_colors() {
+                        sub.set_color_at(-1, kind, color);
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn show_folder_menu(window_id: i32, folder_name: &str, x: i32, y: i32) {
     if !super::pages::persistent() {
         return;
@@ -1223,42 +1461,24 @@ fn show_folder_menu(window_id: i32, folder_name: &str, x: i32, y: i32) {
         let Some(window) = active().and_then(|view| view.window()) else {
             return;
         };
+        let entries = entries();
         let folders = load_folders();
-        let members: Vec<(usize, String, String)> = UI
-            .with_borrow(|ui| {
-                let ui = ui.as_ref()?;
-                Some(
-                    ui.bookmarks
-                        .entries
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, (_, url))| {
-                            folders.get(url).map(String::as_str) == Some(folder_name)
-                        })
-                        .map(|(i, (title, url))| (i, title.clone(), url.clone()))
-                        .collect(),
-                )
-            })
-            .unwrap_or_default();
-        if members.is_empty() {
+        let Some(plan) = plan_folder_menu(&entries, &folders, folder_name) else {
             return;
-        }
-        let rename_id = (members.len() + 1) as i32;
+        };
+        let mut spec = FolderMenuSpec::default();
+        let mut next_id = 0;
+        let menu = folder_menu_entries(&plan, &mut next_id, &mut spec);
         let Some(mut model) = menu_model_create(Some(&mut FolderMenuActions::new(
             window_id,
-            folder_name.to_owned(),
-            members.iter().map(|(i, _, _)| *i).collect(),
-            rename_id,
+            spec.items,
+            spec.open_all,
+            spec.rename,
+            spec.remove,
         ))) else {
             return;
         };
-        for (pos, (_, title, url)) in members.iter().enumerate() {
-            let label = if title.is_empty() { url } else { title };
-            let short: String = label.chars().take(60).collect();
-            model.add_item((pos + 1) as i32, Some(&CefString::from(short.as_str())));
-        }
-        model.add_separator();
-        model.add_item(rename_id, Some(&CefString::from("Ordner umbenennen…")));
+        add_menu_entries(&mut model, &menu);
         for (kind, color) in theme::menu_colors() {
             model.set_color_at(-1, kind, color);
         }
@@ -1273,26 +1493,99 @@ fn show_folder_menu(window_id: i32, folder_name: &str, x: i32, y: i32) {
     });
 }
 
+/// Hebt einen Ordner-Teilbaum auf (Lesezeichen bleiben) und bestaetigt per Toast.
+fn remove_folder(window_id: i32, path: &str) {
+    match mutate_folders(|map| remove_folder_entries(map, path)) {
+        Ok(true) => {
+            refresh_all_bars();
+            super::in_window(window_id, || {
+                super::dialogs::show_toast(
+                    "check",
+                    "Ordner aufgehoben",
+                    "Die Lesezeichen bleiben erhalten.",
+                    None,
+                    4000,
+                    None,
+                );
+            });
+        }
+        Ok(false) => {}
+        Err(e) => eprintln!("Oxyd: Lesezeichen-Ordner: {e}"),
+    }
+}
+
+wrap_task! {
+    struct FolderOpenAllTask { window_id: i32, urls: Vec<String>, }
+    impl Task {
+        fn execute(&self) {
+            super::in_window(self.window_id, || {
+                for url in &self.urls {
+                    super::open_background_tab(url);
+                }
+            });
+        }
+    }
+}
+
 wrap_menu_model_delegate! {
     struct FolderMenuActions {
         window_id: i32,
-        folder_name: String,
-        indices: Vec<usize>,
-        rename_id: i32,
+        items: Vec<(i32, String)>,
+        open_all: Vec<(i32, Vec<String>)>,
+        rename: Vec<(i32, String)>,
+        remove: Vec<(i32, String)>,
     }
     impl MenuModelDelegate {
-        fn execute_command(&self, _model: Option<&mut MenuModel>, id: i32, _flags: EventFlags) {
-            if id == self.rename_id {
-                super::in_window(self.window_id, || {
-                    prompt_rename_folder(self.window_id, self.folder_name.clone());
+        fn execute_command(&self, _model: Option<&mut MenuModel>, id: i32, flags: EventFlags) {
+            // CEF liefert die Flags als Newtype; Mitteltaste = Bit 5 (32).
+            const EVENTFLAG_MIDDLE_MOUSE_BUTTON: i32 = 32;
+            let middle_click = flags.as_ref().0 & EVENTFLAG_MIDDLE_MOUSE_BUTTON != 0;
+            if let Some((_, url)) = self.items.iter().find(|(command, _)| *command == id) {
+                let action = if middle_click {
+                    BookmarkAction::NewTabUrl(url.clone())
+                } else {
+                    BookmarkAction::OpenUrl(url.clone())
+                };
+                post_action(self.window_id, action);
+                return;
+            }
+            if let Some((_, urls)) = self.open_all.iter().find(|(command, _)| *command == id) {
+                // Tabs erst nach dem C++-Menuestack anlegen.
+                let mut task = FolderOpenAllTask::new(self.window_id, urls.clone());
+                if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                    super::in_window(self.window_id, || {
+                        for url in urls {
+                            super::open_background_tab(url);
+                        }
+                    });
+                }
+                return;
+            }
+            if let Some((_, path)) = self.rename.iter().find(|(command, _)| *command == id) {
+                let path = path.clone();
+                let window_id = self.window_id;
+                super::in_window(window_id, || {
+                    prompt_rename_folder(window_id, path);
                 });
                 return;
             }
-            if let Ok(pos) = usize::try_from(id - 1)
-                && let Some(&index) = self.indices.get(pos)
-            {
-                post_action(self.window_id, BookmarkAction::Open(index));
+            if let Some((_, path)) = self.remove.iter().find(|(command, _)| *command == id) {
+                let mut task = FolderRemoveTask::new(self.window_id, path.clone());
+                if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                    remove_folder(self.window_id, path);
+                }
             }
+        }
+    }
+}
+
+wrap_task! {
+    struct FolderRemoveTask { window_id: i32, path: String, }
+    impl Task {
+        fn execute(&self) {
+            super::in_window(self.window_id, || {
+                remove_folder(self.window_id, &self.path);
+            });
         }
     }
 }
@@ -1658,5 +1951,215 @@ mod tests {
         assert!(is_reserved_folder_name("__new__"));
         assert!(!is_reserved_folder_name("Arbeit"));
         assert!(!is_reserved_folder_name(""));
+    }
+
+    #[test]
+    fn ordner_pfade_normalisieren_und_grenzen_einhalten() {
+        assert_eq!(normalize_folder_path("  Arbeit / Projekte  "), Some("Arbeit/Projekte".into()));
+        assert_eq!(normalize_folder_path("//Arbeit//Projekte/"), Some("Arbeit/Projekte".into()));
+        assert_eq!(normalize_folder_path("Arbeit"), Some("Arbeit".into()));
+        assert_eq!(normalize_folder_path("".trim()), None);
+        assert_eq!(normalize_folder_path(" / "), None);
+        assert_eq!(normalize_folder_path("__new__"), None);
+        assert_eq!(normalize_folder_path("Arbeit/__new__"), None);
+        assert_eq!(normalize_folder_path("Arbeit/Pro\u{7}jekt"), None);
+        // Flache Alt-Namen bleiben unveraendert gueltig.
+        assert_eq!(normalize_folder_path("News"), Some("News".into()));
+        // Zu tiefe Stapel behalten die innersten Ebenen.
+        let deep = "a/b/c/d/e/f/g/h";
+        assert_eq!(normalize_folder_path(deep).as_deref(), Some("c/d/e/f/g/h"));
+        // Segmente werden einzeln auf 64 Zeichen begrenzt.
+        let long = "x".repeat(80);
+        assert_eq!(normalize_folder_path(&long), Some(long[..64].to_owned()));
+    }
+
+    #[test]
+    fn ordner_rename_bewegt_ganzen_teilbaum_ohne_teiltreffer() {
+        let mut map = HashMap::new();
+        for (url, folder) in [
+            ("https://a.example/", "Arbeit"),
+            ("https://b.example/", "Arbeit/Projekte"),
+            ("https://c.example/", "Arbeit/Projekte/Tief"),
+            ("https://d.example/", "Arbeitsamt"),
+            ("https://e.example/", "Privat"),
+        ] {
+            map.insert(url.to_owned(), folder.to_owned());
+        }
+        assert!(rename_folder_entries(&mut map, "Arbeit", "Beruf"));
+        assert_eq!(map["https://a.example/"], "Beruf");
+        assert_eq!(map["https://b.example/"], "Beruf/Projekte");
+        assert_eq!(map["https://c.example/"], "Beruf/Projekte/Tief");
+        assert_eq!(map["https://d.example/"], "Arbeitsamt");
+        assert_eq!(map["https://e.example/"], "Privat");
+        // Teiltreffer ("Ar" trifft "Arbeitsamt" nicht) und Unterordner-Umbenennung.
+        assert!(!rename_folder_entries(&mut map, "Be", "X"));
+        assert!(rename_folder_entries(&mut map, "Beruf/Projekte", "Privat/Neu"));
+        assert_eq!(map["https://a.example/"], "Beruf");
+        assert_eq!(map["https://b.example/"], "Privat/Neu");
+        assert_eq!(map["https://c.example/"], "Privat/Neu/Tief");
+        // Ungueltige Ziele und Nichtaenderungen bleiben unbeanstandet.
+        assert!(!rename_folder_entries(&mut map, "Beruf", "  "));
+        assert!(!rename_folder_entries(&mut map, "Beruf", "Beruf"));
+        assert!(!rename_folder_entries(&mut map, "  ", "X"));
+    }
+
+    #[test]
+    fn ordner_entfernen_hebt_nur_den_teilbaum_auf() {
+        let mut map = HashMap::new();
+        for (url, folder) in [
+            ("https://a.example/", "Arbeit"),
+            ("https://b.example/", "Arbeit/Projekte"),
+            ("https://c.example/", "Arbeit/Projekte/Tief"),
+            ("https://d.example/", "Arbeitsamt"),
+        ] {
+            map.insert(url.to_owned(), folder.to_owned());
+        }
+        assert!(remove_folder_entries(&mut map, "Arbeit"));
+        assert!(!map.contains_key("https://a.example/"));
+        assert!(!map.contains_key("https://b.example/"));
+        assert!(!map.contains_key("https://c.example/"));
+        assert_eq!(map["https://d.example/"], "Arbeitsamt");
+        assert!(!remove_folder_entries(&mut map, "Arbeit"));
+        assert!(!remove_folder_entries(&mut map, "  "));
+    }
+
+    #[test]
+    fn ordnermenue_plant_verschachtelt_und_sammelt_alle_tabs() {
+        let entries = vec![
+            ("Erster".to_owned(), "https://e1.example/".to_owned()),
+            ("Zweiter".to_owned(), "https://e2.example/".to_owned()),
+            ("Dritter".to_owned(), "https://e3.example/".to_owned()),
+            ("Vierter".to_owned(), "https://e4.example/".to_owned()),
+            ("Privat".to_owned(), "https://e5.example/".to_owned()),
+            ("Ohne Ordner".to_owned(), "https://e6.example/".to_owned()),
+        ];
+        let mut folders = HashMap::new();
+        for (url, folder) in [
+            ("https://e1.example/", "Arbeit"),
+            ("https://e2.example/", "Arbeit/Projekte"),
+            ("https://e3.example/", "Arbeit/Projekte/Tief"),
+            ("https://e4.example/", "Arbeit"),
+            ("https://e5.example/", "Privat"),
+        ] {
+            folders.insert(url.to_owned(), folder.to_owned());
+        }
+
+        let plan = plan_folder_menu(&entries, &folders, "Arbeit").expect("Plan fuer Arbeit");
+        assert_eq!(plan.path, "Arbeit");
+        assert_eq!(plan.label(), "Arbeit");
+        assert_eq!(
+            plan.items,
+            vec![
+                ("Erster".to_owned(), "https://e1.example/".to_owned()),
+                ("Vierter".to_owned(), "https://e4.example/".to_owned()),
+            ]
+        );
+        assert_eq!(plan.children.len(), 1);
+        let projekte = &plan.children[0];
+        assert_eq!(projekte.path, "Arbeit/Projekte");
+        assert_eq!(projekte.label(), "Projekte");
+        assert_eq!(
+            projekte.items,
+            vec![("Zweiter".to_owned(), "https://e2.example/".to_owned())]
+        );
+        assert_eq!(projekte.children[0].path, "Arbeit/Projekte/Tief");
+        assert_eq!(projekte.children[0].label(), "Tief");
+        // Offnen-alle-Reihenfolge: Eintraege vor Unterordnern, rekursiv.
+        assert_eq!(
+            plan.open_all_urls(),
+            vec![
+                "https://e1.example/".to_owned(),
+                "https://e4.example/".to_owned(),
+                "https://e2.example/".to_owned(),
+                "https://e3.example/".to_owned(),
+            ]
+        );
+        assert_eq!(
+            plan_folder_menu(&entries, &folders, "Privat").unwrap().items.len(),
+            1
+        );
+        assert!(plan_folder_menu(&entries, &folders, "e6").is_none());
+        // Tief ist ein gueltiger Blatt-Ordner mit einem Eintrag.
+        let tief = plan_folder_menu(&entries, &folders, "Arbeit/Projekte/Tief").unwrap();
+        assert_eq!(tief.items.len(), 1);
+        assert!(tief.children.is_empty());
+
+        // Bau-Liste und Spec: IDs fortlaufend ueber alle Ebenen,
+        // Rename/Remove je Ebene, "Alle in Tabs oeffnen" je Ebene.
+        let mut spec = FolderMenuSpec::default();
+        let mut next_id = 0;
+        let menu = folder_menu_entries(&plan, &mut next_id, &mut spec);
+        // Arbeit: 1 offen + 2 Eintraege + 1 Untermenuekopf + 2 Verwaltung = 6;
+        // Projekte: 1+1+1+2 = 5; Tief: 1+1+2 = 4; zusammen 15 IDs.
+        assert_eq!(next_id, 15);
+        assert_eq!(spec.items.len(), 4);
+        assert_eq!(spec.open_all.len(), 3);
+        assert_eq!(spec.rename.len(), 3);
+        assert_eq!(spec.remove.len(), 3);
+        // Reihenfolge der Verwaltungsbefehle folgt der Rekursion (tief zuerst).
+        assert_eq!(spec.rename[0].1, "Arbeit/Projekte/Tief");
+        assert_eq!(spec.rename[1].1, "Arbeit/Projekte");
+        assert_eq!(spec.rename[2].1, "Arbeit");
+        assert_eq!(spec.remove[2].1, "Arbeit");
+        assert_eq!(spec.open_all[0].1.len(), 4);
+        assert_eq!(spec.open_all[1].1.len(), 2);
+        assert_eq!(spec.open_all[2].1.len(), 1);
+        // Struktur: Kopf-Item, Separator, 2 Eintraege, Untermenue, Separator, Verwaltung.
+        assert!(matches!(&menu[0], MenuEntry::Item(_, label) if label == "Alle in Tabs öffnen"));
+        assert_eq!(menu[1], MenuEntry::Separator);
+        assert!(matches!(&menu[2], MenuEntry::Item(_, label) if label == "Erster"));
+        assert!(matches!(&menu[4], MenuEntry::SubMenu(_, label, _) if label == "Projekte"));
+        assert!(matches!(&menu[6], MenuEntry::Item(_, label) if label == "Ordner umbenennen…"));
+        assert!(matches!(&menu[7], MenuEntry::Item(_, label) if label == "Ordner aufheben"));
+    }
+
+    #[test]
+    fn export_import_erhalten_ordnerpfade() {
+        let items = vec![
+            ("Wurzel".to_owned(), "https://root.example/".to_owned()),
+            ("Direkt".to_owned(), "https://a.example/".to_owned()),
+            ("Projekt".to_owned(), "https://b.example/".to_owned()),
+            ("Tief".to_owned(), "https://c.example/".to_owned()),
+        ];
+        let mut folders = HashMap::new();
+        folders.insert("https://a.example/".to_owned(), "Arbeit".to_owned());
+        folders.insert("https://b.example/".to_owned(), "Arbeit/Projekte".to_owned());
+        folders.insert("https://c.example/".to_owned(), "Arbeit/Projekte/Tief".to_owned());
+
+        let html = export_netscape_html(&items, &folders);
+        assert!(html.contains("<DT><H3>Arbeit</H3>"));
+        assert!(html.contains("<DT><H3>Projekte</H3>"));
+        assert!(html.matches("<DL><p>").count() == 4); // Wurzel + 3 Ebenen
+
+        // Round-Trip: Import aus dem Export liefert dieselben Pfade zurueck.
+        let parsed = parse_netscape_html(&html);
+        let folder_of = |url: &str| {
+            parsed
+                .iter()
+                .find(|(_, candidate, _)| candidate == url)
+                .and_then(|(_, _, folder)| folder.clone())
+        };
+        assert_eq!(folder_of("https://a.example/").as_deref(), Some("Arbeit"));
+        assert_eq!(
+            folder_of("https://b.example/").as_deref(),
+            Some("Arbeit/Projekte")
+        );
+        assert_eq!(
+            folder_of("https://c.example/").as_deref(),
+            Some("Arbeit/Projekte/Tief")
+        );
+        assert_eq!(folder_of("https://root.example/"), None);
+
+        // Chrome-artiger Import mit Verschachtelung und Kommentaren.
+        let chrome = "<!DOCTYPE NETSCAPE-Bookmark-file-1><DL><p>\
+            <DT><H3>Lesezeichenleiste</H3><DL><p>\
+            <DT><H3>Arbeit</H3><DL><p>\
+            <DT><A HREF=\"https://x.example/\">X</A>\
+            </DL><p>\
+            </DL><p>\
+            </DL><p></DL><p>";
+        let parsed = parse_netscape_html(chrome);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].2.as_deref(), Some("Lesezeichenleiste/Arbeit"));
     }
 }

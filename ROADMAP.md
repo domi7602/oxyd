@@ -16,9 +16,10 @@ sicherer.
 
 - Eigene Views-Oberfläche mit Tab-Leiste (Favicons, Ladebalken, Umsortieren,
   Mausrad-Tabwechsel, Rechtsklick-Kontextmenü), Tab-Umschalter, Lesezeichenleiste
-  mit Kontextmenü, Omnibox mit Vorschlägen (Favicons/Kategorie-Icons,
-  Frecency-Ranking, Fuzzy-Matching, Verlaufseinträge direkt entfernbar),
-  Sitzungswiederherstellung und Arbeitsbereichen.
+  mit Kontextmenü und verschachtelten Ordner-Pfaden (Untermenüs, „Alle in Tabs
+  öffnen“, Aufheben; Import/Export erhalten die Verschachtelung), Omnibox mit
+  Vorschlägen (Favicons/Kategorie-Icons, Frecency-Ranking, Fuzzy-Matching,
+  Verlaufseinträge direkt entfernbar), Sitzungswiederherstellung und Arbeitsbereichen.
 - Integrierter Editor für `.md`/`.txt` mit Vorschau, atomarem Speichern und
   Konfliktschutz; Recherche-Seite `oxyd://research` und CLI `evidence`/`results`.
 - Eingebauter Werbeblocker (`adblock-rust`) im Browserprozess mit Shield und

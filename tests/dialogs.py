@@ -54,6 +54,9 @@ A) Echtes sichtbares Fenster (RuntimeStyle::ALLOY, moderne Oxyd-Dialoge via CDP 
       Eingaben zeigen einen sichtbaren Hinweis und sperren die Buttons nicht. Ein auf einem
       Hintergrund-Tab verborgener Modal wird bei Fenster-WM_CLOSE wieder sichtbar gemacht,
       haelt den Close und beendet nach OK ohne Taskkill.
+  13. In einer eigenen Session (Ordner-Pfade, ohne SendInput): Die Lesezeichenleiste
+      gruppiert verschachtelte Ordner-Pfade ("Arbeit/Projekte/Tief") nach der obersten
+      Ebene; Ordner-freie Lesezeichen bleiben direkte Eintraege.
 B) Headless-Modus (oxyd-cli up):
    - alert()/confirm() haengen nicht (confirm -> false), beforeunload blockiert `goto`
      nicht (Ziel-URL wird erreicht) und Berechtigungen antworten sofort mit "denied".
@@ -1543,6 +1546,67 @@ def phase_modal_queue_and_tab_visibility(tmp: Path) -> None:
     )
 
 
+def phase_bookmark_folders(tmp: Path) -> None:
+    """Lesezeichen-Ordner als Pfade: Leiste gruppiert nach oberster Ebene (CDP, kein SendInput)."""
+    site = SiteServer(('127.0.0.1', 0), Handler)
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    base = f'http://127.0.0.1:{site.server_port}'
+    env = prepare_env(tmp / 'bookmark-folders-env')
+    env['OXYD_PROFILE'] = 'foldertest'
+    profile_dir = Path(env['APPDATA']) / 'Oxyd'
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    # Vorbelegen: verschachtelte und flache Ordner-Pfade plus ein Ordner-freies Lesezeichen.
+    (profile_dir / 'foldertest.bookmarks.json').write_text(json.dumps([
+        ['Projekt-Link', f'{base}/b'],
+        ['Direkt in Arbeit', f'{base}/a'],
+        ['Tief verschachtelt', f'{base}/c'],
+        ['Privat', f'{base}/d'],
+        ['Ohne Ordner', f'{base}/e'],
+    ]), encoding='utf-8')
+    (profile_dir / 'foldertest.bookmark-folders.json').write_text(json.dumps({
+        f'{base}/b': 'Arbeit/Projekte',
+        f'{base}/a': 'Arbeit',
+        f'{base}/c': 'Arbeit/Projekte/Tief',
+        f'{base}/d': 'Privat',
+    }), encoding='utf-8')
+    started_after = time.time()
+    b = d.Browser(env, 'bookmark-folders')
+    try:
+        b.wait_ready()
+        bar = d.wait_until('Lesezeichenleiste', lambda: bookmarks_bar_target(b.port))
+        ws = bar['webSocketDebuggerUrl']
+        folders = d.wait_until('Ordner-Buttons nach oberster Ebene gruppiert', lambda: (
+            d.cdp_eval(ws, """(() => {
+                const buttons = [...document.querySelectorAll('#bar .folder')];
+                if (!buttons.length) return null;
+                return JSON.stringify(buttons.map(btn => ({
+                    label: btn.querySelector('.title').textContent,
+                    folder: btn.dataset.folder,
+                    title: btn.title,
+                })));
+            })()""") or None))
+        entries = json.loads(folders)
+        assert [e['label'] for e in entries] == ['Arbeit', 'Privat'], (
+            f'Ordner-Gruppierung falsch: {entries}'
+        )
+        assert entries[0]['folder'] == 'Arbeit', entries
+        # Tooltip des ersten "Arbeit"-Eintrags zeigt dessen vollen Pfad.
+        assert entries[0]['title'] == 'Arbeit/Projekte', entries
+        assert entries[1]['folder'] == 'Privat' and entries[1]['title'] == 'Privat', entries
+        loose = d.cdp_eval(
+            ws,
+            "JSON.stringify([...document.querySelectorAll('#bar .bookmark .title')].map(el => el.textContent))",
+        )
+        assert json.loads(loose) == ['Ohne Ordner'], f'Ordner-freie Lesezeichen falsch: {loose}'
+        print('OK: Lesezeichenleiste gruppiert Ordner-Pfade nach oberster Ebene', flush=True)
+    finally:
+        b.close_clean()
+        site.shutdown()
+        site.server_close()
+    leftovers = d.leftover_test_processes(BUNDLE / 'oxyd.exe', started_after)
+    assert not leftovers, f'Restprozesse nach Ordner-Gruppierungstest: {leftovers}'
+
+
 def phase_headless() -> None:
     with tempfile.TemporaryDirectory(prefix='oxyd-headless-dialogs-', ignore_cleanup_errors=True) as tmp_s:
         tmp = Path(tmp_s)
@@ -1608,6 +1672,7 @@ def main() -> int:
         phase_window(tmp)
         phase_dialog_lifecycle(tmp)
         phase_modal_queue_and_tab_visibility(tmp)
+        phase_bookmark_folders(tmp)
     phase_headless()
     print('\nALLE DIALOG- UND ALLTAGS-TESTS GRUEN (offline)')
     return 0

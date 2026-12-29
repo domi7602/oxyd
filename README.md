@@ -529,7 +529,11 @@ Kontrollbild aber lädt und `.ad-slot` per CSS ausgeblendet wird.
 Ein normaler Start von `oxyd.exe` öffnet die eigene Views-Oberfläche mit
 Adressleiste (Verlauf, Lesezeichen, offene Tabs und „Zum Tab wechseln“),
 Tab-Leiste mit Favicons/Ladebalken/Mittelklick/Umsortieren/Mausrad-Tabwechsel, Tab-Umschalter,
-Schloss-Symbol, Werbeblocker-Shield und Lesezeichenleiste. Neue Tabs zeigen
+Schloss-Symbol, Werbeblocker-Shield und Lesezeichenleiste mit Kontextmenü und
+verschachtelten Ordner-Pfaden (Ordner wie „Arbeit/Projekte“ gruppieren in der Leiste
+nach der obersten Ebene, das Ordnermenü zeigt Unterordner als Untermenüs sowie
+„Alle in Tabs öffnen“, „Umbenennen…“ und „Aufheben“; der HTML-Import aus Chrome
+behält die Verschachtelung, der Export schreibt sie verschachtelt). Neue Tabs zeigen
 `oxyd://home` mit Tageszeit-Panorama, Schnellzugriffen und zuletzt geschlossenen
 Tabs; `oxyd://settings` bündelt Suchmaschine, Akzent, Tageszeit-Szene,
 Cookie-Optionen und leere Startseite.
