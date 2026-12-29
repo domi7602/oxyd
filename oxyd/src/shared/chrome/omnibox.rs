@@ -44,14 +44,24 @@ pub(super) struct Suggestion {
     subtitle: String,
     url: String,
     kind: Kind,
+    frecency: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Visit {
     title: String,
     url: String,
     last_visit: u64,
+    visits: u64,
 }
+
+const MINUTE: u64 = 60;
+const HOUR: u64 = 60 * MINUTE;
+const DAY: u64 = 24 * HOUR;
+/// Ein Seitenaufruf loest ueber Adress-, Titel- und Weiterleitungsereignisse
+/// mehrere `record`-Aufrufe aus. Als neuer Besuch zaehlt er erst nach dieser
+/// Pause, damit die Frecency pro Aufruf und nicht pro Ereignis steigt.
+const VISIT_DEDUP_SECS: u64 = 30;
 
 fn history_path() -> Option<PathBuf> {
     if super::super::session::private() {
@@ -62,14 +72,9 @@ fn history_path() -> Option<PathBuf> {
     Some(dir.join(format!("{profile}.history.json")))
 }
 
-fn load_history() -> Vec<Visit> {
-    let Some(path) = history_path() else {
-        return Vec::new();
-    };
-    let Some(bytes) = crate::shared::read_bounded(&path, 8 * 1024 * 1024) else {
-        return Vec::new();
-    };
-    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+/// Liest Verlaufseintraege; aeltere Dateien ohne `visits` zaehlen als ein Besuch.
+fn parse_history(bytes: &[u8]) -> Vec<Visit> {
+    let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
         return Vec::new();
     };
     value
@@ -81,10 +86,21 @@ fn load_history() -> Vec<Visit> {
                 title: item.get("title")?.as_str()?.to_owned(),
                 url: item.get("url")?.as_str()?.to_owned(),
                 last_visit: item.get("last_visit")?.as_u64()?,
+                visits: item.get("visits").and_then(Value::as_u64).unwrap_or(1).max(1),
             })
         })
         .take(MAX_HISTORY)
         .collect()
+}
+
+fn load_history() -> Vec<Visit> {
+    let Some(path) = history_path() else {
+        return Vec::new();
+    };
+    let Some(bytes) = crate::shared::read_bounded(&path, 8 * 1024 * 1024) else {
+        return Vec::new();
+    };
+    parse_history(&bytes)
 }
 
 pub(super) fn recent() -> impl Iterator<Item = (String, String)> {
@@ -97,22 +113,52 @@ pub(super) fn clear_history() -> io::Result<()> {
     save_history(&[])
 }
 
+fn history_json(history: &[Visit]) -> Value {
+    Value::Array(
+        history
+            .iter()
+            .map(|visit| {
+                serde_json::json!({
+                    "title": visit.title,
+                    "url": visit.url,
+                    "last_visit": visit.last_visit,
+                    "visits": visit.visits,
+                })
+            })
+            .collect(),
+    )
+}
+
 fn save_history(history: &[Visit]) -> io::Result<()> {
     let Some(path) = history_path() else {
         return Ok(());
     };
-    let value = history
-        .iter()
-        .map(|visit| {
-            serde_json::json!({
-                "title": visit.title,
-                "url": visit.url,
-                "last_visit": visit.last_visit,
-            })
-        })
-        .collect::<Vec<_>>();
-    let data = serde_json::to_vec_pretty(&Value::Array(value))?;
+    let data = serde_json::to_vec_pretty(&history_json(history))?;
     crate::shared::atomic_write(&path, &data)
+}
+
+/// Fuegt einen Besuch vorn ein oder aktualisiert den bestehenden Eintrag.
+/// Kurz aufeinanderfolgende Ereignisse desselben Aufrufs zaehlen nur einmal.
+fn upsert_visit(history: &mut Vec<Visit>, title: &str, url: &str, now: u64) {
+    let existing = history.iter().position(|visit| visit.url == url);
+    let visits = match existing.map(|index| &history[index]) {
+        Some(prev) if now.saturating_sub(prev.last_visit) <= VISIT_DEDUP_SECS => prev.visits.max(1),
+        Some(prev) => prev.visits.saturating_add(1),
+        None => 1,
+    };
+    if let Some(index) = existing {
+        history.remove(index);
+    }
+    history.insert(
+        0,
+        Visit {
+            title: title.to_owned(),
+            url: url.to_owned(),
+            last_visit: now,
+            visits,
+        },
+    );
+    history.truncate(MAX_HISTORY);
 }
 
 pub(super) fn record(url: &str, title: &str) {
@@ -129,25 +175,74 @@ pub(super) fn record(url: &str, title: &str) {
         .duration_since(UNIX_EPOCH)
         .map(|time| time.as_secs())
         .unwrap_or(0);
-    let title = if title.trim().is_empty() {
+    let title = clean_title(title);
+    let title = if title.is_empty() {
         pretty_url(url)
     } else {
-        title.trim().to_owned()
+        title.to_owned()
     };
     let mut history = load_history();
-    history.retain(|visit| visit.url != url);
-    history.insert(
-        0,
-        Visit {
-            title,
-            url: url.to_owned(),
-            last_visit: now,
-        },
-    );
-    history.truncate(MAX_HISTORY);
+    upsert_visit(&mut history, &title, url, now);
     if let Err(error) = save_history(&history) {
         eprintln!("Verlauf: {error}");
     }
+}
+
+/// Entfernt den Fenster-Branding-Zusatz („Titel — Oxyd“) und Rand-Leerzeichen.
+fn clean_title(title: &str) -> &str {
+    let title = title.trim();
+    title.strip_suffix(" — Oxyd").unwrap_or(title)
+}
+
+fn apply_retitle(history: &mut [Visit], url: &str, title: &str) -> bool {
+    let Some(entry) = history.iter_mut().find(|visit| visit.url == url) else {
+        return false;
+    };
+    if entry.title == title {
+        return false;
+    }
+    entry.title = title.to_owned();
+    true
+}
+
+/// Aktualisiert nur den Titel eines bereits gespeicherten Verlaufseintrags
+/// (die Seite setzt oder aendert ihren Titel), ohne einen neuen Besuch zu
+/// zaehlen.
+pub(super) fn retitle(url: &str, title: &str) {
+    if !super::recovery::safe(url) || is_home(url) || history_path().is_none() {
+        return;
+    }
+    let title = clean_title(title);
+    if title.is_empty() {
+        return;
+    }
+    let mut history = load_history();
+    if apply_retitle(&mut history, url, title)
+        && let Err(error) = save_history(&history)
+    {
+        eprintln!("Verlauf: {error}");
+    }
+}
+
+/// Firefox-artige Frecency: Haeufigkeit mal Aktualitaet.
+///
+/// Die Recency-Stufen sind so gewaehlt, dass eine haeufig besuchte Seite auch
+/// nach Tagen vor einem einmaligen Besuch von heute liegt, ein frischer
+/// Einzelbesuch aber vor einer lange nicht besuchten Einzelseite.
+fn frecency(visits: u64, last_visit: u64, now: u64) -> u64 {
+    let age = now.saturating_sub(last_visit);
+    let recency: u64 = if age <= 4 * HOUR {
+        100
+    } else if age <= DAY {
+        70
+    } else if age <= 7 * DAY {
+        50
+    } else if age <= 30 * DAY {
+        30
+    } else {
+        10
+    };
+    visits.clamp(1, 100) * recency
 }
 
 fn pretty_url(url: &str) -> String {
@@ -169,12 +264,51 @@ fn looks_like_url(value: &str) -> bool {
             || value.contains(':'))
 }
 
+fn is_word_boundary(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '.' | '/' | '-' | '_' | ':' | '?' | '&' | '=' | '#' | '@' | '%' | '+' | '\\'
+    )
+}
+
+/// Subsequenz-Treffer fuer Tipp-Abkuerzungen wie „yt“ -> youtube.com.
+/// Bewusst niedriger (1..=600) als jeder direkte Teiltreffer (>= 650), damit
+/// vollstaendige Eingaben immer vorn bleiben. 0 = kein Treffer.
+fn fuzzy_score(candidate: &str, query: &str) -> u32 {
+    if query.is_empty() {
+        return 0;
+    }
+    let hay: Vec<char> = candidate.chars().flat_map(char::to_lowercase).collect();
+    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
+    let mut next = 0usize;
+    let mut prev: Option<usize> = None;
+    let mut points: u32 = 0;
+    for ch in needle {
+        let Some(pos) = (next..hay.len()).find(|&index| hay[index] == ch) else {
+            return 0;
+        };
+        if pos == 0 || is_word_boundary(hay[pos - 1]) {
+            points += 16;
+        } else if prev.is_some_and(|p| p + 1 == pos) {
+            points += 10;
+        } else {
+            points += 4;
+        }
+        if let Some(p) = prev {
+            points = points.saturating_sub((pos - p - 1).min(8) as u32);
+        }
+        prev = Some(pos);
+        next = pos + 1;
+    }
+    points.clamp(1, 600)
+}
+
 fn score(title: &str, url: &str, query: &str) -> u32 {
     if query.is_empty() {
         return 1;
     }
-    let title = title.to_ascii_lowercase();
-    let url = url.to_ascii_lowercase();
+    let title = title.to_lowercase();
+    let url = url.to_lowercase();
     if url == query {
         1000
     } else if url.starts_with(query) {
@@ -186,13 +320,14 @@ fn score(title: &str, url: &str, query: &str) -> u32 {
     } else if title.contains(query) {
         650
     } else {
-        0
+        let pretty = pretty_url(&url).to_lowercase();
+        fuzzy_score(&title, query).max(fuzzy_score(&pretty, query))
     }
 }
 
 fn suggest(query: &str) -> Vec<Suggestion> {
     let query = query.trim();
-    let lower = query.to_ascii_lowercase();
+    let lower = query.to_lowercase();
     let mut items = Vec::new();
 
     if !query.is_empty() {
@@ -202,6 +337,7 @@ fn suggest(query: &str) -> Vec<Suggestion> {
                 subtitle: "Adresse öffnen".into(),
                 url: super::resolve_input(query, &home_url()),
                 kind: Kind::Url,
+                frecency: 0,
             });
         } else {
             items.push(Suggestion {
@@ -209,6 +345,7 @@ fn suggest(query: &str) -> Vec<Suggestion> {
                 subtitle: PREFS.with_borrow(|prefs| prefs.search.label()).into(),
                 url: search_url(query),
                 kind: Kind::Search,
+                frecency: 0,
             });
         }
     }
@@ -227,19 +364,30 @@ fn suggest(query: &str) -> Vec<Suggestion> {
             subtitle: pretty_url(&url),
             url,
             kind: Kind::Bookmark,
+            frecency: 0,
         });
     }
 
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|time| time.as_secs())
+        .unwrap_or(0);
     for visit in load_history() {
         let rank = score(&visit.title, &visit.url, &lower);
         if rank == 0 {
             continue;
         }
+        let title = clean_title(&visit.title);
         items.push(Suggestion {
-            title: visit.title,
+            title: if title.is_empty() {
+                pretty_url(&visit.url)
+            } else {
+                title.to_owned()
+            },
             subtitle: pretty_url(&visit.url),
             url: visit.url,
             kind: Kind::History,
+            frecency: frecency(visit.visits, visit.last_visit, now),
         });
     }
 
@@ -254,31 +402,42 @@ fn suggest(query: &str) -> Vec<Suggestion> {
                     continue;
                 };
                 let kind = Kind::Tab(browser.identifier());
+                let title = clean_title(&tab.title);
                 items.push(Suggestion {
-                    title: if tab.title.trim().is_empty() {
+                    title: if title.is_empty() {
                         pretty_url(&tab.url)
                     } else {
-                        tab.title.clone()
+                        title.to_owned()
                     },
                     subtitle: pretty_url(&tab.url),
                     url: tab.url.clone(),
                     kind,
+                    frecency: 0,
                 });
             }
         }
     });
 
-    items.sort_by(|a, b| {
-        let a_rank = score(&a.title, &a.url, &lower) + kind_bonus(a.kind);
-        let b_rank = score(&b.title, &b.url, &lower) + kind_bonus(b.kind);
-        b_rank.cmp(&a_rank)
-    });
+    sort_suggestions(&mut items, &lower);
     let mut seen = std::collections::HashSet::new();
     items
         .into_iter()
         .filter(|item| seen.insert(item.url.clone()))
         .take(MAX_SUGGESTIONS)
         .collect()
+}
+
+/// Trefferqualitaet vor Art-Bonus; bei gleichem Rang entscheidet die
+/// Frecency (Haeufigkeit mal Aktualitaet). `sort_by` ist stabil, damit
+/// Gleichstaende (z. B. Lesezeichen untereinander) ihre Reihenfolge behalten.
+fn sort_suggestions(items: &mut [Suggestion], lower_query: &str) {
+    items.sort_by(|a, b| {
+        let a_rank = score(&a.title, &a.url, lower_query) + kind_bonus(a.kind);
+        let b_rank = score(&b.title, &b.url, lower_query) + kind_bonus(b.kind);
+        b_rank
+            .cmp(&a_rank)
+            .then_with(|| b.frecency.cmp(&a.frecency))
+    });
 }
 
 fn kind_bonus(kind: Kind) -> u32 {
@@ -793,7 +952,9 @@ pub(super) fn submit(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::{
-        Kind, icon_scale_for_dip, png_bytes, png_max_dimension, pretty_url, score, suggest,
+        DAY, HOUR, Kind, MAX_HISTORY, Suggestion, apply_retitle, clean_title, frecency,
+        fuzzy_score, history_json, icon_scale_for_dip, parse_history, png_bytes,
+        png_max_dimension, pretty_url, score, sort_suggestions, suggest, upsert_visit,
     };
 
     #[test]
@@ -808,6 +969,138 @@ mod tests {
             850
         );
         assert_eq!(score("Seite", "https://example.com/a", "fehlt"), 0);
+    }
+
+    #[test]
+    fn fuzzy_treffer_ergaenzen_teiltreffer_und_bleiben_dahinter() {
+        // Abkuerzungen wie „yt“ -> youtube.com und „gh“ -> github.com finden,
+        // aber jeder direkte Teiltreffer bleibt vor der Fuzzy-Stufe.
+        assert_eq!(fuzzy_score("youtube.com", "yt"), 18);
+        assert!(fuzzy_score("GitHub", "gh") > 0);
+        assert_eq!(fuzzy_score("github.com", "hg"), 0);
+        assert_eq!(fuzzy_score("github.com", ""), 0);
+        // Umlaute werden Unicode-korrekt gefaltet (Ü -> ü), nicht nur ASCII.
+        assert_eq!(fuzzy_score("über", "üb"), 26);
+        assert_eq!(fuzzy_score("Über uns", "üb"), 26);
+        // Wortanfaenge schlagen zufaellige Buchstaben mitten im Wort.
+        assert!(fuzzy_score("my site", "ms") > fuzzy_score("amass", "ms"));
+        // Sehr lange Abkuerzungen bleiben auf 600 begrenzt.
+        assert_eq!(fuzzy_score(&"a ".repeat(200), &"a ".repeat(200)), 600);
+
+        let fuzzy = score("YouTube", "https://youtube.com/watch?v=1", "yt");
+        assert!(fuzzy > 0 && fuzzy < 650, "Fuzzy-Treffer: {fuzzy}");
+        assert_eq!(score("YouTube", "https://youtube.com/watch?v=1", "you"), 850);
+        assert_eq!(score("Seite", "https://example.com/a", "fehlt"), 0);
+    }
+
+    #[test]
+    fn vorschlaege_sortieren_nach_treffer_dann_frecency() {
+        let make = |title: &str, url: &str, kind: Kind, frecency: u64| Suggestion {
+            title: title.to_owned(),
+            subtitle: url.to_owned(),
+            url: url.to_owned(),
+            kind,
+            frecency,
+        };
+        let mut items = vec![
+            make("Selten", "https://example.com/selten", Kind::History, 10),
+            make("Oft", "https://example.com/oft", Kind::History, 500),
+            make("Lesezeichen", "https://example.com/bm", Kind::Bookmark, 0),
+            make("Direkte Suche", "https://example.com/direkt", Kind::Search, 0),
+            make("Example", "https://example.org/", Kind::History, 1),
+            make("Ex", "https://e-x-a-m-p-l-e.org/", Kind::History, 9_999),
+        ];
+        sort_suggestions(&mut items, "example");
+        let order: Vec<&str> = items.iter().map(|item| item.title.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["Direkte Suche", "Example", "Lesezeichen", "Oft", "Selten", "Ex"]
+        );
+    }
+
+    #[test]
+    fn frecency_gewinnt_mit_haeufigkeit_und_aktualitaet() {
+        let now = 100 * DAY;
+        assert_eq!(frecency(1, now, now), 100);
+        assert_eq!(frecency(1, now - 2 * HOUR, now), 100);
+        assert_eq!(frecency(1, now - 2 * DAY, now), 50);
+        assert_eq!(frecency(1, now - 60 * DAY, now), 10);
+        // Haeufige Seite nach Tagen vor einmaligem Besuch von heute.
+        assert!(frecency(3, now - 2 * DAY, now) > frecency(1, now, now));
+        // Frischer Einzelbesuch vor lange nicht besuchter Einzelseite.
+        assert!(frecency(1, now, now) > frecency(1, now - 60 * DAY, now));
+        // Uhrenversatz in die Zukunft und kaputte 0-Besuche bleiben gueltig.
+        assert_eq!(frecency(1, now + 60, now), 100);
+        assert_eq!(frecency(0, now, now), 100);
+        // Sehr hohe Zaehler werden gedeckelt (kein Ueberlauf).
+        assert_eq!(frecency(u64::MAX, now, now), 100 * 100);
+    }
+
+    #[test]
+    fn titel_aenderung_zaehlt_nicht_als_neuer_besuch() {
+        assert_eq!(clean_title("  Seite — Oxyd "), "Seite");
+        assert_eq!(clean_title("Titel — Oxyd — Oxyd"), "Titel — Oxyd");
+        assert_eq!(clean_title("Titel"), "Titel");
+        let mut history = Vec::new();
+        upsert_visit(&mut history, "Seite", "https://a.example/", 1_000);
+        assert!(apply_retitle(&mut history, "https://a.example/", "Neuer Titel"));
+        assert_eq!(history[0].title, "Neuer Titel");
+        assert_eq!(history[0].visits, 1);
+        assert_eq!(history[0].last_visit, 1_000);
+        // Unveraenderter Titel oder unbekannte URL aendert nichts.
+        assert!(!apply_retitle(&mut history, "https://a.example/", "Neuer Titel"));
+        assert!(!apply_retitle(&mut history, "https://unbekannt.example/", "X"));
+    }
+
+    #[test]
+    fn visits_zaehlen_pro_aufruf_nicht_pro_ereignis() {
+        let mut history = Vec::new();
+        upsert_visit(&mut history, "Titel alt", "https://a.example/", 1_000);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].visits, 1);
+        assert_eq!(history[0].last_visit, 1_000);
+        // Adresse + Titel kurz nacheinander: gleicher Besuch, nur Titel/Zeit aktualisiert.
+        upsert_visit(&mut history, "Titel neu", "https://a.example/", 1_010);
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].visits, 1);
+        assert_eq!(history[0].title, "Titel neu");
+        assert_eq!(history[0].last_visit, 1_010);
+        // Neuer Besuch nach der Dedup-Pause erhoeht den Zaehler und sortiert vorn ein.
+        upsert_visit(&mut history, "Andere", "https://b.example/", 2_000);
+        assert_eq!(history[0].url, "https://b.example/");
+        upsert_visit(&mut history, "Titel neu", "https://a.example/", 5_000);
+        assert_eq!(history[0].url, "https://a.example/");
+        assert_eq!(history[0].visits, 2);
+        assert_eq!(history[1].visits, 1);
+        // Die Liste bleibt auf MAX_HISTORY begrenzt.
+        for i in 0..MAX_HISTORY + 5 {
+            upsert_visit(&mut history, "Viel", &format!("https://v{i}.example/"), 10_000 + i as u64);
+        }
+        assert_eq!(history.len(), MAX_HISTORY);
+    }
+
+    #[test]
+    fn verlauf_speichert_und_liest_besuchszahlen_abwaertskompatibel() {
+        // Alte Verlaufsdatei ohne „visits“: zaehlt als ein Besuch.
+        let old = br#"[{"title":"Alt","url":"https://alt.example/","last_visit":5}]"#;
+        let mut parsed = parse_history(old);
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].visits, 1);
+        assert_eq!(parsed[0].last_visit, 5);
+        // Kaputte oder fehlende Werte werden auf mindestens 1 normiert.
+        let weird = br#"[{"title":"X","url":"https://x.example/","last_visit":5,"visits":0}]"#;
+        assert_eq!(parse_history(weird)[0].visits, 1);
+        let broken = br#"[{"title":"Ohne Zeit","url":"https://y.example/"}]"#;
+        assert!(parse_history(broken).is_empty());
+        // Speichern und neu Einlesen erhaelt Besuchszahl und Reihenfolge.
+        upsert_visit(&mut parsed, "Neu", "https://neu.example/", 100);
+        let json = history_json(&parsed).to_string();
+        let round_trip = parse_history(json.as_bytes());
+        assert_eq!(round_trip.len(), 2);
+        assert_eq!(round_trip[0].url, "https://neu.example/");
+        assert_eq!(round_trip[0].visits, 1);
+        assert_eq!(round_trip[1].url, "https://alt.example/");
+        assert_eq!(round_trip[1].visits, 1);
     }
 
     #[test]

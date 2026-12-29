@@ -535,6 +535,18 @@ Theme-Modus folgt unter Windows der Registry-Einstellung
 `%APPDATA%\Oxyd\<profil>.history.json` und wird in privaten/Tor-Sitzungen nicht
 gespeichert.
 
+Die Adressleisten-Vorschläge zeigen Favicons bzw. Kategorie-Icons (Uhr für
+Verlauf, Stern für Lesezeichen, Tabs, Lupe für Suche, Globus für Adressen) und
+bevorzugen direkte Treffer (exakte URL, URL-Anfang, Titelanfang, Teilstring in
+URL oder Titel). Reicht das nicht, findet Fuzzy-Matching Tipp-Abkürzungen wie
+`yt` für `youtube.com` oder `gh` für `github.com`; Fuzzy-Treffer stehen immer
+hinter direkten Treffern. Bei gleicher Trefferqualität entscheidet die Frecency
+aus Häufigkeit und Aktualität: Jeder Verlaufseintrag zählt `visits` und
+`last_visit`, wobei ein Seitenaufruf nur einmal zählt (mehrere Adress-/Titel-
+ereignisse innerhalb von 30 Sekunden sind derselbe Besuch) und spätere
+Titeländerungen nur den Titel aktualisieren. Ältere Verlaufsdateien ohne
+`visits` bleiben gültig und zählen als ein Besuch.
+
 ## Agenten-Steuerung (`oxyd-cli`)
 
 `oxyd-cli` steuert einen headless laufenden Oxyd über CDP auf Loopback

@@ -1547,7 +1547,7 @@ pub fn update_title(browser: &Browser, title: &str) -> bool {
     });
     refresh_tabs();
     if let Some((url, title)) = recorded {
-        omnibox::record(&url, &title);
+        omnibox::retitle(&url, &title);
     }
     active
 }
