@@ -61,6 +61,7 @@ const IMPORT_BOOKMARKS: i32 = 45;
 const EXPORT_BOOKMARKS: i32 = 46;
 const OPEN_EXTERNAL: i32 = 47;
 const PREV: i32 = 48;
+const SHORTCUTS: i32 = 49;
 const FIRST_DOWNLOAD: i32 = 80;
 const FIRST_TAB: i32 = 100;
 // Freie Menü-IDs zwischen Download-Fortschritt (50–53), Shield (60–72) und Downloads (80+).
@@ -2216,6 +2217,7 @@ pub fn command(id: i32) {
         PRIVATE => super::session::open(false, None),
         TOR => super::session::open(true, None),
         SETTINGS => pages::open("settings"),
+        SHORTCUTS => pages::open("shortcuts"),
         WORKSPACES => pages::open("workspaces"),
         RESEARCH => pages::open("research"),
         IMPORT_BOOKMARKS => {
@@ -2567,6 +2569,7 @@ fn menu(button: &Button, action: Action) {
         );
         model.add_separator();
         model.add_item(SETTINGS, Some(&CefString::from("Einstellungen")));
+        model.add_item(SHORTCUTS, Some(&CefString::from("Tastenkürzel")));
         for (id, label, on) in [
             (BLANK_HOME, "Leere Startseite", p.blank),
             (COOL, "Blaue Akzente", p.cool),
@@ -2789,8 +2792,18 @@ wrap_textfield_delegate! {
             }
             let text = CefString::from(&textfield.text()).to_string();
             match event.windows_key_code {
-                27 if omnibox::is_visible() => {
-                    omnibox::hide();
+                27 => {
+                    if omnibox::is_visible() {
+                        omnibox::hide();
+                    } else if let Some(view) = active() {
+                        // Wie in gängigen Browsern: Escape ohne offene
+                        // Vorschläge setzt die Adressleiste auf die aktuelle
+                        // Seite zurück und gibt den Fokus an den Inhalt.
+                        let shown = pages::address(&current_url(&view)).into_owned();
+                        self.last_text.replace(shown.clone());
+                        textfield.set_text(Some(&CefString::from(shown.as_str())));
+                        view.request_focus();
+                    }
                     return 1;
                 }
                 40 | 38 => {

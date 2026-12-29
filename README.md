@@ -379,6 +379,13 @@ Das ist kein Tor-Browser-Fingerprintschutz. Außerhalb des Tor-Modus werden
 | Tab wechseln (vor / zurück) | Strg+Tab / Strg+Umschalt+Tab oder Mausrad über der Tab-Leiste |
 | Tab schließen / Adressleiste fokussieren | Strg+W / Strg+L |
 | Lesezeichen umschalten | Strg+D |
+| Vorschläge schließen / Adresse zurücksetzen und Fokus auf die Seite | Esc |
+
+Die vollständige Übersicht aller Tastenkürzel und Mausgesten steht im Browser
+unter **… → Tastenkürzel** bzw. `oxyd://shortcuts` (auch im privaten und
+Tor-Fenster). In der Adressleiste schließt **Esc** zuerst die Vorschläge; ohne
+offene Vorschläge setzt es den Text auf die aktuelle Seite zurück und gibt den
+Fokus an den Seiteninhalt zurück.
 
 Lokale `.md`-, `.markdown`- und `.txt`-Dateien öffnen sich im integrierten Editor
 (UTF-8, bis 16 MiB, CRLF bleiben erhalten; ungültige Kodierungen werden nicht

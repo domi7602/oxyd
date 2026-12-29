@@ -7,7 +7,9 @@ Umgebung und steuert es mit Win32-SendInput-Tastatureingaben:
 3. Strg+D setzt/entfernt Lesezeichen (Datei und Stern-Button im Fenster).
 4. Strg+W schliesst den Tab; Strg+Shift+T oeffnet ihn wieder.
 5. Eingabe ohne Pause direkt nach Strg+L (ein Input-Batch) verliert kein Zeichen.
-6. Absturz-Wiederherstellung: Kill haelt das Sitzungsjournal fest, Strg+Shift+T
+6. Esc schliesst Adressleisten-Vorschlaege und setzt danach Adresse auf die aktuelle
+   Seite zurueck; der Fokus geht an den Seiteninhalt, ohne zu navigieren.
+7. Absturz-Wiederherstellung: Kill haelt das Sitzungsjournal fest, Strg+Shift+T
    stellt Tabs und aktiven Tab im neuen Fenster wieder her; sauberes Schliessen
    loescht das Journal. Keine Restprozesse nach dem Test.
 """
@@ -413,6 +415,20 @@ def visible_url(port: str) -> str:
     return urls[0]
 
 
+def active_tab_focused(port: str) -> bool | None:
+    """document.hasFocus() im sichtbaren Benutzer-Tab (None, solange nicht ermittelbar)."""
+    for t in user_tabs(port):
+        ws = t.get('webSocketDebuggerUrl')
+        if not ws:
+            continue
+        try:
+            if cdp_eval(ws, 'document.visibilityState') == 'visible':
+                return cdp_eval(ws, 'document.hasFocus()') or None
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError, ConnectionError):
+            continue
+    return None
+
+
 def wait_until(desc: str, fn, timeout: float = 12.0):
     deadline = time.time() + timeout
     last_error = None
@@ -606,6 +622,18 @@ def check_library(tmp: Path, logs: list[Path]):
         (replacement / 'bild.png').write_bytes(icon.read_bytes())
         click(ws, '#mods-refresh')
         wait_until('Bild wieder verfügbar', lambda: cdp_eval(ws, selected) == 'true')
+        tabs_before_shortcuts = {p['id'] for p in user_tabs(browser.port)}
+        click(ws, 'nav [data-page=shortcuts]')
+        shortcuts_tab = wait_until('Tastenkürzel', lambda: next(
+            (p for p in user_tabs(browser.port) if p['title'] == 'Tastenkürzel'), None))
+        assert shortcuts_tab['id'] in tabs_before_shortcuts, 'Neuer Tab bei Tastenkürzel'
+        assert cdp_eval(ws, """(() => {
+            const page = document.getElementById('shortcuts');
+            if (!page || page.hidden || !page.offsetWidth) return false;
+            const text = page.innerText;
+            return ['Strg+L', 'Strg+T', 'Strg+Tab', 'Strg+Umschalt+Tab',
+                    'Mausrad über der Tab-Leiste', 'Strg+D', 'Strg+P', 'Strg+S'].every(item => text.includes(item));
+        })()"""), 'Tastenkürzel-Seite unvollständig'
         click(ws, 'nav [data-page=settings]')
         tab('Einstellungen')
         click(ws, '#blank')
@@ -763,6 +791,21 @@ def main():
                 lambda: visible_url(browser.port) == url_rapid,
             )
             print('OK: Eingabe ohne Pause direkt nach Strg+L verliert kein erstes Zeichen')
+
+            # Esc in der Adressleiste: erster Esc schliesst die Vorschlaege,
+            # zweiter Esc setzt die Adresse auf die aktuelle Seite zurueck und
+            # gibt den Fokus an den Seiteninhalt (keine Navigation).
+            type_key(browser.hwnd, ord('L'), ctrl=True)
+            time.sleep(0.4)
+            send_text(browser.hwnd, 'esc-ruecksetzung')
+            type_key(browser.hwnd, 0x1B)
+            type_key(browser.hwnd, 0x1B)
+            wait_until(
+                'Esc setzt Adresse zurueck und fokussiert die Seite',
+                lambda: visible_url(browser.port) == url_rapid
+                and active_tab_focused(browser.port) is True,
+            )
+            print('OK: Esc schliesst Vorschlaege, setzt die Adresse zurueck und fokussiert die Seite')
 
             # --- Teil 2: Sitzungswiederherstellung nach Absturz im Fenster ---
             # Gewuenschten Zustand: zwei Tabs (url_a, url_b), aktiv auf url_b.

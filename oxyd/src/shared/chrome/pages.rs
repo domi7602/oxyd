@@ -41,6 +41,7 @@ pub(super) fn identify(url: &str) -> Option<&'static str> {
     }
     match page {
         "settings" => Some("settings"),
+        "shortcuts" => Some("shortcuts"),
         "tor-internals" => Some("tor-internals"),
         "mods" if persistent() => Some("mods"),
         "workspaces" if persistent() => Some("workspaces"),
@@ -56,6 +57,7 @@ pub(super) fn address(url: &str) -> std::borrow::Cow<'_, str> {
     match identify(url) {
         Some("home") => std::borrow::Cow::Borrowed(""),
         Some("settings") => std::borrow::Cow::Borrowed("oxyd://settings"),
+        Some("shortcuts") => std::borrow::Cow::Borrowed("oxyd://shortcuts"),
         Some("tor-internals") => std::borrow::Cow::Borrowed("oxyd://tor-internals"),
         Some("mods") => std::borrow::Cow::Borrowed("oxyd://mods"),
         Some("workspaces") => std::borrow::Cow::Borrowed("oxyd://workspaces"),
@@ -67,6 +69,7 @@ pub(super) fn address(url: &str) -> std::borrow::Cow<'_, str> {
 fn manager_page(target: &str, is_persistent: bool) -> Option<&'static str> {
     match target {
         "settings" => Some("settings"),
+        "shortcuts" => Some("shortcuts"),
         "tor-internals" | "tor" => Some("tor-internals"),
         "mods" if is_persistent => Some("mods"),
         "workspaces" if is_persistent => Some("workspaces"),
@@ -714,6 +717,8 @@ mod tests {
     fn manager_page_routing_respects_persistence_and_aliases() {
         assert_eq!(manager_page("settings", true), Some("settings"));
         assert_eq!(manager_page("settings", false), Some("settings"));
+        assert_eq!(manager_page("shortcuts", true), Some("shortcuts"));
+        assert_eq!(manager_page("shortcuts", false), Some("shortcuts"));
         assert_eq!(manager_page("tor-internals", true), Some("tor-internals"));
         assert_eq!(manager_page("tor-internals", false), Some("tor-internals"));
         assert_eq!(manager_page("tor", true), Some("tor-internals"));

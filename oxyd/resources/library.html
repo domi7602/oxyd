@@ -59,6 +59,8 @@
   label:not(:last-child) { border-bottom-left-radius:0; border-bottom-right-radius:0 }
   label:hover { background:color-mix(in srgb,var(--fg) 3%,transparent) }
   .row span, label span { flex:1; min-width:min(160px,100%); overflow-wrap:anywhere }
+  kbd { flex:none; font:600 12px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; padding:3px 8px;
+    border:1px solid var(--line); border-radius:7px; background:var(--bg); color:var(--fg); white-space:nowrap }
   input[type=checkbox] { appearance:none; flex:none; width:40px; height:23px; margin:0; padding:3px;
     cursor:pointer; border-radius:12px; background:var(--switch); accent-color:var(--accent) }
   input[type=checkbox]::before { content:""; display:block; width:17px; height:17px; border-radius:50%;
@@ -157,6 +159,7 @@
   <button data-page="mods"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>Mods</button>
   <button data-page="tor-internals"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18M3.5 9h17M3.5 15h17"/></svg>Tor-Internals</button>
   <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m5 0h8M3 18h10m5 0h3"/><circle cx="10.5" cy="6" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></svg>Einstellungen</button>
+  <button data-page="shortcuts"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="6" width="20" height="12" rx="2"/><path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M6 14h.01M18 14h.01M9 14h6"/></svg>Tastenkürzel</button>
 </nav>
 <main>
   <h1 tabindex="-1"></h1>
@@ -192,6 +195,52 @@
         <div class="row"><span>Chromium-Verlauf<small>Besuchte Seiten anzeigen und verwalten</small></span><button id="history">Öffnen</button></div>
       </section>
     </div>
+  </div>
+  <div id="shortcuts" hidden>
+    <h2>Navigation und Fenster</h2>
+    <section>
+      <div class="row"><span>Adressleiste fokussieren</span><kbd>Strg+L</kbd></div>
+      <div class="row"><span>Adresse öffnen oder suchen</span><kbd>Enter</kbd></div>
+      <div class="row"><span>Vorschläge auswählen</span><kbd>↑</kbd><kbd>↓</kbd><kbd>Enter</kbd></div>
+      <div class="row"><span>Vorschläge schließen; ohne Vorschläge Adresse zurücksetzen und Fokus auf die Seite</span><kbd>Esc</kbd></div>
+      <div class="row"><span>Neuer Tab</span><kbd>Strg+T</kbd></div>
+      <div class="row"><span>Neues Fenster</span><kbd>Strg+N</kbd></div>
+      <div class="row"><span>Privates Fenster</span><kbd>Strg+Umschalt+N</kbd></div>
+      <div class="row"><span>Privat mit Tor (Beta)</span><kbd>Alt+Umschalt+N</kbd></div>
+    </section>
+    <h2>Tabs</h2>
+    <section>
+      <div class="row"><span>Nächster / vorheriger Tab</span><kbd>Strg+Tab</kbd><kbd>Strg+Umschalt+Tab</kbd></div>
+      <div class="row"><span>Tabs durchwechseln (mit Umlauf, auch bei vielen Tabs)</span><kbd>Mausrad über der Tab-Leiste</kbd></div>
+      <div class="row"><span>Tab-Leiste seitlich scrollen</span><kbd>Umschalt+Mausrad</kbd><kbd>Touchpad ↔</kbd></div>
+      <div class="row"><span>Tab schließen</span><kbd>Strg+W</kbd><kbd>Mittelklick</kbd></div>
+      <div class="row"><span>Geschlossenen Tab wieder öffnen / Sitzung wiederherstellen</span><kbd>Strg+Umschalt+T</kbd></div>
+      <div class="row"><span>Aktiven Tab nach links / rechts verschieben</span><kbd>Strg+Umschalt+BildAuf</kbd><kbd>Strg+Umschalt+BildAb</kbd></div>
+      <div class="row"><span>Offene Tabs durchsuchen (Tab-Umschalter)</span><kbd>Strg+Umschalt+A</kbd></div>
+      <div class="row"><span>Inaktive Tabs pausieren</span><kbd>Strg+Umschalt+Y</kbd></div>
+      <div class="row"><span>Tab duplizieren, anpinnen, stummschalten, neu laden, andere/rechts schließen</span><kbd>Rechtsklick auf Tab</kbd></div>
+    </section>
+    <h2>Adressleiste, Lesezeichen und Seiten</h2>
+    <section>
+      <div class="row"><span>Lesezeichen setzen oder entfernen</span><kbd>Strg+D</kbd></div>
+      <div class="row"><span>Lesezeichen bearbeiten (Titel, Adresse, Ordner)</span><kbd>Klick auf ★</kbd></div>
+      <div class="row"><span>Lesezeichen in der Leiste in neuem Tab öffnen</span><kbd>Mittelklick</kbd></div>
+      <div class="row"><span>Lesezeichen-Kontextmenü (Öffnen, Neu in Tab, Bearbeiten, Kopieren, Ordner, Löschen)</span><kbd>Rechtsklick</kbd></div>
+      <div class="row"><span>Auf Seite suchen</span><kbd>Strg+F</kbd></div>
+      <div class="row"><span>Nächster / vorheriger Treffer</span><kbd>F3</kbd><kbd>Umschalt+F3</kbd></div>
+      <div class="row"><span>Vergrößern / verkleinern / zurücksetzen</span><kbd>Strg++</kbd><kbd>Strg+-</kbd><kbd>Strg+0</kbd></div>
+      <div class="row"><span>Seiten-Zoom</span><kbd>Strg+Mausrad</kbd></div>
+      <div class="row"><span>Als PDF speichern (in Downloads)</span><kbd>Strg+P</kbd></div>
+      <div class="row"><span>Verlauf öffnen</span><kbd>Strg+H</kbd></div>
+      <div class="row"><span>Downloads öffnen</span><kbd>Strg+J</kbd></div>
+    </section>
+    <h2>Editor (.md / .txt)</h2>
+    <section>
+      <div class="row"><span>Speichern</span><kbd>Strg+S</kbd></div>
+      <div class="row"><span>Speichern unter…</span><kbd>Strg+Umschalt+S</kbd></div>
+      <div class="row"><span>Vorschau ein- / ausschalten</span><kbd>Strg+E</kbd></div>
+      <div class="row"><span>Vorschau schließen</span><kbd>Esc</kbd></div>
+    </section>
   </div>
   <div id="workspaces" hidden>
     <form><input type="text" id="name" required maxlength="64" placeholder="Name des Arbeitsbereichs" aria-label="Name des Arbeitsbereichs">
@@ -585,7 +634,7 @@
         b.setAttribute('aria-current','page');
         document.querySelector('h1').textContent = document.title = b.textContent;
       } else b.removeAttribute('aria-current');
-      b.hidden = !state.persistent && !['home','settings','tor-internals'].includes(page);
+      b.hidden = !state.persistent && !['home','settings','shortcuts','tor-internals'].includes(page);
       b.onclick = () => { if (page !== state.page) send('go',{page}); };
     }
     for (const section of document.querySelectorAll('main > div')) section.hidden = section.id !== state.page;
@@ -594,7 +643,9 @@
     else if (state.page === 'research') renderSources();
     else if (state.page === 'mods') renderMods();
     else if (state.page === 'tor-internals') renderTor();
-    else {
+    else if (state.page === 'shortcuts') {
+      el('description').textContent = 'Tastenkürzel und Mausgesten in Oxyd auf einen Blick.';
+    } else {
       el('description').textContent = state.persistent ? 'Einstellungen für dieses Profil' : 'Einstellungen für diese Sitzung';
       for (const input of document.querySelectorAll('#settings input[type=checkbox]')) {
         input.checked = state[input.id];
