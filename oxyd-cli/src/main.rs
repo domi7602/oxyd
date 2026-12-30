@@ -19,6 +19,7 @@ use tungstenite::Message;
 use tungstenite::stream::MaybeTlsStream;
 
 mod evidence;
+mod import;
 mod results;
 mod web;
 
@@ -244,6 +245,7 @@ fn run() -> Result<(), String> {
         "snapshot" | "wait" | "fill" | "click" | "extract" => web::run(&cmd, args, port, page),
         "evidence" => evidence::run(args, port, page),
         "results" => results::run(args, port, page),
+        "import" => import::run(args, port, page),
         "eval" => cmd_eval(args, port, page),
         "close" => {
             no_positional(&args, "close")?;
@@ -2485,6 +2487,13 @@ Eingabe
   oxyd-cli click <x> <y> | --selector <css>
   oxyd-cli fill --selector <css> <text> [--enter]
   wait/click/fill: alternativ --role <rolle> [--name <exakt>], --timeout-ms N
+
+Import
+  oxyd-cli import cookies --file <cookies.txt|json> [--format auto|netscape|json] [--profile default]
+  oxyd-cli import brave [--data bookmarks,history] [--profile default] [--brave-user-data <pfad>] [--dry-run]
+  Cookies: Export aus Brave (z. B. "Get cookies.txt LOCALLY" oder Cookie-Editor),
+           Import per CDP in das Profil (startet eigene headless-Sitzung).
+  Lesezeichen/Verlauf: direkt aus dem Brave-Profil (beide Browser geschlossen).
 
 Global
   --port <port>   CDP-Port auf 127.0.0.1 (Default 9222 oder OXYD_AGENT_PORT)

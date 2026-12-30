@@ -109,6 +109,35 @@ pub(super) fn recent() -> impl Iterator<Item = (String, String)> {
         .map(|visit| (visit.title, visit.url))
 }
 
+/// Mischt importierte Verlaufseintraege ein (dedupliziert per URL, neueste
+/// zuerst, begrenzt wie die Adressleiste). Gibt (neu, bereits vorhanden).
+pub(super) fn merge_imported(visits: Vec<super::super::import::ImportedVisit>) -> (usize, usize) {
+    let mut history = load_history();
+    let existing: std::collections::HashSet<String> =
+        history.iter().map(|visit| visit.url.clone()).collect();
+    let mut added = 0;
+    let mut skipped = 0;
+    for visit in visits {
+        if existing.contains(&visit.url) {
+            skipped += 1;
+            continue;
+        }
+        history.push(Visit {
+            title: visit.title,
+            url: visit.url,
+            last_visit: visit.last_visit,
+            visits: visit.visits.max(1),
+        });
+        added += 1;
+    }
+    history.sort_unstable_by_key(|visit| std::cmp::Reverse(visit.last_visit));
+    history.truncate(MAX_HISTORY);
+    if let Err(error) = save_history(&history) {
+        eprintln!("Verlauf-Import: {error}");
+    }
+    (added, skipped)
+}
+
 pub(super) fn clear_history() -> io::Result<()> {
     save_history(&[])
 }

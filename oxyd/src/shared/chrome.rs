@@ -2,6 +2,7 @@
 mod bookmarks;
 pub(crate) mod dialogs;
 pub(crate) mod editor;
+mod import_dialog;
 mod omnibox;
 pub(crate) mod pages;
 mod recovery;
@@ -59,6 +60,9 @@ const TAB_SEARCH: i32 = 43;
 const CLEAR_DOWNLOADS: i32 = 44;
 const IMPORT_BOOKMARKS: i32 = 45;
 const EXPORT_BOOKMARKS: i32 = 46;
+// 47..=53 belegt (OPEN_EXTERNAL sowie bis zu vier dynamische Download-
+// Anzeigeeinträge ab 50); 54..=79 frei, ab 80 Tab-/Download-Bereiche.
+const IMPORT_BROWSER: i32 = 54;
 const OPEN_EXTERNAL: i32 = 47;
 const PREV: i32 = 48;
 const SHORTCUTS: i32 = 49;
@@ -2377,6 +2381,7 @@ pub fn command(id: i32) {
             }
         }
         EXPORT_BOOKMARKS => bookmarks::prompt_export_html(),
+        IMPORT_BROWSER => pages::open("import"),
         NEW => new_tab(&home_url()),
         CLOSE => close_tab(),
         REOPEN => {
@@ -2655,6 +2660,10 @@ fn menu(button: &Button, action: Action) {
                 model.add_item(
                     EXPORT_BOOKMARKS,
                     Some(&CefString::from("Lesezeichen exportieren (HTML)…")),
+                );
+                model.add_item(
+                    IMPORT_BROWSER,
+                    Some(&CefString::from("Von anderem Browser importieren…")),
                 );
             }
             for (id, label) in [

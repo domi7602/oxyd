@@ -72,6 +72,7 @@ python tests/research.py --runs 5
 python tests/extract.py
 python tests/security.py
 python tests/sessions.py
+python tests/import.py
 python tests/tor_offline.py
 python tests/desktop.py
 python tests/relaunch.py
@@ -80,11 +81,14 @@ python tests/layout.py
 ```
 
 `tests/cef_version.py` und `tests/release_assets.py` laufen ebenfalls in
-`ci.yml` (zusammen mit den acht Browser-Suiten von `research.py` bis
-`dialogs.py` = zehn CI-Python-Tests). `tests/layout.py` prüft 100/125/150-%-
-Skalierung, Größenwechsel und Fokus im sichtbaren Testfenster **ohne**
-`SendInput` (nur `SetWindowPos` und Browser-lokales CDP) und ist aktuell nicht
-in `ci.yml` eingebunden.
+`ci.yml` (zusammen mit den neun Browser-Suiten von `research.py` bis
+`dialogs.py` = elf CI-Python-Tests). `tests/import.py` prüft den Cookie-Import
+per CDP (Persistenz über Sitzungen, laufende Sitzung, Profilwechsel-Schutz)
+und den Brave-Import (Lesezeichen-Ordner, Verlaufsfilter, Dedup, dry-run)
+offline mit lokalem HTTP-Server und Brave-Fixture-Profil. `tests/layout.py`
+prüft 100/125/150-%-Skalierung, Größenwechsel und Fokus im sichtbaren
+Testfenster **ohne** `SendInput` (nur `SetWindowPos` und Browser-lokales CDP)
+und ist aktuell nicht in `ci.yml` eingebunden.
 
 Live-Test für den Tor-Modus (**Opt-in, mit externem Tor-/Internet-Zugriff, NICHT
 Teil der Offline-Suite**):

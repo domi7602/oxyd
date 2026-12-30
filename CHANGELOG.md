@@ -1,5 +1,113 @@
 # Changelog
 
+## Unreleased
+
+### Von anderem Browser importieren (Edge-artiger Dialog)
+
+- **`oxyd://import` im …-Menü („Von anderem Browser importieren…"):** Dialog
+  zum Übernehmen von Lesezeichen, Verlauf und Cookies aus installierten
+  Chromium-Browsern (Brave, Chrome, Edge, Vivaldi – nur installierte werden
+  angeboten). Lesen und Entschlüsseln läuft in einem Hintergrundthread, das
+  Mischen in Oxyds Speicher und das Cookie-Setzen über CEFs CookieManager auf
+  dem UI-Thread; die Seite zeigt Fortschritt und Ergebnis (mit Fehlerursache
+  pro Datenart) und aktualisiert sich selbst.
+- **Lesezeichen und Verlauf voll autonom** direkt aus dem Quellprofil
+  (Bookmarks-JSON und History-SQLite liegen unverschlüsselt): Lesezeichen mit
+  Ordnerpfaden (Leiste wie in der Quelle, „other" unter `Weitere`, „synced"
+  unter `Mobile`, `javascript:` wird übersprungen, die sichtbare Leiste
+  aktualisiert sich sofort); Verlauf in den Omnibox-Speicher (max. 200) mit
+  denselben Regeln wie Oxyds Verlauf (keine URLs mit Zugangsdaten, keine
+  Onion-Adressen).
+- **Cookies: zwei Wege, ehrlich unterschieden.** Profil-Schlüssel älterer
+  Browser ohne App-Bound (v10) werden autonom über klassisches DPAPI
+  entschlüsselt. Seit Chromium 127 ist der Schlüssel app-bound: Der
+  Elevation-Service des Quell-Browsers wird per COM aufgerufen – exakt der
+  Weg aus Chromiums `app_bound_encryption_win.cc` (`CoCreateInstance` mit
+  gepinnten CLSID/IID je Browser-Flavor, `CoSetProxyBlanket` mit
+  PKT_PRIVACY/IMPERSONATE/DYNAMIC_CLOAKING, `IElevator::DecryptData`,
+  „APPB"-Präfix, BSTR-Rohbytes, v20 = Präfix+Nonce+Chiffre+Tag mit
+  AES-256-GCM) – die Pfad-Validierung in `caller_validation.cc` lehnt
+  fremde Prozesse aber **by Design** ab (0x8004A007, gegen das echte Brave
+  verifiziert): Der Schlüssel ist an den Installationspfad des Quell-Browsers
+  gebunden, kein anderer Browser – auch Edge nicht – kann solche Cookies
+  autonom übernehmen. Der Dialog erklärt das und bietet den legitimen Weg:
+  **Cookie-Export-Datei direkt im Dialog importieren** (native Dateiauswahl,
+  Netscape-`cookies.txt` und Cookie-Editor-JSON, automatische Formaterkennung,
+  Host-/Domain-Typ, Secure, HttpOnly, SameSite und Ablauf bleiben erhalten;
+  Oxyd verschlüsselt mit seinem eigenen Profilschlüssel neu). Brave-typische
+  v20-Profile zeigen so den klaren Grund statt stiller Import-Fehler; die
+  CLSIDs/IIDs sind pro Browser-Flavor gepinnt (Brave gegen Registry und
+  Typelib der installierten `elevation_service.exe` verifiziert:
+  IElevatorChrome-Flavor), Vivaldi ohne bekannte GUIDs bietet keine
+  Cookie-Entschlüsselung an (im Dialog begründet).
+- **Erweiterungen übernehmen (best effort):** Chromium speichert
+  installierte Erweiterungen entpackt unter `<profil>/Extensions/<id>/<v>/`;
+  der Import kopiert sie nach
+  `%LOCALAPPDATA%\Oxyd\extensions\<profil>\…` und registriert sie in
+  `%APPDATA%\Oxyd\<profil>.extensions.json`. CEF bietet **keine**
+  Load-Extension-API, und im OnBeforeCommandLineProcessing angehängte
+  Switches erreichen die Erweiterungs-Initialisierung nicht (nur die
+  OS-Kommandozeile des Browserprozesses zählt; beides gegen diese Version
+  verifiziert). Oxyd startet sich deshalb beim GUI-Start einmal **unsichtbar
+  vor der Fenster-Erstellung** mit `--load-extension` und einem
+  Marker-Switch neu; der Nachfolgeprozess wartet zuvor auf das Ende des
+  Vorgängers (ProcessSingleton, sonst „Opening in existing browser
+  session"). Ende-zu-Ende mit einer MV3-Erweiterung (Service Worker) gegen
+  den echten Start verifiziert. Ehrliche Grenzen im Dialog dokumentiert:
+  kein Store, keine Toolbar-Buttons/Popups, kein Auto-Update; einfache
+  Erweiterungen laufen, komplexe nur teilweise. Headless und private
+  Sitzungen laden wie bisher keine Erweiterungen.
+- Chromiums History-DB für `chrome://history` wird vom GUI-Import bewusst
+  nicht geschrieben (der laufende Prozess hält sie offen); sie mischt
+  weiterhin `oxyd-cli import brave` bei geschlossenem Oxyd.
+- **Neue Unit-Tests** (u. a. v10/v20-Blob-Roundtrip mit echtem AES-GCM,
+  DPAPI-Roundtrip, Netscape-/JSON-Cookie-Export-Parser mit Zeit- und
+  Host/Domain-Mapping, Chromium-Bookmarks-Baum, GUID-Parser, Ordner- und
+  URL-Filter, Erweiterungs-Erkennung/Übernahme) plus manueller Echttest
+  gegen installiertes Brave
+  (`cargo test -p oxyd --lib import -- --ignored`, Brave geschlossen).
+- `oxyd`: neue Abhängigkeiten `rusqlite` (bundled, Quell-DBs lesen),
+  `aes-gcm` und `base64`; `windows-sys` um `Win32_System_Com`, `_Ole`,
+  `_Rpc`, `Win32_System_Threading` und `Win32_Security_Cryptography`
+  erweitert.
+
+### Profildaten-Import per CLI
+
+- **`oxyd-cli import cookies --file <pfad>`:** Import von Cookie-Exporten im
+  Netscape-`cookies.txt`- und Cookie-Editor-JSON-Format per CDP
+  (`Storage.setCookies`, Fallback `Network.setCookies`) in ein Oxyd-Profil.
+  Der Import startet bei Bedarf eine eigene headless-Sitzung mit dem
+  Zielprofil und stoppt sie danach; eine bereits laufende Sitzung wird bei
+  passendem Profil übernommen (explizites `--profile` muss passen, sonst
+  Verweigerung). Cookies werden nie selbst entschlüsselt – Chromium
+  verschlüsselt sie mit dem eigenen Profilschlüssel. Brave-Cookies sind
+  app-bound verschlüsselt und brauchen deshalb einen Export aus Brave
+  (z. B. „Get cookies.txt LOCALLY" oder Cookie-Editor).
+- **`oxyd-cli import brave`:** Lesezeichen und Verlauf direkt aus dem
+  installierten Brave-Profil (Standardpfad `%LOCALAPPDATA%\BraveSoftware\...`,
+  per `--brave-user-data`/`--brave-profile` konfigurierbar, `--dry-run` zeigt
+  nur an). Lesezeichen landen mit Ordnerpfaden in Oxyds Lesezeichenleiste
+  (Leiste wie in Brave, „other" unter `Weitere`, „synced" unter `Mobile`,
+  `javascript:`-Lesezeichen werden übersprungen), der Verlauf im
+  Omnibox-Speicher (max. 200 Einträge, wie im Browser) und in Chromiums
+  History-DB für `chrome://history` – mit Originalzeitpunkten und Besuchen,
+  dedupliziert per URL. Gleiche Sicherheitsregeln wie im Browser: keine URLs
+  mit Zugangsdaten, keine Onion-Adressen, keine überlangen Adressen. Beide
+  Browser müssen dafür geschlossen sein; bei explizitem `--brave-user-data`
+  entfällt der Brave-Laufzeitcheck (Kopien/Testfixtures).
+- **Offline-Test `tests/import.py`** (in der CI aufgenommen): Cookie-Import
+  end-to-end gegen einen lokalen HTTP-Server (Persistenz über Sitzungen
+  hinweg, Übernahme laufender Sitzungen, Profilwechsel-Schutz, Fehlerfälle),
+  Brave-Import aus einem Fixture-Profil (Ordner-Mapping, Safe-URL-Filter,
+  Deduplizierung, Probelauf) und die History-DB-Mischung.
+
+### Build
+
+- `oxyd-cli`: neue Abhängigkeit `rusqlite` (bundled) für den
+  History-Import; `windows-sys` um `Win32_System_Diagnostics_ToolHelp`
+  erweitert (Prozess-Wächter: `import brave` verweigert bei laufendem
+  Brave oder Oxyd).
+
 ## 0.3.0-beta.1 – 2026-12-25
 
 ### Installer und Updates

@@ -128,6 +128,7 @@
     #brand svg { width:26px; height:26px }
     h1 { font-size:28px }
     .row, label, article { padding:13px 15px }
+  #import-result .row.error span:last-child { color:var(--warn, #e8896d) }
   }
   @media (max-width:740px) {
     body { padding:16px }
@@ -156,6 +157,7 @@
   </svg>Oxyd</button>
   <button data-page="workspaces"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="6" width="18" height="15" rx="3"/><path d="M7 3h10M3 11h18M10 11v10"/></svg>Arbeitsbereiche</button>
   <button data-page="research"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v15q5-2 10 1 5-3 10-1V5q-5-2-10 1v15"/></svg>Recherche</button>
+  <button data-page="import"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v10m-4-4 4 4 4-4"/><path d="M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>Import</button>
   <button data-page="mods"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3Z"/><path d="M12 12l8-4.5M12 12v9M12 12L4 7.5"/></svg>Mods</button>
   <button data-page="tor-internals"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18M3.5 9h17M3.5 15h17"/></svg>Tor-Internals</button>
   <button data-page="settings"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h5m5 0h8M3 18h10m5 0h3"/><circle cx="10.5" cy="6" r="2.5"/><circle cx="15.5" cy="18" r="2.5"/></svg>Einstellungen</button>
@@ -251,6 +253,30 @@
   <div id="research" hidden>
     <button id="export" class="primary"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>Als Markdown exportieren</button>
     <div id="sources"></div>
+  </div>
+  <div id="import" hidden>
+    <h2>Browser-Profil übernehmen</h2>
+    <section>
+      <label><span>Browser<small>Installierte Browser mit Profil auf diesem Rechner</small></span>
+        <select id="import-browser" aria-label="Quell-Browser"></select></label>
+      <label><span>Lesezeichen<small>Mit Ordnern, wie in der Quelle; neue URLs werden angehängt</small></span>
+        <input id="import-bookmarks" type="checkbox" role="switch" checked></label>
+      <label><span>Verlauf<small>Für die Vorschläge der Adressleiste (max. 200)</small></span>
+        <input id="import-history" type="checkbox" role="switch" checked></label>
+      <label><span>Cookies und Logins<small>Über den Elevation-Service des Quell-Browsers entschlüsselt – derselbe Weg, den Edge und Chrome beim Import nutzen. Quell-Browser vorher schließen.</small></span>
+        <input id="import-cookies" type="checkbox" role="switch" checked></label>
+      <label><span>Erweiterungen<small>Best effort: entpackt übernommen, nach dem Neustart von Oxyd aktiv. CEF lädt Erweiterungen ohne Store, ohne Toolbar-Buttons und ohne Auto-Update – einfache Erweiterungen funktionieren, komplexe nur teilweise.</small></span>
+        <input id="import-extensions" type="checkbox" role="switch" checked></label>
+      <p id="import-note" role="status"></p>
+      <div class="row"><span>Import<small>Läuft im Hintergrund; die Seite aktualisiert sich selbst</small></span>
+        <button id="import-run" class="primary">Importieren</button></div>
+    </section>
+    <h2>Cookies aus Exportdatei</h2>
+    <section>
+      <div class="row"><span>Cookie-Export einlesen<small>Für app-bound-verschlüsselte Browser (Brave, Chrome, Edge): Cookies dort einmalig exportieren – z. B. mit der Extension „Get cookies.txt LOCALLY“ – und die Datei hier importieren. Formate: cookies.txt (Netscape) und Cookie-Editor-JSON.</small></span>
+        <button id="import-cookies-file">Datei importieren…</button></div>
+    </section>
+    <div id="import-result" hidden></div>
   </div>
   <div id="mods" hidden>
     <h2>Startseiten-Hintergrund</h2>
@@ -389,6 +415,74 @@
     note.prepend(document.querySelector('nav [aria-current] svg').cloneNode(true));
     return note;
   }
+  let importTimer = null;
+  function importBrowsers() { return (state.import && state.import.browsers) || []; }
+  function renderImport() {
+    el('description').textContent = 'Lesezeichen, Verlauf und Cookies aus einem installierten Browser in dieses Profil übernehmen.';
+    const data = state.import || {};
+    const select = el('import-browser');
+    const keep = select.value;
+    select.replaceChildren();
+    for (const browser of importBrowsers()) {
+      const option = document.createElement('option');
+      option.value = browser.id;
+      option.textContent = browser.label;
+      select.append(option);
+    }
+    if (keep) select.value = keep;
+    const current = importBrowsers().find(browser => browser.id === select.value);
+    el('import-bookmarks').disabled = !current || !current.bookmarks;
+    el('import-history').disabled = !current || !current.history;
+    el('import-cookies').disabled = !current || !current.cookies;
+    el('import-extensions').disabled = !current || !current.extensions;
+    el('import-note').textContent = current && current.cookies_note ? current.cookies_note : '';
+    const running = data.running;
+    const run = el('import-run');
+    run.disabled = !!running || !importBrowsers().length;
+    run.textContent = running
+      ? `Import aus „${(importBrowsers().find(b => b.id === running) || {}).label || running}“ läuft …`
+      : 'Importieren';
+    const result = el('import-result');
+    result.replaceChildren();
+    const report = data.result;
+    if (report) {
+      result.hidden = false;
+      result.append(text('h2', report.file ? 'Cookie-Datei importiert' : 'Ergebnis'));
+      const section = document.createElement('section');
+      const rows = [
+        ['Lesezeichen', report.bookmarks, value => `${value.added} neu, ${value.skipped} bereits vorhanden`],
+        ['Verlauf', report.history, value => `${value.added} neu, ${value.skipped} bereits vorhanden`],
+        ['Cookies', report.cookies, value => `Übernommen: ${value.set}${value.of ? ` von ${value.of}` : ''}`],
+        ['Erweiterungen', report.extensions, value => `${value.adopted} übernommen – nach Neustart aktiv`],
+      ];
+      for (const [label, value, format] of rows) {
+        if (report.file && value === undefined) continue;
+        const row = document.createElement('div');
+        row.className = 'row';
+        const detail = !value ? 'nicht ausgewählt'
+          : value.error ? `Fehler: ${value.error}` : format(value);
+        row.append(text('span', label), text('span', detail));
+        if (value && value.error) row.classList.add('error');
+        section.append(row);
+      }
+      result.append(section);
+    } else {
+      result.hidden = true;
+    }
+    if (running && !importTimer) importTimer = setInterval(() => send('poll'), 700);
+    if (!running && importTimer) { clearInterval(importTimer); importTimer = null; }
+  }
+  el('import-run').onclick = () => {
+    if (el('import-run').disabled) return;
+    send('run', {
+      browser: el('import-browser').value,
+      bookmarks: el('import-bookmarks').checked,
+      history: el('import-history').checked,
+      cookies: el('import-cookies').checked,
+      extensions: el('import-extensions').checked,
+    });
+  };
+  el('import-cookies-file').onclick = () => send('cookies_file');
   function renderSpaces() {
     const spaces = el('spaces');
     spaces.replaceChildren();
@@ -642,6 +736,7 @@
     el('notice').textContent = state.notice || '';
     if (state.page === 'workspaces') renderSpaces();
     else if (state.page === 'research') renderSources();
+    else if (state.page === 'import') renderImport();
     else if (state.page === 'mods') renderMods();
     else if (state.page === 'tor-internals') renderTor();
     else if (state.page === 'shortcuts') {

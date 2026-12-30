@@ -424,6 +424,89 @@ fn extensions_disabled(headless: bool, private: bool) -> bool {
     headless || private
 }
 
+/// Marker-Switch, der den Erweiterungs-Neustart als erledigt markiert
+/// (Schleifenschutz in `relaunch_with_extensions`).
+const EXTENSIONS_MARKER: &str = "oxyd-extensions-applied";
+
+/// Wartet (max. ~10 s), bis der Vorgaenger-Prozess des Erweiterungs-
+/// Neustarts beendet ist. Ohne diese Wartezeit wuerde Chromiums
+/// ProcessSingleton den neuen Prozess an den noch lebenden ersten Browser
+/// weiterleiten („Opening in existing browser session") und die Erweiterung
+/// nicht laden (gegen diese Version verifiziert).
+pub(crate) fn wait_for_relaunch_parent(cl: &CommandLine) {
+    let raw =
+        CefString::from(&cl.switch_value(Some(&CefString::from("oxyd-extensions-wait-pid"))))
+            .to_string();
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return;
+    };
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+    // Standard-Win32-Zugriffsrecht (windows-sys 0.61 exportiert es nicht).
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    let handle = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if handle.is_null() {
+        return; // Vorgaenger ist bereits weg.
+    }
+    unsafe {
+        // WAIT_TIMEOUT = 0x102: max. 10 s, dann trotzdem weiter (Best effort).
+        WaitForSingleObject(handle, 10_000);
+        CloseHandle(handle);
+    }
+}
+
+/// CEF bietet keine Load-Extension-API, und im OnBeforeCommandLineProcessing
+/// angehaengte Switches erreichen Chromows Erweiterungs-Initialisierung
+/// nicht – nur die OS-Kommandozeile des Browserprozesses zaehlt (gegen diese
+/// Version verifiziert: direkt angehaengt laeuft die Erweiterung, per
+/// Callback nicht). Oxyd startet sich deshalb einmal **vor** der Fenster-
+/// Erstellung mit `--load-extension` und dem Marker neu; dieser Prozess
+/// beendet sich sauber, ohne dass etwas sichtbar flackert. Gibt `true`
+/// zurueck, wenn neu gestartet wurde und der Aufrufer sofort enden soll.
+pub(crate) fn relaunch_with_extensions(cl: &CommandLine) -> bool {
+    if cl.has_switch(Some(&CefString::from(EXTENSIONS_MARKER))) != 0
+        || cl.has_switch(Some(&CefString::from("load-extension"))) != 0
+        || private()
+        || super::headless_requested(cl)
+    {
+        return false;
+    }
+    let Some(profile) = profile() else {
+        return false;
+    };
+    let paths = super::import::adopted_extensions(profile);
+    if paths.is_empty() {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let joined = paths
+        .iter()
+        .map(|path| path.display().to_string())
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut command = std::process::Command::new(&exe);
+    // Nutzerargumente erhalten (URL, --tor, --private, ...); der Browser-
+    // Prozess laeuft ohnehin mit genau diesen Argumenten.
+    for arg in std::env::args_os().skip(1) {
+        if arg.to_string_lossy() == format!("--{EXTENSIONS_MARKER}") {
+            continue;
+        }
+        command.arg(arg);
+    }
+    command
+        .arg(format!("--load-extension={joined}"))
+        .arg(format!("--{EXTENSIONS_MARKER}"))
+        // Der neue Prozess wartet auf unser Ende, bevor Chromium den
+        // Profilordner (ProcessSingleton) erneut belegt.
+        .arg(format!("--oxyd-extensions-wait-pid={}", std::process::id()));
+    if let Some(dir) = exe.parent() {
+        command.current_dir(dir);
+    }
+    command.spawn().is_ok()
+}
+
 pub fn configure(cl: &CommandLine) {
     let flag = |name: &str| cl.append_switch(Some(&CefString::from(name)));
     let value = |name: &str, v: &str| {

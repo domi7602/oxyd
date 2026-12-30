@@ -32,6 +32,52 @@ pub(super) struct Bar {
     dirty: bool,
 }
 
+/// Mischt importierte Lesezeichen (Titel, URL, Ordnerpfad) ein. Neue URLs
+/// werden angehaengt (leere Titel wie im GUI: URL als Titel), Ordnerpfade im
+/// Stoß und nur fuer neue URLs gesetzt. Gibt (neu, bereits vorhanden).
+pub(super) fn merge_imported(items: Vec<(String, String, String)>) -> (usize, usize) {
+    let mut added = 0;
+    let mut skipped = 0;
+    let mut folders: Vec<(String, String)> = Vec::new();
+    let entries_result = change(|entries| {
+        for (title, url, folder) in items {
+            if entries.iter().any(|(_, link)| link == &url) {
+                skipped += 1;
+                continue;
+            }
+            let title = if title.trim().is_empty() || title == "Oxyd" {
+                url.clone()
+            } else {
+                title
+            };
+            if !folder.is_empty() {
+                folders.push((url.clone(), folder));
+            }
+            entries.push((title, url));
+            added += 1;
+        }
+    });
+    if let Err(e) = entries_result {
+        eprintln!("Oxyd: Lesezeichen-Import: {e}");
+        return (0, skipped);
+    }
+    if let Err(e) = mutate_folders(|map| {
+        let mut changed = false;
+        for (url, folder) in folders {
+            if let Some(normalized) = normalize_folder_path(&folder)
+                && !map.contains_key(&url)
+            {
+                map.insert(url, normalized);
+                changed = true;
+            }
+        }
+        changed
+    }) {
+        eprintln!("Oxyd: Lesezeichen-Ordner-Import: {e}");
+    }
+    (added, skipped)
+}
+
 fn path() -> io::Result<std::path::PathBuf> {
     Preferences::path()
         .map(|p| p.with_extension("bookmarks.json"))

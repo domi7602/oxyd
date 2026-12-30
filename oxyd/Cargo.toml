@@ -14,8 +14,11 @@ adblock = { version = "0.13.7", default-features = false, features = ["embedded-
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 sha2 = "0.10"
+base64 = "0.23"
 cef = { version = "158.1.1+158.0.7" }
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+aes-gcm = "0.10"
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_UI_WindowsAndMessaging", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_System_Com", "Win32_System_Ole", "Win32_System_Rpc", "Win32_Security_Cryptography"] }
 
 [build-dependencies]
 winres = "0.1"

@@ -46,6 +46,7 @@ pub(super) fn identify(url: &str) -> Option<&'static str> {
         "mods" if persistent() => Some("mods"),
         "workspaces" if persistent() => Some("workspaces"),
         "research" if persistent() => Some("research"),
+        "import" if persistent() => Some("import"),
         _ => None,
     }
 }
@@ -62,6 +63,7 @@ pub(super) fn address(url: &str) -> std::borrow::Cow<'_, str> {
         Some("mods") => std::borrow::Cow::Borrowed("oxyd://mods"),
         Some("workspaces") => std::borrow::Cow::Borrowed("oxyd://workspaces"),
         Some("research") => std::borrow::Cow::Borrowed("oxyd://research"),
+        Some("import") => std::borrow::Cow::Borrowed("oxyd://import"),
         _ => std::borrow::Cow::Borrowed(url),
     }
 }
@@ -74,6 +76,7 @@ fn manager_page(target: &str, is_persistent: bool) -> Option<&'static str> {
         "mods" if is_persistent => Some("mods"),
         "workspaces" if is_persistent => Some("workspaces"),
         "research" if is_persistent => Some("research"),
+        "import" if is_persistent => Some("import"),
         _ => None,
     }
 }
@@ -320,6 +323,8 @@ pub(super) fn refresh() {
             json!(UI.with_borrow_mut(|ui| ui.map(|ui| std::mem::take(&mut ui.notice))));
         if page == "mods" {
             state["mods"] = mods::ui_state(mode);
+        } else if page == "import" {
+            state["import"] = super::import_dialog::ui_state();
         } else if page == "tor-internals" {
             let active = session::tor();
             let info: Option<Value> = if active {
@@ -516,6 +521,20 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             mods::set_background(mode, value)?;
         }
         ("tor-internals", "refresh") => {}
+        ("import", "run") if persistent() => {
+            super::import_dialog::start(
+                get("browser"),
+                get("bookmarks") == "true",
+                get("history") == "true",
+                get("cookies") == "true",
+                get("extensions") == "true",
+            )
+            .map_err(io::Error::other)?;
+        }
+        ("import", "cookies_file") if persistent() => {
+            super::import_dialog::prompt_cookie_file();
+        }
+        ("import", "poll") if persistent() => {}
         ("tor-internals", "open_tor") => {
             session::open(true, None);
             notice("Tor-Fenster wird gestartet…".into());

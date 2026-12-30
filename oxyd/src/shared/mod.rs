@@ -8,6 +8,7 @@ pub mod chrome;
 pub mod cdp;
 pub mod control;
 pub mod icons;
+pub mod import;
 pub mod mods;
 pub mod resources;
 pub mod session;
@@ -179,6 +180,15 @@ pub fn run_main(sandbox_info: *mut u8) -> i32 {
     }
 
     session::init_profile(&cmd_line);
+
+    // Uebernommene Erweiterungen brauchen die OS-Kommandozeile des Browser-
+    // prozesses (CEF ohne Load-Extension-API): einmal unsichtbar neu starten,
+    // bevor Fenster oder Profil angelegt werden. Der gestartete Nachfolger
+    // wartet zuvor auf das Ende dieses Prozesses (ProcessSingleton).
+    session::wait_for_relaunch_parent(&cmd_line);
+    if session::relaunch_with_extensions(&cmd_line) {
+        return 0;
+    }
 
     // Auch bei leerem cache_path kann CEF Default/ unter root_cache_path
     // anlegen. Ein unbenannter Agent braucht deshalb einen eigenen Cache.
