@@ -120,6 +120,59 @@ def check(tmp, scale):
                              if t['title'] == 'Einstellungen'), None))
         ws = manager['webSocketDebuggerUrl']
         assert cdp_eval(ws, 'devicePixelRatio') == scale
+        assert cdp_eval(ws, """(() => {
+            const sent = [];
+            const originalSend = window.send;
+            try {
+                window.send = (op, data = {}) => sent.push({op, data});
+                document.getElementById('update-check').click();
+            } finally {
+                window.send = originalSend;
+            }
+            return sent.length === 1 && sent[0].op === 'update_check' &&
+                Object.keys(sent[0].data).length === 0;
+        })()"""), 'Manuelle Update-Suche sendet update_check'
+        assert cdp_eval(ws, """(() => {
+            try {
+                renderOxyd(state);
+            } catch {
+                return false;
+            }
+            return !document.querySelector('#settings section p:last-child').hidden;
+        })()"""), 'Informationelle Update-Hinweise werden ohne Fehler gerendert'
+        assert cdp_eval(ws, """(() => {
+            renderOxyd({...state, update:{...state.update, result:{}, error:''}});
+            return document.getElementById('update-notes').hidden &&
+                document.getElementById('update-error').hidden;
+        })()"""), 'Leere Update-Platzhalter bleiben ausgeblendet'
+        assert cdp_eval(ws, """(() => {
+            const data = {...state, update:{...state.update, installed:true,
+                result:{status:'available', version:'9.9.0', size:42}, error:''}};
+            renderOxyd(data);
+            const availableShown = !document.getElementById('update-available').hidden;
+            renderOxyd({...data, update:{...data.update, result:{}}});
+            return availableShown && document.getElementById('update-available').hidden;
+        })()"""), 'Update-Statuszeile folgt dem dynamischen Update-Zustand'
+        assert cdp_eval(ws, """(() => {
+            const sent = [];
+            const originalSend = window.send;
+            try {
+                renderOxyd({...state, update:{...state.update, installed:true, running:'',
+                    result:{status:'available', version:'9.9.0', size:42}, error:''}});
+                window.send = (op, data = {}) => sent.push({op, data});
+                const install = document.getElementById('update-install');
+                install.click();
+                const armed = install.dataset.ready === 'true' &&
+                    install.textContent === 'Bestätigen' && sent.length === 0;
+                install.click();
+                return armed && sent.length === 1 && sent[0].op === 'update_install' &&
+                    sent[0].data.version === '9.9.0' && !install.dataset.ready &&
+                    install.textContent === 'Update installieren';
+            } finally {
+                window.send = originalSend;
+            }
+        })()"""), 'Update-Installation erfordert weiterhin zwei Klicks'
+        cdp_eval(ws, "renderOxyd({...state, update:{...state.update, result:{}, error:''}})")
         wait_until('Suchmaschine in Einstellungen synchronisiert',
             lambda: cdp_eval(ws, "document.getElementById('search')?.value === 'brave'"))
         assert cdp_eval(ws, "getComputedStyle(document.querySelector('h1')).outlineStyle === 'none'"), \
@@ -132,7 +185,8 @@ def check(tmp, scale):
                 field.value = {json.dumps(query)};
                 field.dispatchEvent(new Event('input'));
                 return [...document.querySelectorAll('#settings section > *')]
-                    .filter(row => row.offsetWidth).map(row => row.querySelector('[id]').id);
+                    .filter(row => row.offsetWidth).map(row => row.querySelector('[id]')?.id)
+                    .filter(Boolean);
             }})()""")
 
         assert filter_settings('  COOKIES ') == ['keep_session_cookies'], 'Einstellungsfilter'
@@ -144,7 +198,7 @@ def check(tmp, scale):
             cdp_request(ws, 'Input.dispatchKeyEvent', dict(type=event, key='Escape', code='Escape',
                         windowsVirtualKeyCode=27))
         assert cdp_eval(ws, "document.getElementById('settings-filter').value === ''")
-        assert len(filter_settings('')) == 8
+        assert len(filter_settings('')) == 9
         cdp_eval(ws, 'window.savedSettings = state; renderOxyd({...state,persistent:false})')
         assert filter_settings('Datenschutz') == []
         assert 'hide_links' not in filter_settings('')

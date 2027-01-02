@@ -14,12 +14,24 @@ path = "src/main.rs"
 name = "oxyd-tor-fixture"
 path = "src/bin/tor_fixture.rs"
 
+# Release-Werkzeug fuer signierte Update-Manifeste; wird nicht ins Bundle kopiert.
+[[bin]]
+name = "oxyd-update-sign"
+path = "src/bin/update_sign.rs"
+
+[features]
+update-test = []
+
 [dependencies]
 serde_json = "1"
+serde = { version = "1", features = ["derive"] }
 base64 = "0.23"
 sha2 = "0.10"
 tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+semver = "1"
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp"] }

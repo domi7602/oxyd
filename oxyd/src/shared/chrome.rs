@@ -9,6 +9,7 @@ mod recovery;
 pub(crate) mod research;
 pub(crate) mod tabs;
 mod tabs_menu;
+mod update_dialog;
 use super::theme::{self, Mode};
 use cef::*;
 use std::cell::RefCell;

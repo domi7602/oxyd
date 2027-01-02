@@ -321,7 +321,9 @@ pub(super) fn refresh() {
     } else {
         state["notice"] =
             json!(UI.with_borrow_mut(|ui| ui.map(|ui| std::mem::take(&mut ui.notice))));
-        if page == "mods" {
+        if page == "settings" {
+            state["update"] = super::update_dialog::ui_state();
+        } else if page == "mods" {
             state["mods"] = mods::ui_state(mode);
         } else if page == "import" {
             state["import"] = super::import_dialog::ui_state();
@@ -543,6 +545,13 @@ fn handle(page: &str, action: &str) -> io::Result<()> {
             session::tor_newnym()?;
             notice("Neue Tor-Identität angefordert (SIGNAL NEWNYM).".into());
         }
+        ("settings", "update_check") => {
+            super::update_dialog::start_check().map_err(io::Error::other)?;
+        }
+        ("settings", "update_install") => {
+            super::update_dialog::start_install(get("version")).map_err(io::Error::other)?;
+        }
+        ("settings", "update_poll") => {}
         ("home", "search") => {
             let mut prefs = PREFS.with_borrow(|p| *p);
             prefs.search = SearchEngine::parse(get("value"))

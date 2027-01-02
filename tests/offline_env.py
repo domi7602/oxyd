@@ -53,6 +53,8 @@ def prepare_env(base: Path) -> dict:
         'OXYD_HEADLESS',
         'OXYD_VIEWPORT',
         'OXYD_CONTROL_SOCKET',
+        'OXYD_UPDATE_MANIFEST_URL',
+        'OXYD_UPDATE_PUBLIC_KEY',
     ):
         env.pop(key, None)
     return env

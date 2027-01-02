@@ -32,15 +32,15 @@ sicherer.
 
 **Abnahme (automatisiert auf `windows-latest` in der CI):**
 `tests/research.py`, `tests/extract.py`, `tests/security.py`,
-`tests/sessions.py`, `tests/import.py`, `tests/tor_offline.py`,
-`tests/desktop.py`, `tests/relaunch.py` und `tests/dialogs.py` laufen offline
+`tests/sessions.py`, `tests/import.py`, `tests/update.py`,
+`tests/tor_offline.py`, `tests/desktop.py`, `tests/relaunch.py` und `tests/dialogs.py` laufen offline
 (lokale HTTP-Server bzw. lokales Tor-Fixture, keine externen
 Netzwerkzugriffe). Unit-Tests
 (`--lib`, `--test engine`, `oxyd-cli`) und Clippy mit `-D warnings` sind grün.
 
 ## 2 · Sicherheitsniveau für den Alltag
 
-**Status: Sandbox aktiv und getestet; Code-Signing und Updates noch offen.**
+**Status: Sandbox und signierter Update-Pfad umgesetzt; Authenticode-Signatur noch offen.**
 
 - Umgesetzt:
   - **CEF-Renderer-Sandbox unter Windows aktiv:** Nach CEFs Bootstrap-Modell
@@ -53,12 +53,15 @@ Netzwerkzugriffe). Unit-Tests
   - Loopback-CDP ist default-aus und schützt nachweislich gegen WebSocket-/
     CORS-/CSRF-Zugriffe aus Webinhalten; `oxyd-ui:`-Aktionen sind durch Token,
     Geste und Absender-URL gesperrt; Zustandsdateien werden atomar geschrieben.
+  - **Signierte manuelle Auto-Updates:** `oxyd-cli update check` prüft ein
+    Ed25519-signiertes Manifest und das Installationspaket, `update install`
+    wiederholt die Prüfung unmittelbar vor dem Start. Die Einstellungen bieten
+    Suche und bestätigte Installation; `tests/update.py` deckt den Pfad offline ab.
 - **Offen:**
-  1. **Code-Signing für Windows-Builds** (Signatur-Zertifikat; danach müssen
+  1. **Authenticode-Signing für Windows-Builds** (Signatur-Zertifikat; danach müssen
      `oxyd.exe` und `oxyd.dll` mit demselben Zertifikat signiert sein, weil CEFs
      Bootstrap sonst die Prüfung verweigert) und `SHA256SUMS`-Verifikation in der
      README dokumentieren.
-  2. Automatische Windows-Updates (bzw. klarer Installer-Upgrade-Pfad).
 
 **Abnahme:** Erfüllt – `tests/security.py` prüft in CI und lokal `--no-sandbox`-
 Freiheit und die Token-Integrität (`Untrusted`/`Low`) aller Renderer-Prozesse;
@@ -261,21 +264,27 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
 **Status: Windows-CI aktiv, Release-Workflow Windows-only.**
 
 - `.github/workflows/ci.yml` baut unter `windows-latest` Release und Bundle,
-  führt Unit-/Engine-Tests, Clippy und alle elf CI-Python-Tests aus (darunter
-  neun Offline-Browser-Integrationstests inkl. `tests/import.py`,
-  `tests/tor_offline.py` sowie `tests/desktop.py`, `tests/relaunch.py` und
-  `tests/dialogs.py` mit sichtbarem Fenster) und prüft `cargo audit` auf Windows.
+  führt Unit-/Engine-Tests, Clippy und alle zwölf CI-Python-Tests aus (darunter
+  zehn Offline-Browser-/Update-Integrationstests inkl. `tests/import.py`,
+  `tests/update.py`, `tests/tor_offline.py` sowie `tests/desktop.py`,
+  `tests/relaunch.py` und `tests/dialogs.py` mit sichtbarem Fenster) und prüft
+  `cargo audit` auf Windows.
 - `.github/workflows/release.yml` ruft für den Release-Commit dieselbe CI auf.
   Erst nach erfolgreichem Windows-Testlauf und `cargo audit` wird das geprüfte
   Bundle ohne Neubau als Installer, Portable ZIP und `SHA256SUMS` verpackt.
+  Das Update-Manifest wird mit `OXYD_UPDATE_SIGNING_KEY` per Ed25519 signiert;
+  der separate `updates`-Release wird vorgezogen, versionierte Assets bleiben
+  unverändert.
   Nur der Veröffentlichungsjob hat Schreibrechte. Ein vorhandener Tag muss
   auf den geprüften Commit zeigen. Nur beim manuellen Start darf ein fehlender
-  Tag für diesen Commit angelegt werden. Bestehende Releases werden nicht überschrieben.
+  Tag für diesen Commit angelegt werden. Versionierte Releases werden nicht
+  überschrieben; nur der separate `updates`-Kanal wird auf das neue signierte
+  Manifest vorgezogen.
 - Stand: `0.3.0-beta.1` ist als Pre-Release auf GitHub veröffentlicht
   (Tag `v0.3.0-beta.1` auf `6708331`). Der CI- und Release-Workflow (inkl.
   `cargo audit`, isoliertem Installer-Test und allen Offline-Suiten) ist
   vollständig grün durchgelaufen und hat `oxyd_0.3.0-beta.1_win64_setup.exe`,
   `oxyd_0.3.0-beta.1_win64_portable.zip` und `SHA256SUMS` veröffentlicht; der
   `README.md`-Hinweis zeigt auf das Release. Als Nächstes folgen die offenen
-  Sicherheits- und Alltagspunkte aus §2–§4 (Code-Signing, Auto-Update,
+  Sicherheits- und Alltagspunkte aus §2–§4 (Authenticode-Signing,
   mehrtägige Win-11-Erprobung, Tor unter Zensur/Conjure-Wiederholung).

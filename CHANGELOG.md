@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Signierte manuelle Auto-Updates
+
+- **`oxyd://settings` → Updates:** Manuelle Update-Suche im Hintergrund mit
+  sichtbarem Ergebnis und bestätigter Installation. Der Browser-UI-Thread wartet
+  nicht auf Netzwerk oder Hashing. Portable Builds werden nicht in den
+  Standard-Installationspfad umgeleitet.
+- **Ed25519-signierter Update-Kanal:** `oxyd-update-sign` erzeugt das Manifest
+  `oxyd.update.v1` mit exakter Windows-Installer-URL, Größe und SHA-256 sowie
+  eine 64-Byte-Detached-Signatur. `oxyd-cli update check` prüft Signatur, Schema,
+  Semver und Paket und lädt nur neuere Versionen. `oxyd-cli update install`
+  verifiziert Manifest und Paket unmittelbar vor dem Installer-Start erneut;
+  Downgrades, Fremd-URLs und manipulierte Downloads scheitern fail-closed.
+- **Release-Workflow:** Versionierte Installer-/ZIP-Assets bleiben unverändert.
+  Ein separater `updates`-Release trägt das jeweils aktuelle signierte Manifest.
+  Der private Schlüssel wird als `OXYD_UPDATE_SIGNING_KEY` in GitHub Actions
+  erwartet, der öffentliche Schlüssel ist im Client eingebettet.
+- **Offline-Test `tests/update.py`:** Erzeugt einen separaten Testschlüssel,
+  signiert einen lokalen Installer und prüft Download sowie Manipulationsschutz
+  komplett über Loopback ohne externes Netz.
+
 ### Von anderem Browser importieren (Edge-artiger Dialog)
 
 - **`oxyd://import` im …-Menü („Von anderem Browser importieren…"):** Dialog

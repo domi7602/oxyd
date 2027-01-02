@@ -49,12 +49,15 @@ jobs:
     timeout-minutes: 30
     env:
       VERSION: ${{ needs.version.outputs.value }}
+      CARGO_INCREMENTAL: "0"
+      RUST_MIN_STACK: "33554432"
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: oxyd-win64-${{ github.sha }}
           path: stage
@@ -88,7 +91,43 @@ jobs:
             "$($_.Hash.ToLower())  $(Split-Path $_.Path -Leaf)"
           } | Out-File -Encoding ascii "dist\SHA256SUMS"
 
-      - uses: actions/upload-artifact@v7
+      - name: Update-Signaturwerkzeug bauen
+        shell: pwsh
+        run: |
+          cargo build --release --locked -p oxyd-cli --bin oxyd-update-sign
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Signiertes Update-Manifest erzeugen
+        shell: pwsh
+        env:
+          OXYD_UPDATE_SIGNING_KEY: ${{ secrets.OXYD_UPDATE_SIGNING_KEY }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:OXYD_UPDATE_SIGNING_KEY)) {
+            throw 'OXYD_UPDATE_SIGNING_KEY fehlt; kein ungesichertes Update-Manifest veröffentlichen'
+          }
+          $keyFile = Join-Path $env:RUNNER_TEMP ('oxyd-update-' + [guid]::NewGuid() + '.key')
+          try {
+            [IO.File]::WriteAllText($keyFile, $env:OXYD_UPDATE_SIGNING_KEY.Trim() + [Environment]::NewLine, [Text.UTF8Encoding]::new($false))
+            $keyMatch = Select-String -LiteralPath 'oxyd-cli/src/update.rs' -Pattern 'const DEFAULT_PUBLIC_KEY: &str = "([0-9a-f]{64})";' | Select-Object -First 1
+            if (-not $keyMatch) { throw 'DEFAULT_PUBLIC_KEY ist im Client nicht auffindbar' }
+            $embeddedPublicKey = $keyMatch.Matches[0].Groups[1].Value
+            if ($embeddedPublicKey -match '^0{64}$') {
+              throw 'DEFAULT_PUBLIC_KEY ist noch der Platzhalter; zuerst den öffentlichen Update-Schlüssel im Client einbetten'
+            }
+            $derivedPublicKey = (& target\release\oxyd-update-sign.exe pubkey --key $keyFile | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0) { throw 'Öffentlicher Schlüssel konnte nicht aus dem Secret abgeleitet werden' }
+            if ($derivedPublicKey -cne $embeddedPublicKey) {
+              throw 'OXYD_UPDATE_SIGNING_KEY passt nicht zum eingebetteten DEFAULT_PUBLIC_KEY'
+            }
+            $setup = "dist\oxyd_$($env:VERSION)_win64_setup.exe"
+            $url = "https://github.com/domi7602/oxyd/releases/download/v$($env:VERSION)/oxyd_$($env:VERSION)_win64_setup.exe"
+            & target\release\oxyd-update-sign.exe manifest --key $keyFile --setup $setup --version $env:VERSION --url $url --notes "Oxyd $env:VERSION" --out dist\update.json
+            if ($LASTEXITCODE -ne 0) { throw 'Update-Manifest konnte nicht signiert werden' }
+          } finally {
+            Remove-Item -LiteralPath $keyFile -Force -ErrorAction SilentlyContinue
+          }
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: oxyd-dist-${{ github.sha }}
           path: dist/
@@ -102,13 +141,15 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
-    concurrency: release-v${{ needs.version.outputs.value }}
+    concurrency:
+      group: oxyd-release-publish
+      cancel-in-progress: false
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: oxyd-dist-${{ github.sha }}
           path: dist
@@ -140,5 +181,79 @@ jobs:
           if ($env:VERSION.Contains('-')) {
             $releaseArgs += '--prerelease'
           }
-          gh release create @releaseArgs
+          $existingRelease = gh release view $tag --json assets | ConvertFrom-Json
+          if ($LASTEXITCODE -eq 0) {
+            # Nach einem Fehler in einem spaeteren Schritt nur pruefen und
+            # fortsetzen; vorhandene Versions-Assets niemals ersetzen.
+            $remoteAssets = @($existingRelease.assets)
+            foreach ($file in $files) {
+              $assetName = Split-Path $file -Leaf
+              $localHash = (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLower()
+              $matchingAssets = @($remoteAssets | Where-Object { $_.name -eq $assetName -and $_.size -gt 0 })
+              if ($matchingAssets.Count -ne 1) {
+                throw "Versioniertes Release $tag ist unvollstaendig oder mehrdeutig: $assetName"
+              }
+              if ([string]$matchingAssets[0].digest -ine "sha256:$($localHash)") {
+                throw "Version $tag wurde mit anderen Artefakten veroeffentlicht ($assetName); neue Version bauen statt gleiche Version zu ueberschreiben"
+              }
+            }
+            Write-Host "Versioniertes Release $tag ist vollstaendig; keine Assets veraendert."
+          } else {
+            gh release create @releaseArgs
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          # Versionierte Releases bleiben unveraendert. Nur der separate,
+          # signierte Update-Zeiger wird auf das neue Manifest vorgezogen.
+          $updateFiles = @('dist/update.json', 'dist/update.json.sig')
+          foreach ($file in $updateFiles) {
+            if ((Get-Item -LiteralPath $file -ErrorAction Stop).Length -eq 0) { throw "Leere Datei: $file" }
+          }
+          $existingUpdateJson = gh release view updates --json assets
+          if ($LASTEXITCODE -eq 0) {
+            $existingUpdateAssets = @(($existingUpdateJson | ConvertFrom-Json).assets)
+            $hasUpdateManifest = @($existingUpdateAssets | Where-Object { $_.name -eq 'update.json' }).Count -gt 0
+            gh release edit updates --latest=false
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if ($hasUpdateManifest) {
+              $previousDir = Join-Path $env:RUNNER_TEMP ('oxyd-previous-update-' + [guid]::NewGuid())
+              New-Item -ItemType Directory -Path $previousDir | Out-Null
+              gh release download updates --pattern update.json --dir $previousDir
+              if ($LASTEXITCODE -ne 0) { throw 'Bisheriges Update-Manifest ist nicht lesbar; kein Clobber' }
+              $previousManifest = Get-Content -LiteralPath (Join-Path $previousDir 'update.json') -Raw -Encoding utf8 | ConvertFrom-Json
+              $currentVersion = [System.Management.Automation.SemanticVersion]::Parse([string]$previousManifest.version)
+              $candidateVersion = [System.Management.Automation.SemanticVersion]::Parse($env:VERSION)
+              if ($candidateVersion -lt $currentVersion) {
+                Write-Host "Aelteres Update $candidateVersion wird nicht ueber $currentVersion veroeffentlicht."
+                exit 0
+              }
+              if ($candidateVersion -eq $currentVersion) {
+                $existingManifestHash = (Get-FileHash -LiteralPath (Join-Path $previousDir 'update.json') -Algorithm SHA256).Hash.ToLower()
+                $candidateManifestHash = (Get-FileHash -LiteralPath 'dist/update.json' -Algorithm SHA256).Hash.ToLower()
+                if ($existingManifestHash -ne $candidateManifestHash) {
+                  throw "Update $candidateVersion ist bereits mit anderem Manifest veroeffentlicht; neue Version bauen statt gleiche Version zu ueberschreiben"
+                }
+                $hasUpdateSignature = @($existingUpdateAssets | Where-Object { $_.name -eq 'update.json.sig' }).Count -eq 1
+                $signatureMatches = $false
+                $candidateSignatureHash = (Get-FileHash -LiteralPath 'dist/update.json.sig' -Algorithm SHA256).Hash.ToLower()
+                if ($hasUpdateSignature) {
+                  $signatureAsset = @($existingUpdateAssets | Where-Object { $_.name -eq 'update.json.sig' })[0]
+                  $signatureMatches = [string]$signatureAsset.digest -ieq "sha256:$($candidateSignatureHash)"
+                }
+                if ($signatureMatches) {
+                  Write-Host "Update $candidateVersion und Signatur sind bereits byteidentisch veroeffentlicht."
+                  exit 0
+                }
+                gh release upload updates 'dist/update.json.sig' --clobber
+                if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                Write-Host "Fehlende oder abweichende Update-Signatur fuer $candidateVersion wurde ergaenzt."
+                exit 0
+              }
+            } else {
+              Write-Host 'Update-Kanal hat noch kein Manifest; der Retry laedt beide Dateien hoch.'
+            }
+            # Nur eine strikt neuere Version erreicht diesen Clobber-Upload.
+            gh release upload updates @updateFiles --clobber
+          } else {
+            gh release create updates @updateFiles --target $env:GITHUB_SHA --title 'Oxyd Update-Kanal' --notes 'Signierte Metadaten fuer Oxyds automatische Updates' --latest=false
+          }
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

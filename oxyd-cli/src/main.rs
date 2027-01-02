@@ -21,6 +21,8 @@ use tungstenite::stream::MaybeTlsStream;
 mod evidence;
 mod import;
 mod results;
+mod update;
+mod update_url;
 mod web;
 
 static INSTANCE_PORT: std::sync::OnceLock<u16> = std::sync::OnceLock::new();
@@ -245,6 +247,7 @@ fn run() -> Result<(), String> {
         "snapshot" | "wait" | "fill" | "click" | "extract" => web::run(&cmd, args, port, page),
         "evidence" => evidence::run(args, port, page),
         "results" => results::run(args, port, page),
+        "update" => update::run(args),
         "import" => import::run(args, port, page),
         "eval" => cmd_eval(args, port, page),
         "close" => {
@@ -2487,6 +2490,10 @@ Eingabe
   oxyd-cli click <x> <y> | --selector <css>
   oxyd-cli fill --selector <css> <text> [--enter]
   wait/click/fill: alternativ --role <rolle> [--name <exakt>], --timeout-ms N
+
+Update
+  oxyd-cli update check                         # signiertes Manifest + Installer laden/pruefen
+  oxyd-cli update install --version <version>   # nach Bestaetigung installieren
 
 Import
   oxyd-cli import cookies --file <cookies.txt|json> [--format auto|netscape|json] [--profile default]

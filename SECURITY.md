@@ -249,10 +249,26 @@ Windows-Benutzer auf dem Rechner Code ausführt.
   `--proto =https`) im Hintergrund nach; Listen werden auf Inhalt validiert und
   über eine Temp-Datei ersetzt. Im Offline-Testbetrieb nutzen Tests lokale
   Platzhalterdateien und rufen nichts aus dem Netz.
+- **Signierter Auto-Update-Pfad:** Der Client lädt `update.json` und eine
+  64-Byte-Detached-Signatur aus dem separaten GitHub-Release `updates`. Die
+  Signatur wird mit dem im Client eingebetteten Ed25519-Schlüssel geprüft, bevor
+  Schema, Semver, exakte Windows-Release-URL, Paketgröße und SHA-256 akzeptiert
+  werden. Downgrades und identische Versionen werden nicht angeboten. Der
+  Installer wird vor dem Start erneut geprüft und nur nach manueller Bestätigung
+  aus einer installierten Version gestartet; portable Builds werden nicht in den
+  Standard-Installationspfad umgeleitet. Versionierte Release-Assets bleiben
+  unverändert, nur der signierte `updates`-Zeiger wird vorgezogen. Der private
+  Schlüssel liegt ausschließlich als `OXYD_UPDATE_SIGNING_KEY` in GitHub Actions;
+  `OXYD_UPDATE_MANIFEST_URL` und `OXYD_UPDATE_PUBLIC_KEY` dienen ausschließlich
+  Offline-Tests mit Loopback-Fixtures und dürfen produktiv nicht gesetzt sein.
+  Der normale Build ignoriert beide Variablen vollständig; nur ein separater
+  Testbuild mit Cargo-Feature `update-test` wertet sie aus.
 - **Restrisiko:** SHA-1 und Größe stammen aus demselben HTTPS-Index wie der
   Download. Kompromittierung des CDNs oder ein TLS-Angriff mit gültigem
-  Zertifikat sind nicht ausgeschlossen; außerdem sind die Windows-Pakete
-  wegen fehlender Code-Signierung nicht kryptografisch dem Herausgeber zugeordnet.
+  Zertifikat sind nicht ausgeschlossen. Manuell heruntergeladene Windows-Pakete
+  sind wegen fehlendem Authenticode weiterhin nicht kryptografisch dem
+  Herausgeber zugeordnet; der Ed25519-Signaturschlüssel schützt dagegen den
+  Auto-Update-Kanal unabhängig vom Download-Server.
 
 ## Bekannte Grenzen (Zusammenfassung)
 

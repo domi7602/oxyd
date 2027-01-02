@@ -197,6 +197,14 @@
         <div class="row"><span>Chromium-Verlauf<small>Besuchte Seiten anzeigen und verwalten</small></span><button id="history">Öffnen</button></div>
       </section>
     </div>
+    <h2>Updates</h2>
+    <section>
+      <div class="row"><span>Oxyd<small id="update-current">Aktuelle Version</small></span><button id="update-check">Nach Updates suchen</button></div>
+      <div class="row" id="update-available" hidden><span id="update-status">Update-Status</span><button id="update-install" class="primary">Update installieren</button></div>
+      <p id="update-notes"></p>
+      <p id="update-error" role="status"></p>
+      <p><small>Updates werden mit einem eingebetteten Ed25519-Schlüssel und SHA-256 geprüft. Die Installation startet erst nach deiner Bestätigung; Profildaten bleiben erhalten.</small></p>
+    </section>
   </div>
   <div id="shortcuts" hidden>
     <h2>Navigation und Fenster</h2>
@@ -361,8 +369,13 @@
       for (const row of section.children) {
         const allowed = state.persistent || !row.closest('[data-profile]');
         const label = row.querySelector('span');
+        if (!label) {
+          row.hidden = !row.textContent.trim();
+          continue;
+        }
         const content = [heading.textContent, ...Array.from(label.childNodes, node => node.textContent)].join(' ');
-        row.hidden = !allowed || !content.toLowerCase().includes(query);
+        const updateHidden = row.id === 'update-available' && !state.update?.result?.status;
+        row.hidden = !allowed || updateHidden || !content.toLowerCase().includes(query);
         if (!row.hidden) matches++;
       }
       section.hidden = heading.hidden = start === matches;
@@ -416,6 +429,7 @@
     return note;
   }
   let importTimer = null;
+  let updateTimer = null;
   function importBrowsers() { return (state.import && state.import.browsers) || []; }
   function renderImport() {
     el('description').textContent = 'Lesezeichen, Verlauf und Cookies aus einem installierten Browser in dieses Profil übernehmen.';
@@ -483,6 +497,38 @@
     });
   };
   el('import-cookies-file').onclick = () => send('cookies_file');
+  function renderUpdate() {
+    const data = state.update || {};
+    const result = data.result || {};
+    const running = data.running || '';
+    el('update-current').textContent = `Installierte Version ${data.current || 'unbekannt'}`;
+    const check = el('update-check');
+    check.disabled = !!running;
+    check.textContent = running === 'check' ? 'Update wird gesucht und geprüft …' : 'Nach Updates suchen';
+    check.onclick = () => { if (!check.disabled) send('update_check'); };
+    const row = el('update-available');
+    row.hidden = !result.status;
+    const install = el('update-install');
+    install.hidden = result.status !== 'available';
+    install.disabled = !!running || !data.installed;
+    if (result.status === 'available') {
+      el('update-status').textContent = `Version ${result.version} ist verfügbar (${result.size} Bytes).`;
+    } else if (result.status === 'up_to_date') {
+      el('update-status').textContent = 'Diese Oxyd-Version ist aktuell.';
+    } else if (result.status === 'installing') {
+      el('update-status').textContent = `Installer für Version ${result.version} wurde gestartet.`;
+    }
+    install.onclick = () => {
+      if (install.disabled) return;
+      confirmAction(install, 'Update installieren', () => send('update_install', {version: result.version}));
+    };
+    el('update-notes').textContent = result.notes || '';
+    el('update-error').textContent = data.error || (result.status === 'available' && !data.installed
+      ? 'Dieser portable Build wird nicht automatisch installiert. Bitte das neue Portable-ZIP manuell entpacken.'
+      : '');
+    if (running && !updateTimer) updateTimer = setInterval(() => send('update_poll'), 1000);
+    if (!running && updateTimer) { clearInterval(updateTimer); updateTimer = null; }
+  }
   function renderSpaces() {
     const spaces = el('spaces');
     spaces.replaceChildren();
@@ -743,6 +789,7 @@
       el('description').textContent = 'Tastenkürzel und Mausgesten in Oxyd auf einen Blick.';
     } else {
       el('description').textContent = state.persistent ? 'Einstellungen für dieses Profil' : 'Einstellungen für diese Sitzung';
+      renderUpdate();
       for (const input of document.querySelectorAll('#settings input[type=checkbox]')) {
         input.checked = state[input.id];
         input.onchange = () => send('set', {key:input.id, value:input.checked});

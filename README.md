@@ -47,12 +47,16 @@ if (-not $expected -or $actual -cne $expected.ToLower()) { throw "SHA-256 stimmt
 
 **Installationsort:** `%LOCALAPPDATA%\Programs\Oxyd` – ohne Administratorrechte.
 
-**Update:** Zum Aktualisieren einfach die neuere `setup.exe` ausführen. Der
-Installer verwendet dieselbe Anwendungs-ID, übernimmt den bisherigen
-Installationsordner und entfernt veraltete Programmdateien. Auch eine alte
-0.2.0-Installation ohne Deinstallationseintrag wird an diesem Ort aktualisiert.
+**Update:** Installierte Versionen können unter **Einstellungen → Updates** manuell
+nach Updates suchen. Oxyd lädt ein Ed25519-signiertes Manifest und den Installer,
+prüft Version, Paket-URL, Größe und SHA-256 und startet die Installation erst
+nach Bestätigung. Der Installer verwendet dieselbe Anwendungs-ID, übernimmt den
+bisherigen Installationsordner und entfernt veraltete Programmdateien. Auch eine
+alte 0.2.0-Installation ohne Deinstallationseintrag wird an diesem Ort aktualisiert.
 Profildaten unter `%APPDATA%\Oxyd` und `%LOCALAPPDATA%\Oxyd` bleiben bei Update
 und Deinstallation erhalten. Die Deinstallation entfernt nur die Programmdateien.
+Portable Builds werden nicht in diesen Installationspfad umgeleitet und werden
+weiterhin manuell durch Entpacken des neueren ZIP aktualisiert.
 
 Verknüpfungen und Deinstallationseintrag verwenden die externe `oxyd.ico` aus
 dem Bundle. Das vermeidet die Explorer-Abstürze, die beim Laden des Icons aus
@@ -143,6 +147,7 @@ python tests/extract.py              # extract --json, Viewport, Screenshots, Ta
 python tests/security.py             # Windows-Sandbox-Integrität, CDP-/CSRF-/oxyd-ui-Schutz und Werbeblocker
 python tests/sessions.py             # Profiltrennung, Temporär/Privat, .onion-Sperre, PID-Schutz
 python tests/import.py               # Cookie-Import per CDP und Brave-Import (Lesezeichen/Verlauf, dry-run)
+python tests/update.py               # signiertes Update-Manifest, Download und Manipulationsschutz offline
 python tests/tor_offline.py          # Tor-SOCKS5/DNS/Loopback/Fail-closed über lokales Fixture (kein Netz)
 python tests/desktop.py              # echtes Fenster: Tastenkürzel, Lesezeichen, Sitzungswiederherstellung
 python tests/relaunch.py             # zweiter Start aktiviert die laufende Instanz statt Chromium zu öffnen
@@ -159,9 +164,37 @@ Druckauftrag, Kamera-Anfragen werden im Test immer blockiert). `tests/layout.py`
 nutzt kein `SendInput` (nur `SetWindowPos` und Browser-lokales CDP).
 
 Die Push-CI auf GitHub Actions läuft ebenfalls auf `windows-latest` und führt
-Build, Bundle, Installer-Test, Unit-/Engine-Tests, Clippy sowie die elf
-CI-Python-Tests (`cef_version.py`, `release_assets.py` und die neun
-Browser-Integrationstests von `research.py` bis `dialogs.py`) aus.
+Build, Bundle, Installer-Test, Unit-/Engine-Tests, Clippy sowie die zwölf
+CI-Python-Tests (`cef_version.py`, `release_assets.py` und die zehn
+Browser-/Update-Integrationstests von `research.py` bis `dialogs.py`) aus.
+
+### Update-Signatur einrichten (Maintainer)
+
+Für den produktiven Update-Kanal wird einmalig ein Ed25519-Schlüsselpaar benötigt.
+Das Werkzeug wird nicht ins Browser-Bundle kopiert:
+
+```powershell
+cargo build --release -p oxyd-cli --bin oxyd-update-sign
+$privateKey = "$env:USERPROFILE\.config\oxyd-update-signing.key"
+.\target\release\oxyd-update-sign.exe keygen --out $privateKey
+```
+
+Die Ausgabe ist ausschließlich der **öffentliche** Schlüssel und gehört in
+`DEFAULT_PUBLIC_KEY` in `oxyd-cli/src/update.rs`. Den privaten Schlüssel nicht
+ausgeben oder committen, sondern offline sichern und ohne Terminalausgabe als
+GitHub-Secret hinterlegen:
+
+```powershell
+Get-Content -LiteralPath $privateKey -Raw | gh secret set OXYD_UPDATE_SIGNING_KEY --repo domi7602/oxyd
+```
+
+Der Release-Workflow bricht ab, wenn das Secret fehlt, `DEFAULT_PUBLIC_KEY` noch
+der Platzhalter ist oder der aus dem Secret abgeleitete Schlüssel nicht zum
+eingebetteten Schlüssel passt. Er signiert `update.json`, veröffentlicht die
+Detached-Signatur `update.json.sig` und zieht nur den separaten `updates`-Release
+vor; versionierte Release-Assets bleiben unverändert. Ein Verlust des privaten
+Schlüssels erfordert einen manuell veröffentlichten Schlüsselwechsel mit neuem
+öffentlichem Schlüssel im Client.
 
 ### Optionaler Desktop-Benchmark (nicht Teil der CI)
 
