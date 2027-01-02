@@ -32,9 +32,10 @@ sicherer.
 
 **Abnahme (automatisiert auf `windows-latest` in der CI):**
 `tests/research.py`, `tests/extract.py`, `tests/security.py`,
-`tests/sessions.py`, `tests/tor_offline.py`, `tests/desktop.py` und
-`tests/dialogs.py` laufen offline (lokale HTTP-Server bzw. lokales Tor-Fixture,
-keine externen Netzwerkzugriffe). Unit-Tests
+`tests/sessions.py`, `tests/import.py`, `tests/tor_offline.py`,
+`tests/desktop.py`, `tests/relaunch.py` und `tests/dialogs.py` laufen offline
+(lokale HTTP-Server bzw. lokales Tor-Fixture, keine externen
+Netzwerkzugriffe). Unit-Tests
 (`--lib`, `--test engine`, `oxyd-cli`) und Clippy mit `-D warnings` sind grün.
 
 ## 2 · Sicherheitsniveau für den Alltag
@@ -260,9 +261,10 @@ die Offline-Python-Tests inkl. `tests/desktop.py` laufen mit Sandbox.
 **Status: Windows-CI aktiv, Release-Workflow Windows-only.**
 
 - `.github/workflows/ci.yml` baut unter `windows-latest` Release und Bundle,
-  führt Unit-/Engine-Tests, Clippy und alle acht Offline-Python-Tests (inkl.
+  führt Unit-/Engine-Tests, Clippy und alle elf CI-Python-Tests aus (darunter
+  neun Offline-Browser-Integrationstests inkl. `tests/import.py`,
   `tests/tor_offline.py` sowie `tests/desktop.py`, `tests/relaunch.py` und
-  `tests/dialogs.py` mit sichtbarem Fenster) aus und prüft `cargo audit` auf Windows.
+  `tests/dialogs.py` mit sichtbarem Fenster) und prüft `cargo audit` auf Windows.
 - `.github/workflows/release.yml` ruft für den Release-Commit dieselbe CI auf.
   Erst nach erfolgreichem Windows-Testlauf und `cargo audit` wird das geprüfte
   Bundle ohne Neubau als Installer, Portable ZIP und `SHA256SUMS` verpackt.

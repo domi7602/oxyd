@@ -142,6 +142,7 @@ python tests/research.py --runs 5    # komplette Recherche inkl. Belegen (eviden
 python tests/extract.py              # extract --json, Viewport, Screenshots, Tab-Auswahl
 python tests/security.py             # Windows-Sandbox-Integrität, CDP-/CSRF-/oxyd-ui-Schutz und Werbeblocker
 python tests/sessions.py             # Profiltrennung, Temporär/Privat, .onion-Sperre, PID-Schutz
+python tests/import.py               # Cookie-Import per CDP und Brave-Import (Lesezeichen/Verlauf, dry-run)
 python tests/tor_offline.py          # Tor-SOCKS5/DNS/Loopback/Fail-closed über lokales Fixture (kein Netz)
 python tests/desktop.py              # echtes Fenster: Tastenkürzel, Lesezeichen, Sitzungswiederherstellung
 python tests/relaunch.py             # zweiter Start aktiviert die laufende Instanz statt Chromium zu öffnen
@@ -158,8 +159,8 @@ Druckauftrag, Kamera-Anfragen werden im Test immer blockiert). `tests/layout.py`
 nutzt kein `SendInput` (nur `SetWindowPos` und Browser-lokales CDP).
 
 Die Push-CI auf GitHub Actions läuft ebenfalls auf `windows-latest` und führt
-Build, Bundle, Installer-Test, Unit-/Engine-Tests, Clippy sowie die zehn
-CI-Python-Tests (`cef_version.py`, `release_assets.py` und die acht
+Build, Bundle, Installer-Test, Unit-/Engine-Tests, Clippy sowie die elf
+CI-Python-Tests (`cef_version.py`, `release_assets.py` und die neun
 Browser-Integrationstests von `research.py` bis `dialogs.py`) aus.
 
 ### Optionaler Desktop-Benchmark (nicht Teil der CI)
